@@ -5,8 +5,8 @@
   "frontend_source": "https://github.com/OpenListTeam/OpenList-Frontend",
   "logo_source": "https://res.oplist.org/logo/logo.svg",
   "assets_sha256": {
-    "corner-bottom.svg": "f458da902e672f2c7839fd4dc92c4edc1a607e9ce2ee5d2bc2561f2208d9e7bd",
-    "corner-top.svg": "c61aa6510ec013b64806c9171820a96c8908f7e056734587ac340e08251709a1",
+    "corner-bottom.svg": "2df5cda2507cc7b2ab1ea7067dd91346194229728575a15c4f5fc3467d4f2f03",
+    "corner-top.svg": "5a56865a0a4b3ea14b994fbd1c7059fda41b06cdf5d31aa7d9bb731b633631ce",
     "logo.svg": "fe09f04c24101c9b4b8baada86cf77913bc50731082b102f61ad6260626b43db"
   },
   "changes": "Login background artwork reused; layout adapted to dependency-free HTML/CSS/JS. Backend independently implements a small API subset, without OpenList backend packages.",
@@ -20,5 +20,6 @@
     "repository_license": "AGPL-3.0",
     "license_source": "https://raw.githubusercontent.com/OpenListTeam/OpenList-Resource/main/LICENSE",
     "changes": "Retain management entry points and colors; replace full server and Docker deployment with the independent Lite installer."
-  }
+  },
+  "asset_hash_format": "SHA-256 of repository assets after LF line-ending normalization."
 }
