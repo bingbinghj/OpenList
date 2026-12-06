@@ -1,0 +1,70 @@
+name: OpenList Lite
+
+on:
+  push:
+    branches: [main]
+    tags: ['lite-v*']
+    paths:
+      - 'lite/**'
+      - 'install.sh'
+      - 'script/**'
+      - '.github/workflows/lite.yml'
+  pull_request:
+    paths:
+      - 'lite/**'
+      - 'install.sh'
+      - 'script/**'
+      - '.github/workflows/lite.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lite-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.2'
+          cache: false
+      - name: Validate independent Lite module
+        working-directory: lite
+        run: |
+          go test ./...
+          go vet ./...
+          python3 -m unittest discover -s install -p 'test_*.py' -v
+          bash -n ../install.sh ../script/v4.sh
+      - name: Package Linux releases
+        run: python3 lite/tools/package.py --output lite/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: openlist-lite-linux
+          path: |
+            lite/dist/*.tar.gz
+            lite/dist/sha256sums.txt
+            lite/dist/manifest.json
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/lite-v') && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: openlist-lite-linux
+          path: dist
+      - name: Publish Lite assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" --latest --title "OpenList Lite ${RELEASE_TAG#lite-v}" --notes "精简 OpenList 风格站点：首页、登录、退出、修改密码和空文件列表。Linux amd64/arm64 预编译包及 SHA-256 校验文件。安装和管理说明见仓库 README。" dist/*.tar.gz dist/sha256sums.txt dist/manifest.json

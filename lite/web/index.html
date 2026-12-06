@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="OpenList 文件列表">
+  <title>OpenList</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+  <main id="home" class="page" hidden>
+    <header class="header">
+      <a class="brand" href="/" data-nav><img src="/logo.svg" alt="" width="38" height="38"><span class="site-title">OpenList</span></a>
+      <nav aria-label="站点导航">
+        <button class="quiet language" type="button" aria-label="Switch language">EN</button>
+        <button class="quiet theme" type="button" data-t="theme">切换主题</button>
+        <a class="quiet account-link" href="/@login" data-nav data-t="login">登录</a>
+      </nav>
+    </header>
+    <section class="files" aria-label="文件列表">
+      <div class="breadcrumb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10H3zM9 20v-7h6v7"/></svg><a href="/" data-nav data-t="home">首页</a><span>/</span></div>
+      <div class="columns"><span data-t="name">名称</span><span data-t="modified">修改时间</span><span data-t="size">大小</span></div>
+      <div class="empty">
+        <svg viewBox="0 0 120 94" aria-hidden="true"><path d="M9 26a7 7 0 0 1 7-7h28l11 11h49a7 7 0 0 1 7 7v44H9z" fill="currentColor" opacity=".14"/><path d="M9 37h102M9 81h102M50 58h20" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M54 4v8M85 12l-5 6M25 8l5 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" opacity=".45"/></svg>
+        <p data-t="empty">暂无文件</p>
+      </div>
+      <div class="list-footer" data-t="total">共 0 项</div>
+    </section>
+    <footer class="footer">Powered by <a href="https://github.com/OpenListTeam/OpenList" target="_blank" rel="noopener noreferrer">OpenList</a><span>·</span><a class="account-link" href="/@login" data-nav data-t="login">登录</a></footer>
+  </main>
+
+  <main id="login" class="auth-page page" hidden>
+    <div class="login-background" aria-hidden="true"><img class="corner-top" src="/corner-top.svg" alt=""><img class="corner-bottom" src="/corner-bottom.svg" alt=""></div>
+    <section class="auth-card">
+      <div class="auth-title"><img src="/logo.svg" alt="" width="48" height="48"><h1><span data-t="loginTo">登录</span> <span class="site-title">OpenList</span></h1></div>
+      <form id="login-form">
+        <label class="sr-only" for="username" data-t="username">用户名</label>
+        <input id="username" name="username" autocomplete="username" maxlength="64" required data-placeholder="username" placeholder="用户名">
+        <label class="sr-only" for="password" data-t="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required data-placeholder="password" placeholder="密码">
+        <div class="form-options"><label><input id="remember" type="checkbox"><span data-t="remember">记住用户名</span></label><button type="button" class="text-button" id="forgot" data-t="forgot">忘记密码？</button></div>
+        <div class="form-actions"><button type="reset" class="secondary" data-t="clear">清空</button><button type="submit" data-t="login">登录</button></div>
+      </form>
+      <a id="guest" class="guest-button" href="/" data-nav data-t="guest">以游客身份访问</a>
+      <div class="auth-tools"><button class="quiet language" type="button" aria-label="Switch language">EN</button><button class="quiet theme" type="button" data-t="theme">切换主题</button></div>
+    </section>
+  </main>
+
+  <main id="profile" class="page" hidden>
+    <header class="header"><a class="brand" href="/" data-nav><img src="/logo.svg" alt="" width="38" height="38"><span class="site-title">OpenList</span></a><nav><a class="quiet" href="/" data-nav data-t="home">首页</a><button class="quiet theme" type="button" data-t="theme">切换主题</button><button class="quiet" id="logout" type="button" data-t="logout">退出登录</button></nav></header>
+    <section class="profile-card">
+      <h1 data-t="profile">个人资料</h1>
+      <p class="profile-user"><span data-t="username">用户名</span><strong id="profile-username"></strong></p>
+      <h2 data-t="changePassword">修改密码</h2>
+      <form id="password-form">
+        <label for="current-password" data-t="currentPassword">当前密码</label><input id="current-password" type="password" autocomplete="current-password" maxlength="128" required>
+        <label for="new-password" data-t="newPassword">新密码</label><input id="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+        <label for="confirm-password" data-t="confirmPassword">确认新密码</label><input id="confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+        <p class="hint" data-t="passwordHint">新密码至少 12 个字符。</p>
+        <button type="submit" data-t="save">保存</button>
+      </form>
+    </section>
+  </main>
+  <noscript><p class="noscript">请启用 JavaScript 后访问此站点。 / Please enable JavaScript.</p></noscript>
+</body>
+</html>

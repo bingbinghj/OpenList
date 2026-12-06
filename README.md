@@ -1,175 +1,90 @@
-<div align="center">
-  <img src="https://raw.githubusercontent.com/OpenListTeam/Logo/main/logo.svg" width="128" height="128" alt="logo" />
+# OpenList Lite
 
-  <p><em>OpenList is a resilient, long-term governance, community-driven fork of AList — built to defend open source against trust-based attacks.</em></p>
+用于小内存 VPS 的精简 OpenList 风格站点。保留首页、登录、退出、修改密码和空文件列表，使用原版风格的背景、Logo、主题切换和中英文界面。
 
-  <img src="https://goreportcard.com/badge/github.com/OpenListTeam/OpenList/v3" alt="latest version" />
-  <a href="https://github.com/OpenListTeam/OpenList/blob/main/LICENSE"><img src="https://img.shields.io/github/license/OpenListTeam/OpenList" alt="License" /></a>
-  <a href="https://github.com/OpenListTeam/OpenList/actions?query=workflow%3ABuild"><img src="https://img.shields.io/github/actions/workflow/status/OpenListTeam/OpenList/build.yml?branch=main" alt="Build status" /></a>
-  <a href="https://github.com/OpenListTeam/OpenList/releases"><img src="https://img.shields.io/github/release/OpenListTeam/OpenList" alt="latest version" /></a>
+Go 后端独立实现，只使用标准库；页面资源内嵌在一个二进制中。没有注册、网盘驱动、文件上传下载、搜索索引、媒体处理、任务队列或 WebDAV。页面不显示不存在的文件操作。
 
-  <a href="https://github.com/OpenListTeam/OpenList/discussions"><img src="https://img.shields.io/github/discussions/OpenListTeam/OpenList?color=%23ED8936" alt="discussions" /></a>
-  <a href="https://github.com/OpenListTeam/OpenList/releases"><img src="https://img.shields.io/github/downloads/OpenListTeam/OpenList/total?color=%239F7AEA&logo=github" alt="Downloads" /></a>
-</div>
+## 一键安装
 
----
+支持使用 systemd 的 Debian/Ubuntu，预编译包支持 Linux amd64 和 arm64。使用 root 执行：
 
-- English | [中文](./README/README_cn.md) | [日本語](./README/README_ja.md) | [Dutch](./README/README_nl.md) | [한국어](./README/README_ko.md) | [Deutsch](./README/README_de.md) | [Русский](./README/README_ru.md) | [Français](./README/README_fr.md) | [Español](./README/README_es.md) | [العربية](./README/README_ar.md)
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/v4.sh) install
+```
 
-- [Contributing](./CONTRIBUTING.md)
-- [CODE OF CONDUCT](./CODE_OF_CONDUCT.md)
-- [LICENSE](./LICENSE)
+`script/v4.sh` 根据用户指定的官方 OpenList-Resource `v4.sh` 改造，下载本仓库的 Lite 发行包，并验证 SHA-256。也可以使用仓库根目录的 `install.sh` 入口。安装过程需要 Python 3；安装结束后只有 Go 站点进程常驻。
 
-## Disclaimer
+默认位置：
 
-OpenList is an open-source project independently maintained by the OpenList Team, following the AGPL-3.0 license and committed to maintaining complete code openness and modification transparency.
+| 项目 | 默认值 |
+| --- | --- |
+| 程序 | `/opt/openlist-lite/openlist-lite` |
+| 账号与配置 | `/var/lib/openlist-lite` |
+| 服务 | `openlist-lite.service` |
+| 管理命令 | `ol-lite` |
+| 监听地址 | `127.0.0.1:5244` |
 
-We have noticed the emergence of some third-party projects in the community with names similar to this project, such as OpenListApp/OpenListApp, as well as some paid proprietary software using the same or similar naming. To avoid user confusion, we hereby declare:
+首次安装会在当前终端打印 `admin` 的随机初始密码。密码不以明文保存在账号数据文件中。站点只接受回环监听地址；安装后可通过 SSH 隧道查看：
 
-- OpenList has no official association with any third-party derivative projects.
+```bash
+ssh -L 5244:127.0.0.1:5244 root@服务器地址
+```
 
-- All software, code, and services of this project are maintained by the OpenList Team and are freely available on GitHub.
+然后在本机打开 `http://127.0.0.1:5244`。本次安装器只部署精简站点，HTTPS 和对外接入可后续另行配置。
 
-- Project documentation and API services primarily rely on charitable resources provided by Cloudflare. There are currently no paid plans or commercial deployments, and the use of existing features does not involve any costs.
+## 管理
 
-We respect the community's rights to free use and derivative development, but we also strongly urge downstream projects:
+```bash
+ol-lite                 # 打开菜单
+ol-lite status          # 查看状态
+ol-lite start           # 启动
+ol-lite stop            # 停止
+ol-lite restart         # 重启
+ol-lite logs            # 最近 40 条日志
+ol-lite update          # 更新到最新 lite-v* 正式发行版，保留账号
+ol-lite passwd          # 修改密码，输入留空则随机生成
+ol-lite uninstall       # 卸载程序，默认保留账号数据
+```
 
-- Should not use the "OpenList" name for impersonation promotion or commercial gain;
+清除程序及账号数据使用 `ol-lite uninstall --purge`，脚本仍会要求确认；自动执行时可添加 `--yes`。
 
-- Must not distribute OpenList-based code in a closed-source manner or violate AGPL license terms.
+安装到其他目录或端口：
 
-To better maintain healthy ecosystem development, we recommend:
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/v4.sh) install \
+  --prefix /opt/openlist-lite --data /var/lib/openlist-lite --port 5244
+```
 
-- Clearly indicate the project source and choose appropriate open-source licenses in accordance with the open-source spirit;
+可用 `--version lite-v1.0.0` 指定版本。已有安装的 `ol-lite` 会记住程序与数据目录，更新时复用保存的端口。新包校验失败时不会停止原服务；替换后的启动检查失败时会恢复原程序和配置。
 
-- If involving commercial use, please avoid using "OpenList" or any confusing naming as the project name;
+离线安装需同时提供发行包及校验文件：
 
-- If you need to use materials located under OpenListTeam/Logo, you may modify and use them under compliance with the agreement.
+```bash
+bash script/v4.sh install \
+  --artifact /root/openlist-lite-linux-amd64.tar.gz \
+  --sha256-file /root/sha256sums.txt
+```
 
-Thank you for your support and understanding of the OpenList project.
+## 内存与验证
 
-## Features
+在 1 核、512 MiB 内存的 Debian 测试机上，站点进程空闲 RSS 约 5.8 MiB；16 并发、300 次页面请求后 RSS 约 9.4 MiB。实际占用随请求和登录次数变化。详见 [测试记录](lite/TESTING.md)。
 
-- [x] Multiple storages
-  - [x] Local storage
-  - [x] [Aliyundrive](https://www.alipan.com)
-  - [x] OneDrive / Sharepoint ([Global](https://www.microsoft.com/en-us/microsoft-365/onedrive/online-cloud-storage), [CN](https://portal.partner.microsoftonline.cn), DE, US)
-  - [x] [189cloud](https://cloud.189.cn) (Personal, Family)
-  - [x] [GoogleDrive](https://drive.google.com)
-  - [x] [123pan](https://www.123pan.com)
-  - [x] [FTP / SFTP](https://en.wikipedia.org/wiki/File_Transfer_Protocol)
-  - [x] [PikPak](https://www.mypikpak.com)
-  - [x] [S3](https://aws.amazon.com/s3)
-  - [x] [Seafile](https://seafile.com)
-  - [x] [UPYUN Storage Service](https://www.upyun.com/products/file-storage)
-  - [x] [WebDAV](https://en.wikipedia.org/wiki/WebDAV)
-  - [x] Teambition([China](https://www.teambition.com), [International](https://us.teambition.com))
-  - [x] [MediaFire](https://www.mediafire.com)
-  - [x] [Mediatrack](https://www.mediatrack.cn)
-  - [x] [ProtonDrive](https://proton.me/drive)
-  - [x] [139yun](https://yun.139.com) (Personal, Family, Group, Share)
-  - [x] [YandexDisk](https://disk.yandex.com)
-  - [x] [BaiduNetdisk](http://pan.baidu.com)
-  - [x] [Terabox](https://www.terabox.com/main)
-  - [x] [UC](https://drive.uc.cn)
-  - [x] [Quark](https://pan.quark.cn)
-  - [x] [Thunder](https://pan.xunlei.com)
-  - [x] [Lanzou](https://www.lanzou.com)
-  - [x] [ILanzou](https://www.ilanzou.com)
-  - [x] [Google photo](https://photos.google.com)
-  - [x] [Mega.nz](https://mega.nz)
-  - [x] [Baidu photo](https://photo.baidu.com)
-  - [x] [SMB](https://en.wikipedia.org/wiki/Server_Message_Block)
-  - [x] [115](https://115.com)
-  - [X] [Cloudreve](https://cloudreve.org)
-  - [x] [Dropbox](https://www.dropbox.com)
-  - [x] [FeijiPan](https://www.feijipan.com)
-  - [x] [dogecloud](https://www.dogecloud.com/product/oss)
-  - [x] [Azure Blob Storage](https://azure.microsoft.com/products/storage/blobs)
-  - [x] [Chaoxing](https://www.chaoxing.com)
-  - [x] [CNB](https://cnb.cool/)
-  - [x] [Degoo](https://degoo.com)
-  - [x] [Doubao](https://www.doubao.com)
-  - [x] [Febbox](https://www.febbox.com)
-  - [x] [GitHub](https://github.com)
-  - [x] [OpenList](https://github.com/OpenListTeam/OpenList)
-  - [x] [Teldrive](https://github.com/tgdrive/teldrive)
-  - [x] [Weiyun](https://www.weiyun.com)
-  - [x] [DingTalk Docs](https://alidocs.dingtalk.com/)
-- [x] Easy to deploy and out-of-the-box
-- [x] File preview (PDF, markdown, code, plain text, ...)
-- [x] Image preview in gallery mode
-- [x] Video and audio preview, support lyrics and subtitles
-- [x] Office documents preview (docx, pptx, xlsx, ...)
-- [x] `README.md` preview rendering
-- [x] File permalink copy and direct file download
-- [x] Dark mode
-- [x] I18n
-- [x] Protected routes (password protection and authentication)
-- [x] WebDAV
-- [x] Docker Deploy
-- [x] Cloudflare Workers proxy
-- [x] File/Folder package download
-- [x] Web upload(Can allow visitors to upload), delete, mkdir, rename, move and copy
-- [x] Offline download
-- [x] Copy files between two storage
-- [x] Multi-thread downloading acceleration for single-thread download/stream
+服务以专用非 root 用户运行，设置 `GOMAXPROCS=1`、`GOGC=50` 和 `GOMEMLIMIT=32MiB`。`GOMEMLIMIT` 是 Go 运行时的软内存目标，并非进程 RSS 的硬上限。登录计算、会话和请求并发设有容量限制。
 
-## Document
+## 源码与发行
 
-- 📘 [Docs](https://doc.oplist.org)
-- 🌏 [CN Mirror](https://doc.oplist.org.cn)
-- ⚖️ [Terms of Use](https://doc.oplist.org/terms)
-- 🔒 [Privacy Policy](https://doc.oplist.org/privacy)
+```bash
+cd lite
+go test ./...
+go vet ./...
+python3 -m unittest discover -s install -p 'test_*.py' -v
+cd ..
+bash -n install.sh script/v4.sh
+python3 lite/tools/package.py --output lite/dist
+```
 
-## Demo
+构建需要 Go 1.24 或更新版本，安装器测试需要 Linux。CI 检查独立 Lite 模块，并在 `lite-v*` 标签推送时发布 amd64/arm64 发行包和校验文件。
 
-- 🌎 [Global Demo](https://demo.oplist.org)
-- 🇨🇳 [CN Demo](https://demo.oplist.org.cn)
+## 来源与许可
 
-## Discussion
-
-Please refer to [*Discussions*](https://github.com/OpenListTeam/OpenList/discussions) for raising general questions, ***Issues* is for bug reports and feature requests only.**
-
-## Sponsor
-
-[![VPS.Town](https://vps.town/static/images/sponsor.png)](https://vps.town "VPS.Town - Trust, Effortlessly. Your Cloud, Reimagined.")
-
-## Donors
-
-Thanks to the following donors for their generous support:
-
-- [HisAtri](https://github.com/HisAtri)
-- 爱发电用户_7jTh
-- suka
-
-## License
-
-The `OpenList` is open-source software licensed under the [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.txt) license.
-
-## Disclaimer
-
-- This project is a free and open-source software designed to facilitate file sharing via net disks, primarily intended to support the downloading and learning of the Go programming language.
-- Please comply with all applicable laws and regulations when using this software. Any form of misuse is strictly prohibited.
-- The software is based on official SDKs or APIs without any modification, disruption, or interference with their behavior.
-- It only performs HTTP 302 redirects or traffic forwarding, and does not intercept, store, or tamper with any user data.
-- This project is not affiliated with any official platform or service provider.
-- The software is provided "as is", without any warranties of any kind, either express or implied, including but not limited to warranties of merchantability or fitness for a particular purpose.
-- The maintainers are not liable for any direct or indirect damages arising from the use of, or inability to use, this software.
-- You are solely responsible for any risks associated with using this software, including but not limited to account bans or download speed limitations.
-- This project is licensed under the [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.txt) License. Please see the [LICENSE](./LICENSE) file for details.
-
-## Contact Us
-
-- [@GitHub](https://github.com/OpenListTeam)
-- [Telegram Group](https://t.me/OpenListTeam)
-- [Telegram Channel](https://t.me/OpenListOfficial)
-
-## Contributors
-
-We sincerely thank the author [Xhofe](https://github.com/Xhofe) of the original project [AlistGo/alist](https://github.com/AlistGo/alist) and all other contributors.
-
-Thanks goes to these wonderful people:
-
-[![Contributors](https://contrib.rocks/image?repo=OpenListTeam/OpenList)](https://github.com/OpenListTeam/OpenList/graphs/contributors)
-
+本项目经过精简和修改，并非官方 OpenList 发行版。Go 后端不包含完整 OpenList 后端及其依赖。仓库保留上游 AGPL-3.0 许可证，独立 Lite 模块采用 MIT 许可证。前端资源及安装脚本来源、原始许可和改动说明见 [第三方声明](lite/THIRD_PARTY_NOTICES.md)。

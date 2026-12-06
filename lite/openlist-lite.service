@@ -1,0 +1,26 @@
+[Unit]
+Description=OpenList Lite web site
+After=network.target
+
+[Service]
+Type=simple
+User=openlist-lite
+Group=openlist-lite
+StateDirectory=openlist-lite
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/openlist-lite
+ExecStart=/opt/openlist-lite/openlist-lite serve --data /var/lib/openlist-lite
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=32MiB
+Environment=GOGC=50
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

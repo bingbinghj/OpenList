@@ -1,0 +1,29 @@
+#!/bin/bash
+###############################################################################
+#
+# OpenList Manage Script
+#
+# Version: 1.4.0
+# Last Updated: 2026-06-17
+#
+# Description:
+#   A management script for OpenList (https://github.com/OpenListTeam/OpenList)
+#   Provides installation, update, uninstallation and management functions
+#   Enhanced with disk space checking, config backup/restore, password management
+#
+# Requirements:
+#   - Linux with systemd or OpenRC
+#   - Root privileges for installation
+#   - curl, tar
+#   - All supported architectures, refer to release page for details
+#
+# Author: ILoveScratch and OpenList Dev Team
+#
+# License: MIT
+#
+###############################################################################
+
+# 颜色定义
+RED_COLOR='\e[1;31m'
+GREEN_COLOR='\e[1;32m'
+YELLOW_COLOR='\e[1;33m'

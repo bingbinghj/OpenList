@@ -1,0 +1,90 @@
+{
+  "verified_date": "2026-12-06",
+  "platform": "Debian 13 x86_64",
+  "memory_MiB": 512,
+  "binary": {
+    "checks": [
+      "page or asset /",
+      "page or asset /@login",
+      "page or asset /@manage/profile",
+      "page or asset /style.css",
+      "page or asset /app.js",
+      "page or asset /logo.svg",
+      "page or asset /corner-top.svg",
+      "page or asset /corner-bottom.svg",
+      "no registration page",
+      "no upload API",
+      "guest file list",
+      "real hashed-password login",
+      "HttpOnly SameSite cookie",
+      "authenticated profile",
+      "wrong password rejected",
+      "concurrent page requests",
+      "logout revokes session"
+    ],
+    "idle": {
+      "VmRSS_KiB": 5904,
+      "VmHWM_KiB": 5904,
+      "VmSize_KiB": 1264324,
+      "Pss_KiB": 5896,
+      "Private_Clean_KiB": 0,
+      "Private_Dirty_KiB": 5896
+    },
+    "after_300_requests": {
+      "VmRSS_KiB": 9584,
+      "VmHWM_KiB": 9584,
+      "VmSize_KiB": 1265488,
+      "Pss_KiB": 9576,
+      "Private_Clean_KiB": 0,
+      "Private_Dirty_KiB": 9576
+    },
+    "login_wall_ms": 322.77,
+    "HTTP_status_counts": {
+      "200": 300
+    },
+    "environment": {
+      "GOMEMLIMIT": "32MiB",
+      "GOMAXPROCS": "1",
+      "GOGC": "50"
+    },
+    "process_stopped": true
+  },
+  "installer": {
+    "checks": [
+      "installer unit tests",
+      "both Bash entry points parse",
+      "first install prints a random password once",
+      "systemd runs as a non-root service user",
+      "service group exists",
+      "private data directory",
+      "account file is private and not plaintext",
+      "site listens only on loopback",
+      "installed account can log in",
+      "guest sees an empty file list",
+      "registration remains removed",
+      "installed management command uses custom paths",
+      "status command works",
+      "management menu opens and exits",
+      "update retains accounts and password",
+      "update reuses the saved port",
+      "checksum failure preserves running service and all files",
+      "port collision preserves running service and all files",
+      "startup failure restores the old binary, configuration, unit and manager",
+      "stop command works",
+      "start command works",
+      "restart command works",
+      "logs command works",
+      "password command changes the real account",
+      "default uninstall retains account data",
+      "uninstall removes unit and management command",
+      "reinstallation retains the changed password",
+      "purge removes the program and data",
+      "existing SSH and panel services and listeners are unchanged"
+    ],
+    "checks_passed": 29,
+    "site_RSS_after_login_KiB": 6636,
+    "wall_seconds": 22.43,
+    "cleanup_complete": true
+  },
+  "limits": "Measurements describe the site process in the tested workload; they are not a maximum RSS guarantee."
+}

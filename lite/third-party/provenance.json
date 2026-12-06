@@ -1,0 +1,24 @@
+{
+  "frontend_tag": "v4.2.10",
+  "frontend_commit": "fc0b730e83fb7aaf3a1363cc3f8893502eeb775d",
+  "backend_protocol_reference_commit": "7c26f1012c2951441233dce4ef309753fc76165d",
+  "frontend_source": "https://github.com/OpenListTeam/OpenList-Frontend",
+  "logo_source": "https://res.oplist.org/logo/logo.svg",
+  "assets_sha256": {
+    "corner-bottom.svg": "f458da902e672f2c7839fd4dc92c4edc1a607e9ce2ee5d2bc2561f2208d9e7bd",
+    "corner-top.svg": "c61aa6510ec013b64806c9171820a96c8908f7e056734587ac340e08251709a1",
+    "logo.svg": "fe09f04c24101c9b4b8baada86cf77913bc50731082b102f61ad6260626b43db"
+  },
+  "changes": "Login background artwork reused; layout adapted to dependency-free HTML/CSS/JS. Backend independently implements a small API subset, without OpenList backend packages.",
+  "installer_reference": {
+    "source": "https://raw.githubusercontent.com/OpenListTeam/OpenList-Resource/refs/heads/main/script/v4.sh",
+    "version": "1.4.0",
+    "updated": "2026-06-17",
+    "authors": "ILoveScratch and OpenList Dev Team",
+    "sha256": "189043bef70a801a5186bbe625df45edd971445f9a2295ca3e31e926b6c74bf3",
+    "script_header_license": "MIT",
+    "repository_license": "AGPL-3.0",
+    "license_source": "https://raw.githubusercontent.com/OpenListTeam/OpenList-Resource/main/LICENSE",
+    "changes": "Retain management entry points and colors; replace full server and Docker deployment with the independent Lite installer."
+  }
+}

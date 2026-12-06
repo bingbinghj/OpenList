@@ -1,0 +1,7 @@
+{
+  "listen": "127.0.0.1:5244",
+  "site_title": "OpenList",
+  "public_url": "https://cloud.example.com",
+  "guest_enabled": true,
+  "max_users": 32
+}
