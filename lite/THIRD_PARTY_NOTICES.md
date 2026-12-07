@@ -1,6 +1,8 @@
 OpenList Lite 的登录背景 SVG、页面配色与布局参考来自 OpenList-Frontend v4.2.10。
 该前端使用 MIT 许可证，原始许可与版权声明保留在 `third-party/OpenList-Frontend-MIT.txt`。
 
+1.0.1 的登录页按该版本的 `src/pages/login/index.tsx`、`LoginBg.tsx`、主题设置和语言/主题图标重新对齐。输入框、按钮、圆角与明暗色板参考该前端锁定的 OpenListTeam/hope-ui 提交 `264b7511e37dc6e5a5fb8f67f8801d94a058a700`；该组件库的 MIT 许可保留在 `third-party/OpenList-HopeUI-MIT.txt`。运行时不加载此组件库、完整前端或外部脚本。
+
 前端出处：<https://github.com/OpenListTeam/OpenList-Frontend>。
 Logo 出处：<https://res.oplist.org/logo/logo.svg>。本项目仅将 OpenList 标志用于对应界面的识别，不主张其商标权，也不代表 OpenList 官方。
 

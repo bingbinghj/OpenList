@@ -5,14 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="description" content="OpenList 文件列表">
-  <title>OpenList</title>
+  <title>{{.SiteTitle}}</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script>
+  <link rel="stylesheet" href="/style.css?v={{.AssetVersion}}">
+  <script src="/app.js?v={{.AssetVersion}}" defer></script>
 </head>
-<body>
+<body data-view="{{.View}}" data-authenticated="{{.Authenticated}}">
   <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-  <main id="home" class="page" hidden>
+  <!-- 文件页与资料页由服务端按真实会话输出；游客登录页不会包含这些内容。 -->
+  {{if .Authenticated}}
+  <main id="home" class="page"{{if ne .View "home"}} hidden{{end}}>
     <header class="header">
       <a class="brand" href="/" data-nav><img src="/logo.svg" alt="" width="38" height="38"><span class="site-title">OpenList</span></a>
       <nav aria-label="站点导航">
@@ -32,29 +34,52 @@
     </section>
     <footer class="footer">Powered by <a href="https://github.com/OpenListTeam/OpenList" target="_blank" rel="noopener noreferrer">OpenList</a><span>·</span><a class="account-link" href="/@login" data-nav data-t="login">登录</a></footer>
   </main>
+  {{end}}
 
-  <main id="login" class="auth-page page" hidden>
+  <main id="login" class="auth-page page"{{if ne .View "login"}} hidden{{end}}>
     <div class="login-background" aria-hidden="true"><img class="corner-top" src="/corner-top.svg" alt=""><img class="corner-bottom" src="/corner-bottom.svg" alt=""></div>
     <section class="auth-card">
-      <div class="auth-title"><img src="/logo.svg" alt="" width="48" height="48"><h1><span data-t="loginTo">登录</span> <span class="site-title">OpenList</span></h1></div>
+      <!-- 布局和控件色板对齐固定版本的官方 Hope UI；不提供游客或注册入口。 -->
+      <div class="auth-title"><img src="/logo.svg" alt="" width="48" height="48"><h1><span data-t="loginTo">登录到</span> <span class="site-title">{{.SiteTitle}}</span></h1></div>
       <form id="login-form">
         <label class="sr-only" for="username" data-t="username">用户名</label>
-        <input id="username" name="username" autocomplete="username" maxlength="64" required data-placeholder="username" placeholder="用户名">
+        <input id="username" name="username" autocomplete="username" maxlength="64" required data-placeholder="usernamePlaceholder" placeholder="输入您的用户名">
         <label class="sr-only" for="password" data-t="password">密码</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required data-placeholder="password" placeholder="密码">
-        <div class="form-options"><label><input id="remember" type="checkbox"><span data-t="remember">记住用户名</span></label><button type="button" class="text-button" id="forgot" data-t="forgot">忘记密码？</button></div>
-        <div class="form-actions"><button type="reset" class="secondary" data-t="clear">清空</button><button type="submit" data-t="login">登录</button></div>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required data-placeholder="passwordPlaceholder" placeholder="输入您的密码">
+        <div class="form-options"><label><input id="remember" type="checkbox"><span data-t="remember">记住账号</span></label><button type="button" class="text-button" id="forgot" data-t="forgot">忘记密码？</button></div>
+        <div class="form-actions"><button type="reset" class="secondary" data-t="clear">清除</button><button type="submit" data-t="login">登录</button></div>
       </form>
-      <a id="guest" class="guest-button" href="/" data-nav data-t="guest">以游客身份访问</a>
-      <div class="auth-tools"><button class="quiet language" type="button" aria-label="Switch language">EN</button><button class="quiet theme" type="button" data-t="theme">切换主题</button></div>
+      <div class="auth-tools">
+        <div class="language-control">
+          <button class="icon-button language-toggle" type="button" aria-label="切换语言" data-label="language" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 512 512" aria-hidden="true"><path d="M48 112h288M192 64v48M272 448l80-192 80 192M298 384h108M288 112s-32 128-160 224M96 176s32 96 160 160" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="32"/></svg>
+          </button>
+          <div class="language-menu" role="menu" hidden>
+            <button type="button" role="menuitem" data-language="zh">简体中文</button>
+            <button type="button" role="menuitem" data-language="en">English</button>
+          </div>
+        </div>
+        <button class="icon-button theme" type="button" aria-label="切换主题" data-label="theme">
+          <svg class="moon-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="sun-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+        </button>
+      </div>
     </section>
   </main>
 
-  <main id="profile" class="page" hidden>
+  {{if .Authenticated}}
+  <main id="profile" class="page"{{if ne .View "profile"}} hidden{{end}}>
     <header class="header"><a class="brand" href="/" data-nav><img src="/logo.svg" alt="" width="38" height="38"><span class="site-title">OpenList</span></a><nav><a class="quiet" href="/" data-nav data-t="home">首页</a><button class="quiet theme" type="button" data-t="theme">切换主题</button><button class="quiet" id="logout" type="button" data-t="logout">退出登录</button></nav></header>
     <section class="profile-card">
       <h1 data-t="profile">个人资料</h1>
       <p class="profile-user"><span data-t="username">用户名</span><strong id="profile-username"></strong></p>
+      <h2 data-t="changeUsername">修改用户名</h2>
+      <form id="username-form">
+        <label for="new-username" data-t="newUsername">新用户名</label><input id="new-username" name="username" autocomplete="username" maxlength="64" required>
+        <label for="username-current-password" data-t="currentPassword">当前密码</label><input id="username-current-password" type="password" autocomplete="current-password" maxlength="128" required>
+        <p class="hint" data-t="usernameHint">支持字母、数字、点、下划线和连字符，最多 64 字节。</p>
+        <button type="submit" data-t="save">保存</button>
+      </form>
       <h2 data-t="changePassword">修改密码</h2>
       <form id="password-form">
         <label for="current-password" data-t="currentPassword">当前密码</label><input id="current-password" type="password" autocomplete="current-password" maxlength="128" required>
@@ -65,6 +90,7 @@
       </form>
     </section>
   </main>
+  {{end}}
   <noscript><p class="noscript">请启用 JavaScript 后访问此站点。 / Please enable JavaScript.</p></noscript>
 </body>
 </html>

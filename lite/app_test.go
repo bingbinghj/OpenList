@@ -47,8 +47,12 @@ func payload(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 }
 
 func loginToken(t *testing.T, a *App) string {
+	return loginAs(t, a, "admin", testPassword)
+}
+
+func loginAs(t *testing.T, a *App, username, password string) string {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"username": "admin", "password": staticHash(testPassword)})
+	body, _ := json.Marshal(map[string]string{"username": username, "password": staticHash(password)})
 	w := request(a, "POST", "/api/auth/login/hash", string(body), "")
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
@@ -148,26 +152,27 @@ func TestPasswordChangeNeedsCurrentPassword(t *testing.T) {
 	}
 }
 
-func TestGuestAndRemovedFeatures(t *testing.T) {
+func TestAuthenticationRequiredAndRemovedFeatures(t *testing.T) {
 	a, _ := fixture(t)
-	if request(a, "GET", "/api/me", "", "").Code != 200 {
-		t.Fatal("guest access missing")
+	// 旧配置 true 也不能打开游客接口；接口强制登录与配置迁移分别保护内容。
+	a.cfg.GuestEnabled = true
+	if request(a, "GET", "/api/me", "", "").Code != 401 || request(a, "POST", "/api/fs/list", `{"path":"/"}`, "").Code != 401 {
+		t.Fatal("anonymous content access accepted")
 	}
-	w := request(a, "POST", "/api/fs/list", `{"path":"/"}`, "")
+	token := loginToken(t, a)
+	w := request(a, "POST", "/api/fs/list", `{"path":"/"}`, token)
 	if w.Code != 200 || payload(t, w)["data"].(map[string]any)["total"] != float64(0) {
 		t.Fatal("empty file list failed")
 	}
-	if request(a, "POST", "/api/fs/list", `{"path":"/../../etc"}`, "").Code != 404 {
+	if request(a, "POST", "/api/fs/list", `{"path":"/../../etc"}`, token).Code != 404 {
 		t.Fatal("unexpected folder exposed")
 	}
 	for _, path := range []string{"/api/auth/register", "/api/admin/storage/list", "/api/fs/put", "/api/fs/get", "/api/fs/remove", "/api/fs/search", "/api/task/upload", "/dav", "/s3", "/metrics", "/debug/pprof/", "/config.json", "/users.json", "/third-party/provenance.json"} {
-		if request(a, "GET", path, "", "").Code != 404 || request(a, "POST", path, "{}", "").Code == 200 {
-			t.Fatal("removed route unexpectedly available:", path)
+		for _, auth := range []string{"", token} {
+			if request(a, "GET", path, "", auth).Code != 404 || request(a, "POST", path, "{}", auth).Code == 200 {
+				t.Fatal("removed route unexpectedly available:", path)
+			}
 		}
-	}
-	a.cfg.GuestEnabled = false
-	if request(a, "GET", "/api/me", "", "").Code != 401 || request(a, "POST", "/api/fs/list", `{"path":"/"}`, "").Code != 401 {
-		t.Fatal("disabled guest still accepted")
 	}
 }
 
@@ -298,13 +303,13 @@ func TestLoopbackConfigAndDataLock(t *testing.T) {
 
 func TestOriginalStyleAssetsAndNoRegistrationUI(t *testing.T) {
 	a, _ := fixture(t)
-	for _, path := range []string{"/", "/@login", "/@manage/profile", "/app.js", "/style.css", "/logo.svg", "/corner-top.svg", "/corner-bottom.svg"} {
+	for _, path := range []string{"/@login", "/app.js?v=" + buildVersion, "/style.css?v=" + buildVersion, "/logo.svg", "/corner-top.svg", "/corner-bottom.svg"} {
 		w := request(a, "GET", path, "", "")
 		if w.Code != 200 || w.Header().Get("Content-Security-Policy") == "" {
 			t.Fatal("missing page or asset", path, w.Code)
 		}
-		if path == "/" && (strings.Contains(w.Body.String(), "注册") || !strings.Contains(w.Body.String(), "OpenList")) {
-			t.Fatal("unexpected home page")
+		if path == "/@login" && (strings.Contains(w.Body.String(), "注册") || !strings.Contains(w.Body.String(), "OpenList")) {
+			t.Fatal("unexpected login page")
 		}
 	}
 }

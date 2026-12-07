@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io"
 	"io/fs"
 	"mime"
@@ -21,6 +22,9 @@ import (
 
 //go:embed web/*
 var webFiles embed.FS
+
+// 同一份模板按登录状态输出页面；游客只能收到登录表单，不能拿到文件页或资料页 HTML。
+var pageTemplate = template.Must(template.ParseFS(webFiles, "web/index.html"))
 
 const sessionCookie = "openlist_session"
 
@@ -52,6 +56,7 @@ type App struct {
 }
 
 func newApp(cfg Config, store *Store) *App {
+	cfg.GuestEnabled = false
 	assets, _ := fs.Sub(webFiles, "web")
 	// A fixed, non-secret dummy account makes unknown usernames perform the same KDF.
 	salt := base64.RawURLEncoding.EncodeToString(make([]byte, 16))
@@ -91,19 +96,45 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/", "/@login", "/@manage/profile":
-		w.Header().Set("Cache-Control", "no-cache")
-		clone := r.Clone(r.Context())
-		clone.URL.Path = "/"
-		a.static.ServeHTTP(w, clone)
-	case "/@manage", "/@manage/":
-		http.Redirect(w, r, "/@manage/profile", http.StatusFound)
+	case "/@login":
+		a.page(w, r, "login", false)
+	case "/", "/@manage", "/@manage/", "/@manage/profile":
+		// 页面入口和接口使用同一套服务端会话检查，不依赖浏览器隐藏元素来保护内容。
+		w.Header().Set("Cache-Control", "no-store")
+		if _, ok := a.authenticated(r); !ok {
+			a.clearCookie(w, r)
+			http.Redirect(w, r, "/@login", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/@manage" || r.URL.Path == "/@manage/" {
+			http.Redirect(w, r, "/@manage/profile", http.StatusFound)
+			return
+		}
+		view := "home"
+		if r.URL.Path == "/@manage/profile" {
+			view = "profile"
+		}
+		a.page(w, r, view, true)
 	case "/app.js", "/style.css", "/logo.svg", "/corner-top.svg", "/corner-bottom.svg":
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		a.static.ServeHTTP(w, r)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (a *App) page(w http.ResponseWriter, r *http.Request, view string, authenticated bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if r.Method == http.MethodHead {
+		return
+	}
+	_ = pageTemplate.Execute(w, struct {
+		View          string
+		Authenticated bool
+		SiteTitle     string
+		AssetVersion  string
+	}{view, authenticated, a.cfg.SiteTitle, buildVersion})
 }
 
 func (a *App) api(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +154,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	case "POST /api/auth/login", "POST /api/auth/login/hash":
 		a.login(w, r)
 	case "GET /api/me":
-		user, ok := a.current(w, r, a.cfg.GuestEnabled)
+		user, ok := a.current(w, r)
 		if ok {
 			response(w, 200, "success", publicUser(user))
 		}
@@ -138,9 +169,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		a.clearCookie(w, r)
 		response(w, 200, "success", nil)
 	case "POST /api/me", "PATCH /api/me":
-		a.updatePassword(w, r)
+		a.updateAccount(w, r)
 	case "POST /api/fs/list":
-		if _, ok := a.current(w, r, a.cfg.GuestEnabled); !ok {
+		if _, ok := a.current(w, r); !ok {
 			return
 		}
 		var req struct {
@@ -350,10 +381,12 @@ func requestToken(r *http.Request) string {
 	return ""
 }
 
-func (a *App) current(w http.ResponseWriter, r *http.Request, guest bool) (Account, bool) {
+// authenticated 只验证真实账号会话；不存在游客身份回退。
+// 页面调用时重定向到登录页，接口调用时由 current 返回 HTTP 401。
+func (a *App) authenticated(r *http.Request) (Account, bool) {
 	token := requestToken(r)
-	if token == "" && guest {
-		return Account{Username: "guest", Role: 1}, true
+	if token == "" {
+		return Account{}, false
 	}
 	key := sha256.Sum256([]byte(token))
 	a.mu.Lock()
@@ -365,11 +398,18 @@ func (a *App) current(w http.ResponseWriter, r *http.Request, guest bool) (Accou
 	a.mu.Unlock()
 	user, exists := a.store.get(session.Username)
 	if !ok || !exists || user.Version != session.Version {
-		a.clearCookie(w, r)
-		response(w, 401, "Please sign in", nil)
 		return Account{}, false
 	}
 	return user, true
+}
+
+func (a *App) current(w http.ResponseWriter, r *http.Request) (Account, bool) {
+	user, ok := a.authenticated(r)
+	if !ok {
+		a.clearCookie(w, r)
+		response(w, 401, "Please sign in", nil)
+	}
+	return user, ok
 }
 
 func publicUser(user Account) map[string]any {
@@ -379,19 +419,36 @@ func publicUser(user Account) map[string]any {
 	}
 }
 
-func (a *App) updatePassword(w http.ResponseWriter, r *http.Request) {
-	user, ok := a.current(w, r, false)
+func (a *App) updateAccount(w http.ResponseWriter, r *http.Request) {
+	user, ok := a.current(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		Current string `json:"current_password"`
-		New     string `json:"password"`
+		Current string  `json:"current_password"`
+		New     *string `json:"password"`
+		Name    *string `json:"username"`
 	}
 	if !decodeRequest(w, r, &req) {
 		return
 	}
-	if err := validatePassword(req.New); err != nil || len(req.Current) > 128 {
+	if req.New == nil && req.Name == nil {
+		response(w, 400, "No account changes requested", nil)
+		return
+	}
+	newName := user.Username
+	if req.Name != nil {
+		if err := validateUsername(*req.Name); err != nil {
+			response(w, 400, "Username must contain 1 to 64 bytes using letters, numbers, dot, underscore or hyphen", nil)
+			return
+		}
+		newName = *req.Name
+	}
+	if req.New == nil && newName == user.Username {
+		response(w, 400, "No account changes requested", nil)
+		return
+	}
+	if len(req.Current) > 128 || (req.New != nil && validatePassword(*req.New) != nil) {
 		response(w, 400, "New password must contain at least 12 characters and at most 128 bytes", nil)
 		return
 	}
@@ -409,8 +466,14 @@ func (a *App) updatePassword(w http.ResponseWriter, r *http.Request) {
 		response(w, 401, "Current password is incorrect", nil)
 		return
 	}
-	if err := a.store.changePassword(user.Username, req.New); err != nil {
-		response(w, 500, "Could not save the new password", nil)
+	if err := a.store.updateAccount(user.Username, latest.Version, newName, req.New); err != nil {
+		if errors.Is(err, errUsernameTaken) {
+			response(w, 409, "Username is already in use", nil)
+		} else if errors.Is(err, errAccountChanged) {
+			response(w, 401, "Please sign in", nil)
+		} else {
+			response(w, 500, "Could not save the account", nil)
+		}
 		return
 	}
 	a.mu.Lock()

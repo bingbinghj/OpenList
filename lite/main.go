@@ -21,18 +21,19 @@ import (
 	"time"
 )
 
-const buildVersion = "1.0.0"
+const buildVersion = "1.0.1"
 
 type Config struct {
-	Listen       string `json:"listen"`
-	SiteTitle    string `json:"site_title"`
-	PublicURL    string `json:"public_url"`
-	GuestEnabled bool   `json:"guest_enabled"`
-	MaxUsers     int    `json:"max_users"`
+	Listen    string `json:"listen"`
+	SiteTitle string `json:"site_title"`
+	PublicURL string `json:"public_url"`
+	// 保留旧配置字段以便原位升级；精简站点统一要求登录，此开关不再允许放行游客。
+	GuestEnabled bool `json:"guest_enabled"`
+	MaxUsers     int  `json:"max_users"`
 }
 
 func defaultConfig() Config {
-	return Config{Listen: "127.0.0.1:5244", SiteTitle: "OpenList", GuestEnabled: true, MaxUsers: 32}
+	return Config{Listen: "127.0.0.1:5244", SiteTitle: "OpenList", GuestEnabled: false, MaxUsers: 32}
 }
 
 func main() {
@@ -168,10 +169,23 @@ func loadConfig(path string) (Config, error) {
 	if err := readJSON(path, &cfg); err != nil {
 		return cfg, err
 	}
-	return cfg, validateConfig(&cfg)
+	legacyGuest := cfg.GuestEnabled
+	if err := validateConfig(&cfg); err != nil {
+		return cfg, err
+	}
+	// 旧版安装可能显式写入 true。启动时原子迁移为 false，并保留账号、端口和站点设置。
+	// 迁移写入失败时拒绝启动，不使用旧版的游客权限继续提供内容。
+	if legacyGuest {
+		if err := saveJSON(path, cfg); err != nil {
+			return cfg, fmt.Errorf("could not disable legacy guest access: %w", err)
+		}
+	}
+	return cfg, nil
 }
 
 func validateConfig(cfg *Config) error {
+	// 即使调用方直接构造配置或沿用旧字段，也不能重新开启游客内容访问。
+	cfg.GuestEnabled = false
 	address, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil || !address.Addr().IsLoopback() {
 		return errors.New("listen must be a literal loopback IP, such as 127.0.0.1:5244")

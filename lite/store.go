@@ -21,6 +21,11 @@ import (
 
 const passwordIterations = 210000
 
+var (
+	errUsernameTaken  = errors.New("username is already in use")
+	errAccountChanged = errors.New("account changed; please sign in again")
+)
+
 type Account struct {
 	ID         int    `json:"id"`
 	Username   string `json:"username"`
@@ -230,4 +235,46 @@ func (s *Store) changePassword(name, password string) error {
 		return nil
 	}
 	return fmt.Errorf("account %q does not exist", name)
+}
+
+// updateAccount 在同一个锁和同一次原子写入中更新用户名及可选密码。
+// 账号 ID、角色与其他账号保持不变；写盘失败不会先修改内存中的账号。
+// expectedVersion 防止密码验证期间账号已被其他操作修改后仍接受旧的验证结果。
+func (s *Store) updateAccount(name string, expectedVersion uint64, newName string, password *string) error {
+	if err := validateUsername(newName); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, account := range s.accounts {
+		if account.Username == newName && account.Username != name {
+			return errUsernameTaken
+		}
+	}
+	for i, account := range s.accounts {
+		if account.Username != name {
+			continue
+		}
+		if account.Version != expectedVersion {
+			return errAccountChanged
+		}
+		updated := append([]Account(nil), s.accounts...)
+		updated[i].Username = newName
+		if password != nil {
+			salt, hash, err := newPassword(*password)
+			if err != nil {
+				return err
+			}
+			updated[i].Salt, updated[i].Hash = salt, hash
+			updated[i].Iterations = passwordIterations
+		}
+		// 用户名同样属于账号身份；更新版本会使尚未清理的旧会话也立即失效。
+		updated[i].Version++
+		if err := saveJSON(s.path, updated); err != nil {
+			return err
+		}
+		s.accounts = updated
+		return nil
+	}
+	return errAccountChanged
 }

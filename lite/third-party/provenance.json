@@ -9,7 +9,7 @@
     "corner-top.svg": "5a56865a0a4b3ea14b994fbd1c7059fda41b06cdf5d31aa7d9bb731b633631ce",
     "logo.svg": "fe09f04c24101c9b4b8baada86cf77913bc50731082b102f61ad6260626b43db"
   },
-  "changes": "Login background artwork reused; layout adapted to dependency-free HTML/CSS/JS. Backend independently implements a small API subset, without OpenList backend packages.",
+  "changes": "Login spacing, responsive width, typography, filled inputs, subtle buttons, artwork and language/theme icons aligned with the pinned official frontend. Guest and registration entry points removed. Protected HTML and APIs require sessions. The independent standard-library backend supports username and password updates.",
   "installer_reference": {
     "source": "https://raw.githubusercontent.com/OpenListTeam/OpenList-Resource/refs/heads/main/script/v4.sh",
     "version": "1.4.0",
@@ -21,5 +21,7 @@
     "license_source": "https://raw.githubusercontent.com/OpenListTeam/OpenList-Resource/main/LICENSE",
     "changes": "Retain management entry points and colors; replace full server and Docker deployment with the independent Lite installer."
   },
-  "asset_hash_format": "SHA-256 of repository assets after LF line-ending normalization."
+  "asset_hash_format": "SHA-256 of repository assets after LF line-ending normalization.",
+  "hope_ui_source": "https://github.com/OpenListTeam/hope-ui",
+  "hope_ui_commit": "264b7511e37dc6e5a5fb8f67f8801d94a058a700"
 }

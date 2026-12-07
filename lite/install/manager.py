@@ -228,6 +228,8 @@ def install_lite(args):
             else:
                 cfg = read(data/'config.json')
                 cfg['listen'] = f'127.0.0.1:{listen_port}'
+                # 旧版本可能允许游客；更新时只关闭该权限，其他站点设置和账号保持原值。
+                cfg['guest_enabled'] = False
                 if args.site_url:
                     cfg['public_url'] = args.site_url
                 save(data/'config.json',cfg)
