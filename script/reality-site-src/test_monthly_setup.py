@@ -45,6 +45,7 @@ class MonthlySetupTests(unittest.TestCase):
         self.fail_enable = False
         self.fail_disable = False
         self.execute_catchup = False
+        self.catchup_results = []
         self.now = monthly.instant("2026-12-07T18:00:00+08:00")
         self.secret = "monthly-test-token-not-a-production-secret"
         self.api = PanelAPI([monthly.client(autoReset=True, delayStart=True), monthly.client(2)])
@@ -122,6 +123,7 @@ class MonthlySetupTests(unittest.TestCase):
                 state = self.manager.existing_state(config)
                 result = self.module.run_due(config, self.api, state, now=self.now,
                     persist=lambda value: m.save_json(self.paths.sui_monthly_state, value))
+                self.catchup_results.append(result)
                 self.assertFalse(result["errors"])
         if kwargs.get("check", True) and code:
             raise RuntimeError("simulated nonzero systemd command")
@@ -183,6 +185,10 @@ class MonthlySetupTests(unittest.TestCase):
         self.assertNotIn(self.secret, self.output.getvalue())
         self.assertTrue(self.enabled)
         self.assertEqual(len(self.catchups()), 1)
+        self.assertEqual(len(self.catchup_results), 1)
+        self.assertIsNone(self.catchup_results[0]["due"])
+        self.assertEqual(self.catchup_results[0]["state"]["clients"], {})
+        self.assertIn("已安排一次锁外账本补查", self.output.getvalue())
         self.assertTrue(any(args[:3] == ["systemctl", "enable", "--now"] and locked
                             for args, locked in self.calls))
         self.assertIn("--wait-lock 30", self.paths.sui_monthly_service.read_text("utf-8"))
@@ -330,6 +336,26 @@ class MonthlySetupTests(unittest.TestCase):
                 raise RuntimeError("action failed")
         self.assertEqual(len(self.catchups()), 1)
 
+    def test_quiet_guard_executes_real_future_catchup_after_release_without_api_changes(self):
+        config, state = self.seed()
+        before = copy.deepcopy(self.api.data)
+        self.execute_catchup = True
+        # 不只 mock 调度：runner 实际读取正式计划和账本并执行 run_due，
+        # 静默仍在释放锁后补查；首日前不得清零或延期任何用户。
+        with self.manager.guard_existing(announce=False):
+            self.assertTrue(self.locked)
+            self.assertEqual(self.catchups(), [])
+        self.assertFalse(self.locked)
+        self.assertEqual(len(self.catchups()), 1)
+        self.assertEqual(len(self.catchup_results), 1)
+        self.assertIsNone(self.catchup_results[0]["due"])
+        self.assertEqual(self.catchup_results[0]["changed"], [])
+        self.assertEqual(self.catchup_results[0]["errors"], [])
+        self.assertEqual(self.api.saves, [])
+        self.assertEqual(self.api.data, before)
+        self.assertEqual(self.manager.existing_state(config), state)
+        self.assertEqual(self.output.getvalue(), "")
+
     def test_guard_preserves_already_paused_timer(self):
         self.seed(enabled=False)
         with self.manager.guard_existing():
@@ -355,41 +381,65 @@ class MonthlySetupTests(unittest.TestCase):
         self.assertTrue(self.deployment.sui_monthly_sync_failed)
 
     def test_inconsistent_receipt_blocks_post_lock_check_without_rolling_back(self):
-        self.seed()
-        with self.manager.guard_existing():
-            receipt = m.read_json(self.paths.sui_monthly_receipt)
-            receipt["endpoint"]["port"] = 4444
-            m.save_json(self.paths.sui_monthly_receipt, receipt)
-        self.assertEqual(self.catchups(), [])
-        self.assertIn("未能安排", self.output.getvalue())
+        for announce in (True, False):
+            with self.subTest(announce=announce):
+                self.seed()
+                previous_output = len(self.output.getvalue())
+                with self.manager.guard_existing(announce=announce):
+                    receipt = m.read_json(self.paths.sui_monthly_receipt)
+                    receipt["endpoint"]["port"] = 4444
+                    m.save_json(self.paths.sui_monthly_receipt, receipt)
+                self.assertEqual(self.catchups(), [])
+                output = self.output.getvalue()[previous_output:]
+                if announce:
+                    self.assertIn("未能安排", output)
+                else:
+                    self.assertEqual(output, "")
 
     def test_new_certificate_clears_old_ca_and_preserves_public_host_and_ledger(self):
         config, _ = self.seed(ca="/etc/s-ui/old-ca.pem")
         state = self.due_state(config, pending=True)
         self.seed(state=state, ca="/etc/s-ui/old-ca.pem")
-        with self.manager.guard_existing():
+        before = copy.deepcopy(self.api.data)
+        with self.manager.guard_existing(announce=False):
             self.manager.sync_endpoint(self.service,
                 m.sui_url("https://127.0.0.1:3095/next-panel/", "127.0.0.1"),
-                token=self.secret, replace_ca=True)
+                token=self.secret, replace_ca=True, announce=False)
         updated = m.read_json(self.paths.sui_monthly_config)
         self.assertNotIn("ca_file", updated["endpoint"])
         self.assertEqual(updated["endpoint"]["host"], config["endpoint"]["host"])
         self.assertEqual(updated["endpoint"]["path"], "/next-panel/")
-        self.assertEqual(m.read_json(self.paths.sui_monthly_state)["clients"], state["clients"])
+        updated_state = self.manager.existing_state(updated)
+        self.assertEqual(updated_state["clients"], state["clients"])
+        self.assertNotEqual(updated_state["plan_hash"], state["plan_hash"])
+        self.assertEqual(updated["first_reset"], config["first_reset"])
+        self.assertEqual(m.read_json(self.paths.sui_monthly_receipt)["endpoint"], updated["endpoint"])
+        self.assertEqual(self.api.data, before)
+        self.assertEqual(self.api.saves, [])
         self.assertEqual(len(self.catchups()), 1)
+        self.assertEqual(self.output.getvalue(), "")
 
     def test_panel_endpoint_sync_preserves_ca_complete_ledger_and_paused_timer(self):
         config, _ = self.seed(enabled=False, ca="/etc/s-ui/old-ca.pem")
         state = self.due_state(config)
         self.seed(state=state, enabled=False, ca="/etc/s-ui/old-ca.pem")
-        with self.manager.guard_existing():
+        before = copy.deepcopy(self.api.data)
+        with self.manager.guard_existing(announce=False):
             self.manager.sync_endpoint(self.service,
-                m.sui_url("https://127.0.0.1:2095/private-panel/", "127.0.0.1"), token=self.secret)
+                m.sui_url("https://127.0.0.1:2095/private-panel/", "127.0.0.1"),
+                token=self.secret, announce=False)
         updated = m.read_json(self.paths.sui_monthly_config)
         self.assertEqual(updated["endpoint"]["ca_file"], "/etc/s-ui/old-ca.pem")
         self.assertEqual(updated["endpoint"]["host"], config["endpoint"]["host"])
-        self.assertEqual(m.read_json(self.paths.sui_monthly_state)["clients"], state["clients"])
+        updated_state = self.manager.existing_state(updated)
+        self.assertEqual(updated_state["clients"], state["clients"])
+        self.assertNotEqual(updated_state["plan_hash"], state["plan_hash"])
+        self.assertEqual(updated["first_reset"], config["first_reset"])
+        self.assertEqual(m.read_json(self.paths.sui_monthly_receipt)["endpoint"], updated["endpoint"])
+        self.assertEqual(self.api.data, before)
+        self.assertEqual(self.api.saves, [])
         self.assertEqual(self.catchups(), [])
+        self.assertEqual(self.output.getvalue(), "")
 
     def test_token_refresh_catches_only_latest_period_once(self):
         config, _ = self.seed()

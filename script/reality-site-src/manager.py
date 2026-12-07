@@ -40,7 +40,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 # 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
@@ -2190,7 +2190,7 @@ class SuiBinder:
 
     def panel(self, settings, args, *, enabled):
         # 与无人值守月度任务共用同一把锁，切换监听时不能同时清零/延期用户。
-        with SuiMonthlyManager(self.deployment).guard_existing():
+        with SuiMonthlyManager(self.deployment).guard_existing(announce=False):
             return self._panel(settings, args, enabled=enabled)
 
     def _panel(self, settings, args, *, enabled):
@@ -2258,7 +2258,7 @@ class SuiBinder:
                 "previous_listen": previous, "closed": not enabled, "endpoint": asdict(endpoint),
                 "backup": str(snapshot.folder),
                 "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
-            SuiMonthlyManager(self.deployment).sync_endpoint(service, endpoint, token=token)
+            SuiMonthlyManager(self.deployment).sync_endpoint(service, endpoint, token=token, announce=False)
         except Exception as error:
             snapshot.restore()
             if changed:
@@ -2300,7 +2300,7 @@ class SuiBinder:
 
     def bind(self, settings, args):
         # 已配置月度计划时，证书切换和计划入口更新必须在同一把锁内完成。
-        with SuiMonthlyManager(self.deployment).guard_existing():
+        with SuiMonthlyManager(self.deployment).guard_existing(announce=False):
             return self._bind(settings, args)
 
     def _bind(self, settings, args):
@@ -2369,7 +2369,7 @@ class SuiBinder:
                 save_json(self.paths.sui_panel, panel)
             # 本动作已用系统 CA 验收新证书，月度计划不再继承旧自签名 CA。
             SuiMonthlyManager(self.deployment).sync_endpoint(service, endpoints[0], token=token,
-                                                             replace_ca=True)
+                                                             replace_ca=True, announce=False)
         except Exception as error:
             snapshot.restore()
             if changed:
@@ -2529,12 +2529,13 @@ class SuiMonthlyManager:
         return self.run(["systemctl", "is-enabled", "--quiet", self.TIMER],
                         check=False, quiet=True).returncode == 0
 
-    def post_lock_check(self, allowed):
+    def post_lock_check(self, allowed, *, announce=True):
         """释放锁后安排一次补查，避免 Persistent/OnBoot 事件在持锁时被消费。
 
         start --no-block 不停止、重启正在写 API 的 oneshot。助手拿锁后重读
         配置，并依据日期和完整账本决定跳过/回读/重置；不能把补查理解成
         立即清零。既有停用计划及恢复同步失败的计划均不能被此兜底恢复。
+        announce 只决定终端提示：非账单动作仍补查，正常信息留在账单菜单。
         """
         if not allowed or getattr(self.deployment, "sui_monthly_sync_failed", False):
             return
@@ -2556,10 +2557,12 @@ class SuiMonthlyManager:
             if not self.timer_enabled():
                 return
             self.run(["systemctl", "start", "--no-block", self.SERVICE], quiet=True)
-            say("已安排一次锁外账本补查：首日前跳过，逾期仅检查最近账期，未决请求不重新清零。")
+            if announce:
+                say("已安排一次锁外账本补查：首日前跳过，逾期仅检查最近账期，未决请求不重新清零。")
         except Exception:
             # 这是附属调度；失败不能回滚已成功的证书/监听或覆盖管理员并发更新。
-            say("锁外月度补查未能安排；请保留原账本，使用菜单 12 核对 timer 与连接。")
+            if announce:
+                say("锁外月度补查未能安排；请保留原账本，使用菜单 12 核对 timer 与连接。")
 
     @contextmanager
     def lock(self):
@@ -2589,7 +2592,7 @@ class SuiMonthlyManager:
             os.close(fd)
 
     @contextmanager
-    def guard_existing(self):
+    def guard_existing(self, *, announce=True):
         # 未安装月度计划时，原有证书/面板功能完全按原流程执行。
         if not self.paths.sui_monthly_config.exists() and not self.paths.sui_monthly_config.is_symlink():
             yield
@@ -2604,7 +2607,7 @@ class SuiMonthlyManager:
                 yield
         finally:
             # 包括管理员取消/操作回滚：持锁期间错过的到期事件仍需补查。
-            self.post_lock_check(allowed)
+            self.post_lock_check(allowed, announce=announce)
 
     def check_instance(self, config, service):
         self.private(self.paths.sui_monthly_receipt)
@@ -2615,7 +2618,7 @@ class SuiMonthlyManager:
             raise RuntimeError("月度计划与当前 S-UI 实例不一致，未重绑定或清空账本。")
         return receipt
 
-    def sync_endpoint(self, service, endpoint, *, token, ca_file=None, replace_ca=False, verify=True):
+    def sync_endpoint(self, service, endpoint, *, token, ca_file=None, replace_ca=False, verify=True, announce=True):
         """调用者已持有月度锁：更新本机入口与 plan_hash，保留完成/未决记录。"""
         config = self.existing()
         if config is None:
@@ -2643,7 +2646,8 @@ class SuiMonthlyManager:
         receipt["endpoint"] = new_config["endpoint"]
         receipt["updated_at"] = self.clock().isoformat()
         self.module.write_private_json(self.paths.sui_monthly_receipt, receipt)
-        say("已同步月度任务的本机 API 入口，首次账单日和已有完成/未决账本保持原样。")
+        if announce:
+            say("已同步月度任务的本机 API 入口，首次账单日和已有完成/未决账本保持原样。")
 
     def sync_after_recovery(self, service, endpoint, *, token):
         """S-UI 已完成 API 局部恢复；附属计划失败不能触发整库恢复覆盖并发设置。"""
@@ -2651,7 +2655,7 @@ class SuiMonthlyManager:
             return
         try:
             # 恢复入口已经通过 API/socket 验收；月度写前仍有自身的 links/Host 检查。
-            self.sync_endpoint(service, endpoint, token=token, verify=False)
+            self.sync_endpoint(service, endpoint, token=token, verify=False, announce=False)
         except Exception:
             self.deployment.sui_monthly_sync_failed = True
             try:

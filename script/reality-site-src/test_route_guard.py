@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
@@ -230,6 +231,7 @@ class MonthlyLock:
     def __init__(self):
         self.locked = False
         self.post_checks = []
+        self.post_announcements = []
 
     @contextlib.contextmanager
     def lock(self):
@@ -241,10 +243,11 @@ class MonthlyLock:
         finally:
             self.locked = False
 
-    def post_lock_check(self, allowed):
+    def post_lock_check(self, allowed, *, announce=True):
         if self.locked:
             raise AssertionError("补查必须在锁外")
         self.post_checks.append(allowed)
+        self.post_announcements.append(announce)
 
 
 @unittest.skipUnless(os.name != "posix" or os.geteuid() == 0,
@@ -285,6 +288,7 @@ class InstallationTests(unittest.TestCase):
         self.settings = host.Settings(domain="files.example.com")
         self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(patch.dict(os.environ, {"SUI_API_TOKEN": "route-fixture-token"}))
+        self.real_ask = host.ask
         self.answer = self.stack.enter_context(patch.object(host, "ask", return_value="APPLY"))
         if os.name != "posix":
             # Windows NTFS没有0600语义；其余文件类型/链接/内容检查保留。
@@ -317,6 +321,15 @@ class InstallationTests(unittest.TestCase):
     def install(self):
         return self.manager.setup(self.settings, self.args)
 
+    @contextlib.contextmanager
+    def keyboard(self, answers):
+        # 输入边界只模拟键盘；实际 ask 的去空白和回车取默认逻辑必须参与，
+        # 避免直接 mock ask 返回默认值而漏掉真实终端回车不全选的问题。
+        with patch.object(host, "ask", self.real_ask), \
+             patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: True)), \
+             patch("builtins.input", side_effect=answers) as keyboard:
+            yield keyboard
+
     def test_success_saves_only_native_base_config_under_shared_lock(self):
         before = copy.deepcopy(self.api.config)
         result = self.install()
@@ -326,6 +339,7 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(self.api.saves[0]["configBase"], "1")
         self.assertEqual(self.api.config["route"]["rules"][5:], before["route"]["rules"])
         self.assertEqual(self.lock.post_checks, [False])
+        self.assertEqual(self.lock.post_announcements, [False])
         self.assertFalse(self.lock.locked)
         self.assertEqual(len(self.backups), 1)
         self.assertEqual(len([call for call in self.calls if "decompile" in call]), 2)
@@ -490,6 +504,69 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(self.api.saves, [])
         self.assertEqual(len(list(self.paths.backups.glob("*/base-candidate.json"))), 1)
         self.assertFalse(self.manager.receipt_path.exists())
+
+    def test_keyboard_enter_selects_every_enabled_proxy_type_and_excludes_other_inbounds(self):
+        # 覆盖协议白名单中的每一种代理；混入非代理及停用入站，确保回车
+        # 全选的是当前可选列表，不是数据库中的全部入站或固定的两个协议。
+        extra_types = sorted(guard.PROXY_TYPES - {"vless", "tuic"})
+        self.api.inventory["inbounds"].extend(
+            {"id": index, "type": kind, "tag": kind + "-extra", "enable": True}
+            for index, kind in enumerate(extra_types, 5))
+        self.api.inventory["inbounds"].append(
+            {"id": 99, "type": "tun", "tag": "unrelated-tun", "enable": True})
+        self.args.sui_inbound_tags = None
+        expected = ["vless-v4", "tuic-v6"] + [kind + "-extra" for kind in extra_types]
+        with self.keyboard(["", "APPLY"]) as keyboard:
+            result = self.install()
+        self.assertEqual(result["parameters"]["inbound_tags"], expected)
+        self.assertEqual(result["managed"]["rules"][0]["inbound"], expected)
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(keyboard.call_count, 2)
+        prompt = keyboard.call_args_list[0].args[0]
+        self.assertIn("回车全选", prompt)
+        self.assertIn("[" + ",".join(map(str, range(1, len(expected) + 1))) + "]", prompt)
+        for excluded in ("frp-service", "disabled", "unrelated-tun"):
+            self.assertNotIn(excluded, result["parameters"]["inbound_tags"])
+
+    def test_keyboard_enter_replaces_previous_subset_with_all_currently_selectable_inbounds(self):
+        self.args.sui_inbound_tags = "vless-v4"
+        first = self.install()
+        self.assertEqual(first["parameters"]["inbound_tags"], ["vless-v4"])
+        # 真实写入旧子集回执后重新安装；回车不能继承上次子集而漏掉 TUIC。
+        self.args.sui_inbound_tags = None
+        with self.keyboard(["", "APPLY"]):
+            repeated = self.install()
+        self.assertEqual(repeated["parameters"]["inbound_tags"], ["vless-v4", "tuic-v6"])
+        self.assertEqual(guard.private_read(self.manager.receipt_path)["parameters"]["inbound_tags"],
+                         ["vless-v4", "tuic-v6"])
+        self.assertEqual(len(self.api.saves), 2)
+
+    def test_keyboard_manual_subset_remains_selectable_and_deduplicated(self):
+        self.args.sui_inbound_tags = None
+        with self.keyboard([" 2, 2 ", "APPLY"]):
+            result = self.install()
+        self.assertEqual(result["parameters"]["inbound_tags"], ["tuic-v6"])
+        self.assertEqual(result["managed"]["rules"][0]["inbound"], ["tuic-v6"])
+        self.assertEqual(len(self.api.saves), 1)
+
+    def test_keyboard_invalid_selection_stops_before_backup_review_or_post(self):
+        self.args.sui_inbound_tags = None
+        for value in ("0", "3", "-1", "1,a", "1,,2", "1.0"):
+            with self.subTest(value=value), self.keyboard([value]) as keyboard:
+                with self.assertRaisesRegex(ValueError, "有效的入站序号|超出列表"):
+                    self.install()
+                self.assertEqual(keyboard.call_count, 1, "无效选择不能进入 APPLY 确认")
+            self.assertEqual(self.api.saves, [])
+            self.assertEqual(self.backups, [])
+            self.assertFalse(self.manager.receipt_path.exists())
+
+    def test_explicit_valid_tag_subset_bypasses_only_the_index_prompt(self):
+        self.args.sui_inbound_tags = "tuic-v6"
+        result = self.install()
+        self.assertEqual(result["parameters"]["inbound_tags"], ["tuic-v6"])
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(self.answer.call_count, 1, "显式 tag 仍需最终 APPLY 确认")
+        self.assertNotIn("选择入站序号", self.answer.call_args.args[0])
 
     def test_nonproxy_disabled_or_unknown_inbound_cannot_be_selected(self):
         for tags in ("frp-service", "disabled", "unknown"):

@@ -471,7 +471,8 @@ class RouteGuard:
                 yield
         finally:
             # 仅对原本启用的月度计划补查；不 enable/重启任意用户任务。
-            self.monthly.post_lock_check(allowed)
+            # 路由菜单不显示账单提示，但仍保留释放锁后的正常补查。
+            self.monthly.post_lock_check(allowed, announce=False)
 
     def endpoint(self, args, service, previous):
         # 当前 DB 的端口/路径/监听优先；旧路由回执仅在二进制身份也匹配时
@@ -494,9 +495,10 @@ class RouteGuard:
         if given is not None:
             tags = [valid_tag(tag.strip()) for tag in str(given).split(",") if tag.strip()]
         else:
-            old_tags = old_parameters.get("inbound_tags", [])
-            default = ",".join(str(index) for index, row in enumerate(selectable, 1) if row["tag"] in old_tags)
-            selected = self.host.ask("选择入站序号，多个用逗号分隔（不自动全选）", default)
+            # 回车始终全选本轮显示的已启用代理入站，包括已有回执时；手工
+            # 输入序号仍可选子集。停用或非代理入站不属于 selectable。
+            default = ",".join(str(index) for index in range(1, len(selectable) + 1))
+            selected = self.host.ask("选择入站序号（回车全选，多个用逗号分隔）", default)
             if not re.fullmatch(r"\d+(?:\s*,\s*\d+)*", selected):
                 raise ValueError("请明确输入有效的入站序号。")
             indices = list(dict.fromkeys(int(value.strip()) for value in selected.split(",")))
