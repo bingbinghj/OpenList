@@ -45,6 +45,11 @@ jobs:
           python3 -m unittest discover -s script/reality-site-src -p 'test_*.py'
           python3 script/reality-site-src/generate.py --check
           bash -n script/reality-site.sh
+      - name: Validate monthly private files and installer as Linux root
+        working-directory: script/reality-site-src
+        # 仅在临时测试目录验证 root 权限、原子写入、锁和安装接线；API/systemd 使用模拟器。
+        # 真实 systemd-analyze 只解析自然月日历，不启动实际服务或接触面板。
+        run: sudo python3 -B -m unittest -v test_monthly.PrivateFileTests test_monthly_setup
       - name: Package Linux releases
         run: python3 lite/tools/package.py --output lite/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

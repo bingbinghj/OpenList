@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 精简 OpenList / acme.sh / Nginx / 已安装 S-UI HTTPS / Debian 官方内核维护；MIT 许可证。
+# 精简 OpenList / acme.sh / Nginx / S-UI HTTPS 与自然月账单 / Debian 官方内核维护；MIT 许可证。
 # Python 引擎维护在 manager.py 中，generate.py 将其完整嵌入此启动模板。
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -Eeuo pipefail
@@ -9,7 +9,7 @@ if [[ "${1:-}" == --version ]]; then
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status/sui-cert/sui-panel-off/sui-panel-on；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status/sui-cert/sui-panel-off/sui-panel-on；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
         exit 0
     fi
 else
@@ -26,6 +26,15 @@ else
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update
                 apt-get install -y --no-install-recommends python3 curl openssl ca-certificates iproute2
+            fi
+            ;;
+    esac
+    case "${1:-}" in
+        sui-monthly-menu|sui-monthly-setup|sui-monthly-status|sui-monthly-stop|sui-monthly-acknowledge)
+            # zoneinfo 使用 Debian/Ubuntu 原生 tzdata，不能靠执行主机默认时区猜账单日。
+            if [[ ! -f /usr/share/zoneinfo/UTC ]]; then
+                apt-get update
+                apt-get install -y --no-install-recommends tzdata
             fi
             ;;
     esac

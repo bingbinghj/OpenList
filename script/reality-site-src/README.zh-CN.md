@@ -4,7 +4,7 @@
 
 脚本负责伪装站、证书和 Nginx，也可为已经安装的 S-UI 面板、订阅绑定现有证书，或收回面板的直接公网监听。它不安装 S-UI、不创建代理入站；这些独立管理动作不加入 OpenList 程序。
 
-版本 `1.2.0` 保留独立的 Debian 官方内核维护菜单，新增 S-UI 证书绑定和公网面板开关。网站的一键安装 `all` 只执行站点、证书和 Nginx；S-UI 及内核动作由操作者单独选择。
+版本 `1.3.0` 保留 Debian 官方内核维护、S-UI 证书绑定和公网面板开关，新增菜单 `12` 管理所选 S-UI 用户的自然月流量重置与到期延期。网站的一键安装 `all` 只执行站点、证书和 Nginx；S-UI、月度计划及内核动作由操作者单独选择。
 
 ## 1. 准备域名和服务器
 
@@ -43,6 +43,7 @@ sh /root/reality-site.sh
 9. 为已安装 S-UI 面板、订阅绑定证书和密钥
 10. 关闭公网面板（仅监听本机）
 11. 恢复公网面板（还原原监听）
+12. S-UI 自然月账单、流量重置与到期延期
 0. 退出
 ```
 
@@ -377,20 +378,22 @@ PURGE
 
 ### 9.4 维护源码与验证范围
 
-维护源为 `manager.py` 和 `launcher.sh.in`。同步单文件发布脚本：
+维护源为 `manager.py`、`sui-monthly-reset.py` 和 `launcher.sh.in`。月度助手同样完整嵌入单文件，不在安装时从外部下载执行。同步发布脚本：
 
 ```bash
 cd script/reality-site-src
 python3 -B generate.py
 python3 -B generate.py --check
-python3 -B -m unittest -v test_manager test_kernel test_sui
+python3 -B -m unittest -v test_manager test_kernel test_sui test_monthly test_monthly_setup
 ```
 
-生成器只输出父目录的 `../reality-site.sh`（即仓库中的 `script/reality-site.sh`），采用 UTF-8/LF 并嵌入完整维护引擎；部署时只需下载这个单文件，无需下载维护源码目录。
+生成器只输出父目录的 `../reality-site.sh`（即仓库中的 `script/reality-site.sh`），采用 UTF-8/LF 并嵌入完整维护引擎和月度助手；部署时只需下载这个单文件，无需下载维护源码目录。
 
 既有内核功能有 31 项本地 mock/解析测试，覆盖已启用 BBR 仍升级新候选、同 ABI 包补丁更新、官方源隔离、来源核验、auto/manual、hold、容器、回退保护、共享包保留及实际 APT 事务守卫；原配置功能有 16 项测试，均已通过。新增 31 项 S-UI 检查也已通过，合计 78 项。S-UI 检查覆盖四键部分更新、交互令牌不回显或额外保存、官方备份、响应丢失后恢复、真实 WAL 已提交变更的一致快照、实际 TLS 的 SNI/域名/叶证书验收、面板只改 Web 监听、重复关闭保留原值、通配监听显示、先关闭 HTTP 再绑定 HTTPS 后恢复，以及并发设置更新时的单键回滚。**新增功能没有在 VPS 上操作真实 S-UI 或内核；真实 TLS 检查仅运行本机临时服务。前述 42 项 Debian 13 隔离检查属于原网站部署验证，不包括新增 S-UI 或内核操作。**
 
 单文件脚本另通过 Bash `-n` 语法检查和 `--version` 验证；`generate.py --check` 确认父目录发布脚本与维护源码一致。所有维护源和生成产物均经过 UTF-8 检查，没有替换字符。
+
+1.3.0 另有 74 项月度助手和 22 项安装器/接线检查，完整套件共 174 项；本机 Windows 164 项通过、10 项按平台跳过。跳过项与 Linux CI 验证边界见第 11 节，不将 Windows 跳过记为已通过。
 
 实现参考 Debian 官方文档：`apt-get(8)` 的模拟、`--no-remove`、认证和自动删除选项；`apt.conf(5)` 的 `Pre-Install-Pkgs` Version 3 协议；Debian kernel handbook 的原生 image/initramfs/引导器钩子。参考加速脚本只作只读对照，没有执行其代码或复制其固定 sysctl 参数。
 
@@ -414,7 +417,7 @@ python3 -B -m unittest -v test_manager test_kernel test_sui
 4. 在令牌弹窗点击 **添加**，填写描述和到期天数，再点击 **添加**。
 5. 立即复制新生成的完整令牌；以后列表仅显示遮罩。脚本需要完整令牌，不能填写 `****`。
 
-如果面板根路径是 `/8888/`，管理员页面为 `/8888/admins`，没有 `#`。脚本运行时会要求输入令牌，输入不显示；无终端时可以使用 `SUI_API_TOKEN` 环境变量或 root 所有、权限 `0600` 的令牌文件。脚本不把令牌写进日志、命令行参数、备份回执或持久状态。
+如果面板根路径是 `/8888/`，管理员页面为 `/8888/admins`，没有 `#`。脚本运行时会要求输入令牌，输入不显示；无终端时可以使用 `SUI_API_TOKEN` 环境变量或 root 所有、权限 `0600` 的令牌文件。菜单 `9–11` 的证书和面板动作不额外保存输入令牌；菜单 `12` 经确认后将令牌保存为独立 root/`0600` 文件供无人值守月度任务使用，见第 11 节。令牌不写进日志、命令行参数、JSON 或 systemd 单元。
 
 ### 10.3 一键绑定面板与订阅 HTTPS
 
@@ -464,7 +467,7 @@ sh /root/reality-site.sh sui-cert \
 
 续期继续由 acme.sh 原有 cron 负责，原 `reload-nginx.sh` 钩子保持原样。S-UI `v1.6.10` 的 Web/Sub 在新 TLS 握手时检查固定证书/密钥文件的 mtime 并重新加载；加载失败时保留旧证书。无需添加 S-UI 续期重启或第二个定时器。
 
-每次操作的备份位于 `/var/lib/reality-site/backups/时间-S-UI动作/`，目录权限 `0700`；完整数据库与设置回执为 `0600`。完整数据库可能包含原账号、已有认证令牌等敏感配置，只保存在 root 私有目录，不会输出其内容。交互或 `SUI_API_TOKEN` 输入的令牌不额外写入状态、回执或钩子；四键回执不包含该令牌。证书绑定状态保存在 `/var/lib/reality-site/s-ui-tls.json`。
+每次操作的备份位于 `/var/lib/reality-site/backups/时间-S-UI动作/`，目录权限 `0700`；完整数据库与设置回执为 `0600`。完整数据库可能包含原账号、已有认证令牌等敏感配置，只保存在 root 私有目录，不会输出其内容。菜单 `9–11` 的交互或 `SUI_API_TOKEN` 输入令牌不额外写入状态、回执或钩子；四键回执不包含该输入令牌。菜单 `12` 的独立令牌文件及备份另按第 11 节管理。证书绑定状态保存在 `/var/lib/reality-site/s-ui-tls.json`。
 
 失败时优先通过仍可访问的本机 API 写回原四键；面板开关失败只写回原 `webListen`，保留其他管理员同期提交的设置。如果重建后 API 完全不可用，才停止该实例、保存故障数据库及 WAL/SHM 原始材料，并用 SQLite 原生备份生成第二份一致快照 `failed-database/s-ui-after.db`，纳入操作期间已提交但仍位于 WAL 的变更。第二份快照通过完整性检查后，才分块原样恢复操作前官方备份并重新启动。完整恢复会还原操作前的数据库状态；操作期间新增账号、流量等已提交数据保留在第二份快照中，不会自动合并，需按实际情况核对恢复。
 
@@ -495,3 +498,131 @@ sh /root/reality-site.sh sui-panel-on --sui-service s-ui.service
 正常开关不停止整个 S-UI 服务、不改变 Web 端口/路径/证书，不修改 `subListen/subPort`、核心或防火墙，也不拦截 FRP、EasyTier、SSH 等业务。`127.0.0.1` 只收回 S-UI 直接公网监听；已有专门指向面板的 Nginx/FRP/DNAT 映射仍能转发到本机，需按这些映射自身配置处理。
 
 实现依据：[官方 v1.6.10 API](https://github.com/alireza0/s-ui/blob/v1.6.10/api/apiV2Handler.go)、[部分设置与 TLS 字段](https://github.com/alireza0/s-ui/blob/v1.6.10/service/setting.go)、[原生证书热加载](https://github.com/alireza0/s-ui/blob/v1.6.10/network/tls.go)、[应用重建](https://github.com/alireza0/s-ui/blob/v1.6.10/app/app.go)。
+
+## 11. S-UI 自然月：重置流量并延长下一期有效期
+
+### 11.1 先在面板确认本期已付截至日
+
+这项功能面向自己管理的所选用户。它保留 UUID、密码、入站关联、节点链接和额度，每个自然月账单边界把本期 `up/down` 清零，并将 `expiry` 延至下一个账单边界。它不是支付系统，不会验证付款，也不会自动操作所有用户。
+
+以北京时间 2026-12-07 配置为例：本期已付截至日为 **2026-12-20 00:00:00**，首次清零应在这一天发生，清零后延期到 **2027-01-20 00:00:00**。12 月 7 日安装不能提前清零，也不能先把有效期延到 1 月。`volume` 原有额度一直保留，只有本期统计归零。
+
+1. 登录 S-UI，点击左侧 **用户**。根路径为 `/8888/` 时，页面是 `/8888/clients`。
+2. 找到需要设置的用户，记录 **ID**。在用户编辑窗口核实额度和当前到期时间。
+3. 将当前到期时间设为本期真实已付截至日，例如 `2026-12-20 00:00:00`。已有更长有效期不要为套用示例而缩短。
+4. 多个所选用户必须具有同一个首次账单边界；不同账单日不能塞进同一计划。
+5. 核实没有全局 `globalReset` 定时重置。脚本遇到全局任务会停止，不会替你修改全局规则。
+6. 按第 10.2 节在 **管理员 → 令牌** 创建有足够有效期的 API 令牌，立即保存完整值。
+
+如果当前 `expiry=0`、已过期或与输入边界不一致，首次安装会拒绝。所选用户的原生 `autoReset/delayStart` 会在安装确认后关闭，避免固定天数重置或首次连接延期与自然月任务冲突；其他用户保持原值。
+
+### 11.2 选择菜单 12，逐项配置
+
+运行 `reality-site` 或 `sh /root/reality-site.sh`，选择 `12`：
+
+```text
+1. 配置/更新计划
+2. 查看日期、账本与 timer
+3. 停用后续自动任务，保留账本
+4. 人工确认已提交的未决请求，不再次清零
+0. 返回/退出
+```
+
+第一次选择 `1` 后，依次操作：
+
+1. 确认脚本发现的 S-UI systemd 服务。多个实例时明确指定 `--sui-service`。
+2. 输入完整公网面板 URL，例如 `https://files.example.com:2095/8888/`。保留真实端口和路径，实际 TCP 连接仍为本机 `127.0.0.1`。
+3. 按隐藏提示粘贴完整 API 令牌。
+4. 输入所选用户 ID；多个 ID 用逗号分隔，例如 `1,2`。
+5. 输入 IANA 时区，默认 `Asia/Shanghai`。不能依赖 VPS 默认时区猜账单日。
+6. 输入首次账单/重置边界，例如 `2026-12-20T00:00:00`。它必须等于这些用户当前的到期时间。
+7. 输入原始账单日号，例如 `20`。29、30、31 遇短月取月底，之后恢复原日号，不累计固定 30 天。
+8. 选择是否在重置后重新启用所选停用用户：`yes` 包括手动停用账号，推荐仅用于自己管理的用户；`no` 保留禁用状态。不要误选不希望自动恢复的账号。
+9. 核对用户、当前有效期、首次边界、下期边界、时区、重新启用策略和 timer 状态。
+10. 输入 `INSTALL` 才保存并安装；其他输入取消。
+
+若入站没有显式 **Addrs**，S-UI 原生恢复用户可能使用请求的 HTTP Host 重建节点链接，因此 URL 必须保留现有节点真实公网服务器域名/IP，不能填 `127.0.0.1`。面板域名与节点服务器不同的情况，先将入站 Addrs 明确设为已有节点服务器，再建立计划。脚本会在任何用户 POST 前检查 Host/Addrs 与现有链接是否一致。
+
+当前 API 的 HTTPS 使用自签名 CA 时追加 `--sui-ca-file /root/old-ca.pem`。月度无人值守任务不接受 `--sui-api-insecure`；面板只监听 IPv6 本机地址时使用 `--sui-connect ::1`。
+
+相同操作也可提供参数，完整令牌仍通过隐藏提示输入：
+
+```bash
+# 以下 ID、域名、服务名和日期均替换为自己的真实值。
+sh /root/reality-site.sh sui-monthly-setup \
+  --sui-service s-ui.service \
+  --sui-url https://files.example.com:2095/8888/ \
+  --sui-connect 127.0.0.1 \
+  --sui-client-ids 1 \
+  --sui-first-reset 2026-12-20T00:00:00 \
+  --sui-timezone Asia/Shanghai \
+  --sui-anchor-day 20 \
+  --sui-reenable yes
+```
+
+提供全部参数也仍需要 `INSTALL` 确认，不存在跳过核对的 `--yes`。输入令牌经确认后保存到 `/etc/reality-site/s-ui-monthly.token`，root 所有、权限 `0600`；JSON、回执、单元和日志只保存令牌文件路径。root 私有安装备份包含所选完整用户对象和旧令牌文件，可能含协议凭据，不应公开。
+
+### 11.3 查看、更新令牌和更换计划
+
+```bash
+# 不调用 API；显示日期、账本摘要及 systemd timer。
+reality-site sui-monthly-status
+
+# 更新连接或输入新令牌；原用户、日期、完成/未决账本全部保留。
+reality-site sui-monthly-setup \
+  --sui-url https://files.example.com:2095/8888/
+```
+
+再次执行默认只更新连接和令牌，不允许悄悄改变原用户、日期或账本。当前已过期的原计划会在释放锁后安排一次补查：可能当场处理最近账期，已经完成的账期和未决请求不会再清零。首次未来边界安装的补查只跳过，不提前修改有效期。
+
+明确更换用户或账单日期时使用 `--sui-new-plan`，提供新的月度参数，再输入 `REPLACE`。旧计划和完整账本保存到本次私有备份；存在 `pending/uncertain/committed_unconfirmed` 等未决记录时拒绝替换。新日期同样必须在未来并等于所选用户当前到期时间。更换计划或更新令牌都保留原 timer 的启用/停用状态。
+
+### 11.4 调度、停用和恢复
+
+timer 使用带指定时区的 `OnCalendar`，另有开机 2 分钟补查和 `Persistent=true`，没有每分钟启动 Python 的轮询。29/30 补二月末，31 使用每月最后一天。账本记录每个用户已经完成或未决的账期，重启或跨过多个账期时只补最近周期一次。
+
+每次执行先取得共享 flock，timer 最多等待 30 秒；等待期间配置发生变化时，拿锁后重读配置和令牌。安装或证书/监听动作释放锁后，只有允许调度、当前 timer 仍启用且配置/账本/回执一致，才安排一次非阻塞补查。它不停止或重启正在执行 API 请求的 oneshot。
+
+```bash
+# 停用后续调度，保留计划、令牌及完成/未决账本。
+reality-site sui-monthly-stop
+
+# 人工核对计划后，明确恢复已停用 timer。
+systemctl enable --now reality-site-s-ui-monthly.timer
+
+# 安排一次补查；日期和账本守卫仍有效，不能用来强制重复清零。
+systemctl start --no-block reality-site-s-ui-monthly.service
+
+# 查看执行结果；日志只输出安全摘要。
+journalctl -u reality-site-s-ui-monthly.service --no-pager -n 50
+```
+
+停用时已有请求可继续完成，不强制终止它。菜单 `9–11`、令牌更新和 `REPLACE` 不会自动恢复原已停用 timer。
+
+### 11.5 文件与失败处理
+
+| 路径 | 用途 |
+| --- | --- |
+| `/etc/reality-site/s-ui-monthly.json` | 服务、API 入口、所选 ID、时区、账单边界 |
+| `/etc/reality-site/s-ui-monthly.token` | 独立 root/0600 完整令牌 |
+| `/var/lib/reality-site/s-ui-monthly-state.json` | 原子保存的完成/未决账本 |
+| `/var/lib/reality-site/s-ui-monthly-setup.json` | 实例与数据库位置等安装回执 |
+| `/run/lock/reality-site-s-ui-monthly.lock` | 与证书/监听动作共用的 flock |
+| `/usr/local/lib/reality-site/sui-monthly-reset.py` | 安装时从单文件解出的助手 |
+| `/etc/systemd/system/reality-site-s-ui-monthly.service` | 一次性执行单元 |
+| `/etc/systemd/system/reality-site-s-ui-monthly.timer` | 自然月与开机补查调度 |
+
+清零请求先持久化意图，再调用单元素 `clients/editbulk`，并读取完整用户核验。响应丢失或中途崩溃时只回读账本与服务端，不再次发送同一清零；数据库已提交但核心应用未证实的请求保持未决。缺失、空 `{}`、不匹配或损坏账本均停止 API 操作，不能删除账本让脚本“从头再来”。
+
+未决请求先在 S-UI 与实际节点核实流量已归零、有效期已延至目标边界，并确认核心生效，再使用菜单 `12 → 4` 人工确认。仅状态证据充分的请求允许记录完成；没有提交证据时不得猜测。参数形式如下：
+
+```bash
+# ID 换成已经实际核验的未决用户；本命令只确认，不重新清零。
+reality-site sui-monthly-acknowledge \
+  --sui-ack-client 1 \
+  --sui-confirm-core-applied
+```
+
+安装失败只按当前完整用户模型恢复原生开关，保留同期流量和有效期，不整库还原。证书/监听动作与月度助手共用锁，成功后同步本机入口与计划指纹，保留完成/未决记录；新证书替换时清除旧 CA，监听切换保留原 CA 和公网 Host。S-UI 已恢复但月度元数据同步失败时尝试停用后续 timer，明确提示人工核查，附属调度失败不会触发覆盖管理员并发设置的整库恢复。
+
+月度功能以 S-UI `v1.6.10` 原生 API 和用户保存行为为基线。74 项助手测试与 22 项安装器/接线测试覆盖账单、重复执行、未知提交、Host/Addrs 竞争、Token、暂停计划、证书入口同步和锁外补查。本机 Windows 的月度检查为 86 项通过、10 项跳过；跳过项需要 Linux root 的真实 flock/私有权限、创建软链接权限或 `systemd-analyze`。真实 Linux 日历解析与 root 文件检查由 CI 执行。测试没有连接或修改实际 VPS 的 S-UI 用户。

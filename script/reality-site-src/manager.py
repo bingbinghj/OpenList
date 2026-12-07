@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
+import copy
 from dataclasses import asdict, dataclass, field
 import datetime
 from functools import cmp_to_key
@@ -28,11 +29,20 @@ import sys
 import tarfile
 import tempfile
 import time
+import types
 import urllib.request
 import urllib.parse
 import warnings
 
-VERSION = "1.2.0"
+try:
+    import fcntl
+except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
+    fcntl = None
+
+VERSION = "1.3.0"
+# 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
+# 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
+MONTHLY_RESET_SOURCE = ""
 MARKER = "# Managed by reality-site-setup"
 INCLUDE_HTTP = "# reality-site-setup HTTP include"
 INCLUDE_STREAM = "# reality-site-setup stream include"
@@ -186,6 +196,14 @@ class Paths:
         self.reload = self.at("/usr/local/lib/reality-site/reload-nginx.sh")
         self.sui_binding = self.at("/var/lib/reality-site/s-ui-tls.json")
         self.sui_panel = self.at("/var/lib/reality-site/s-ui-panel.json")
+        self.sui_monthly_config = self.at("/etc/reality-site/s-ui-monthly.json")
+        self.sui_monthly_token = self.at("/etc/reality-site/s-ui-monthly.token")
+        self.sui_monthly_state = self.at("/var/lib/reality-site/s-ui-monthly-state.json")
+        self.sui_monthly_receipt = self.at("/var/lib/reality-site/s-ui-monthly-setup.json")
+        self.sui_monthly_lock = self.at("/run/lock/reality-site-s-ui-monthly.lock")
+        self.sui_monthly_helper = self.at("/usr/local/lib/reality-site/sui-monthly-reset.py")
+        self.sui_monthly_service = self.at("/etc/systemd/system/reality-site-s-ui-monthly.service")
+        self.sui_monthly_timer = self.at("/etc/systemd/system/reality-site-s-ui-monthly.timer")
         self.patch = self.at("/var/lib/reality-site/sing-box-inbound.patch.json")
 
     def at(self, absolute):
@@ -672,7 +690,9 @@ class Deployment:
         # IPv6 is enabled when the Linux IPv6 stack has a usable interface.
         interfaces = self.paths.at("/proc/net/if_inet6")
         settings.ipv6 = socket.has_ipv6 and interfaces.is_file() and bool(interfaces.read_text().strip())
-        if args.action not in ("site", "status", "sui-panel-off", "sui-panel-on") and not settings.domain:
+        if args.action not in ("site", "status", "sui-panel-off", "sui-panel-on",
+                "sui-monthly-menu", "sui-monthly-setup", "sui-monthly-status",
+                "sui-monthly-stop", "sui-monthly-acknowledge") and not settings.domain:
             settings.domain = ask("网站域名，例如 files.example.com")
         if settings.domain:
             settings.domain = domain(settings.domain)
@@ -1495,6 +1515,11 @@ class SuiBinder:
                            sui_path(values["webPath"]), connect)
 
     def panel(self, settings, args, *, enabled):
+        # 与无人值守月度任务共用同一把锁，切换监听时不能同时清零/延期用户。
+        with SuiMonthlyManager(self.deployment).guard_existing():
+            return self._panel(settings, args, enabled=enabled)
+
+    def _panel(self, settings, args, *, enabled):
         """仅修改 Web 的监听地址；订阅监听、账号与核心设置保持原值。"""
         saved = read_json(self.paths.sui_panel, {})
         if saved and saved.get("owner") != "reality-site-setup":
@@ -1541,7 +1566,9 @@ class SuiBinder:
         new_api = self.api_factory(endpoint, token, **client_options)
         expected = dict(before, webListen=desired)
         snapshot = Snapshot(self.paths, "s-ui-panel-on" if enabled else "s-ui-panel-off")
-        for path in (self.paths.state, self.paths.manager, self.paths.wrapper, self.paths.sui_panel):
+        for path in (self.paths.state, self.paths.manager, self.paths.wrapper, self.paths.sui_panel,
+                     self.paths.sui_monthly_config, self.paths.sui_monthly_state,
+                     self.paths.sui_monthly_receipt):
             snapshot.capture(path)
         save_json(snapshot.folder / "s-ui-settings-before.json", before)
         metadata = service.database.stat()
@@ -1564,6 +1591,7 @@ class SuiBinder:
                 "previous_listen": previous, "closed": not enabled, "endpoint": asdict(endpoint),
                 "backup": str(snapshot.folder),
                 "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            SuiMonthlyManager(self.deployment).sync_endpoint(service, endpoint, token=token)
         except Exception as error:
             snapshot.restore()
             if changed:
@@ -1582,6 +1610,8 @@ class SuiBinder:
                                       self.verify_panel_listener(service, restored_endpoint.port,
                                                                  before["webListen"]))
                         restored = True
+                        SuiMonthlyManager(self.deployment).sync_after_recovery(
+                            service, restored_endpoint, token=token)
                         break
                     except Exception:
                         continue
@@ -1602,6 +1632,11 @@ class SuiBinder:
         say("面板端口、路径、证书、账号、订阅监听和核心配置保持原值；备份：" + str(snapshot.folder))
 
     def bind(self, settings, args):
+        # 已配置月度计划时，证书切换和计划入口更新必须在同一把锁内完成。
+        with SuiMonthlyManager(self.deployment).guard_existing():
+            return self._bind(settings, args)
+
+    def _bind(self, settings, args):
         state = read_json(self.paths.state, {})
         if (state.get("owner") != "reality-site-setup" or
                 "certificate" not in state.get("stages", []) or not self.paths.acme.is_file()):
@@ -1632,7 +1667,9 @@ class SuiBinder:
                                    ca_file=str(self.paths.at("/etc/ssl/certs/ca-certificates.crt")))
         snapshot = Snapshot(self.paths, "s-ui-cert")
         for path in (self.paths.state, self.paths.manager, self.paths.wrapper,
-                     self.paths.reload, self.paths.sui_binding, self.paths.sui_panel):
+                     self.paths.reload, self.paths.sui_binding, self.paths.sui_panel,
+                     self.paths.sui_monthly_config, self.paths.sui_monthly_state,
+                     self.paths.sui_monthly_receipt):
             snapshot.capture(path)
         save_json(snapshot.folder / "s-ui-settings-before.json", before)
         save_json(snapshot.folder / "s-ui-tls-before.json", previous_tls)
@@ -1666,6 +1703,9 @@ class SuiBinder:
                 panel["version"] = VERSION
                 panel["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 save_json(self.paths.sui_panel, panel)
+            # 本动作已用系统 CA 验收新证书，月度计划不再继承旧自签名 CA。
+            SuiMonthlyManager(self.deployment).sync_endpoint(service, endpoints[0], token=token,
+                                                             replace_ca=True)
         except Exception as error:
             snapshot.restore()
             if changed:
@@ -1687,6 +1727,8 @@ class SuiBinder:
                                       self.verify_panel_listener(service, restored_endpoint.port,
                                                                  current["webListen"]))
                         restored = True
+                        SuiMonthlyManager(self.deployment).sync_after_recovery(
+                            service, restored_endpoint, token=token)
                         break
                     except Exception:
                         continue
@@ -1708,6 +1750,611 @@ class SuiBinder:
             if before.get(key, "").startswith("http://"):
                 say("原 " + key + " 固定的 HTTP 地址已保留，请在面板中按实际 HTTPS 地址维护。")
         say("续期仍由 acme.sh 原有 cron 处理；S-UI 同路径证书通过握手热加载，不定时重启核心。")
+
+
+def monthly_source():
+    """正式包使用嵌入源码；工作目录和安装后的维护引擎可读取同目录助手。"""
+    source = MONTHLY_RESET_SOURCE or Path(__file__).with_name("sui-monthly-reset.py").read_text("utf-8")
+    if not source.strip():
+        raise RuntimeError("自然月助手源码为空，未安装任务。")
+    return source
+
+
+def monthly_module():
+    """独立执行助手定义，不运行其 CLI；按源码哈希缓存，支持维护源码更新。"""
+    source = monthly_source()
+    name = "_reality_site_monthly_" + hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    if name not in sys.modules:
+        module = types.ModuleType(name)
+        module.__file__ = str(Path(__file__).with_name("sui-monthly-reset.py"))
+        # dataclass 需要能在 sys.modules 找到定义模块，故必须先登记再执行定义。
+        sys.modules[name] = module
+        try:
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+        except Exception:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def monthly_ids(value):
+    """用户 ID 必须明确列出；不把所有用户、通配符或重复项当作选择。"""
+    if not isinstance(value, str) or not re.fullmatch(r"\s*\d+(?:\s*,\s*\d+)*\s*", value):
+        raise ValueError("请填写明确的用户 ID，多个 ID 用逗号分隔，例如 1,3。")
+    values = [int(part.strip()) for part in value.split(",")]
+    if not values or len(values) > 1000 or len(set(values)) != len(values) or any(
+            not 1 <= value <= (1 << 32) - 1 for value in values):
+        raise ValueError("用户 ID 无效、重复或数量过多。")
+    return sorted(values)
+
+
+def monthly_calendars(config, module=None):
+    """自然月日历，29/30 的二月和 31 的短月都按月底补齐，不使用固定 30 天。"""
+    module = module or monthly_module()
+    schedule = module.schedule_from_config(config)
+    zone = config["timezone"]
+    if not re.fullmatch(r"[A-Za-z0-9_+./-]+", zone):
+        raise ValueError("时区不能包含 systemd 指令字符。")
+    clock = schedule.clock.strftime("%H:%M:%S")
+    if schedule.day == 31:
+        # systemd 的 ~01 是从月末倒数第一天；正确语法是 *-*~01。
+        return [f"*-*~01 {clock} {zone}"]
+    result = [f"*-*-{schedule.day:02d} {clock} {zone}"]
+    if schedule.day in (29, 30):
+        # 闰年 29 日和二月末可能同刻，systemd 按事件触发一次，助手账本仍防重复。
+        result.append(f"*-02~01 {clock} {zone}")
+    return result
+
+
+class SuiMonthlyManager:
+    """安装/管理自然月助手；只在所选用户的账单边界清流量并延期。"""
+    SERVICE = "reality-site-s-ui-monthly.service"
+    TIMER = "reality-site-s-ui-monthly.timer"
+
+    def __init__(self, deployment, *, binder=None, module=None, clock=None):
+        self.deployment = deployment
+        self.paths = deployment.paths
+        self.run = deployment.run
+        self.binder = binder or SuiBinder(deployment)
+        self._module = module
+        self.clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    @property
+    def module(self):
+        if self._module is None:
+            self._module = monthly_module()
+        return self._module
+
+    @staticmethod
+    def private(path):
+        """所有月度私有文件必须是 root 的单链接普通文件，不能通过软链接读写。"""
+        path = Path(path)
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("月度私有文件不是普通文件：" + str(path))
+        for parent in path.parents:
+            if parent.is_symlink():
+                raise RuntimeError("月度私有文件路径经过符号链接：" + str(path))
+        metadata = path.stat()
+        if (metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) & 0o077 or
+                metadata.st_nlink != 1):
+            raise RuntimeError("月度私有文件需 root 所有、0600 或更严格且只有一个硬链接。")
+
+    def existing(self):
+        path = self.paths.sui_monthly_config
+        if not path.exists() and not path.is_symlink():
+            return None
+        self.private(path)
+        config = read_json(path)
+        if config.get("owner") != "reality-site-setup":
+            raise RuntimeError("已有月度配置不属于本脚本，拒绝接管。")
+        return self.module.validate_config(config)
+
+    def existing_state(self, config):
+        # 已安装计划必须有原账本；不能因文件丢失而猜成“从未重置”。
+        self.private(self.paths.sui_monthly_state)
+        state = read_json(self.paths.sui_monthly_state)
+        # pure helper 允许调用者以 {} 显式初始化测试状态；已安装文件绝不能
+        # 使用这个便利分支，否则空文件会抹去过去的完成/未决请求而再次清零。
+        if not isinstance(state, dict) or not state:
+            raise RuntimeError("已有月度账本为空或损坏；禁止初始化新账本后重复清零。")
+        # 公共重绑定接口先核实原 plan_hash，不会修改原字典中的用户账本。
+        self.module.rebind_endpoint(config, state, config["endpoint"])
+        return state
+
+    def timer_enabled(self):
+        return self.run(["systemctl", "is-enabled", "--quiet", self.TIMER],
+                        check=False, quiet=True).returncode == 0
+
+    def post_lock_check(self, allowed):
+        """释放锁后安排一次补查，避免 Persistent/OnBoot 事件在持锁时被消费。
+
+        start --no-block 不停止、重启正在写 API 的 oneshot。助手拿锁后重读
+        配置，并依据日期和完整账本决定跳过/回读/重置；不能把补查理解成
+        立即清零。既有停用计划及恢复同步失败的计划均不能被此兜底恢复。
+        """
+        if not allowed or getattr(self.deployment, "sui_monthly_sync_failed", False):
+            return
+        try:
+            if not self.timer_enabled():
+                return
+            config = self.existing()
+            if config is None:
+                return
+            self.existing_state(config)
+            self.private(self.paths.sui_monthly_receipt)
+            receipt = read_json(self.paths.sui_monthly_receipt)
+            if (receipt.get("owner") != "reality-site-setup" or
+                    receipt.get("service") != config["service"] or
+                    receipt.get("endpoint") != config["endpoint"] or
+                    not receipt.get("binary") or not receipt.get("db_folder")):
+                raise RuntimeError("月度安装记录与配置不一致。")
+            # 停用操作可能发生在验收期间，再检查一次，绝不 enable 原已停用 timer。
+            if not self.timer_enabled():
+                return
+            self.run(["systemctl", "start", "--no-block", self.SERVICE], quiet=True)
+            say("已安排一次锁外账本补查：首日前跳过，逾期仅检查最近账期，未决请求不重新清零。")
+        except Exception:
+            # 这是附属调度；失败不能回滚已成功的证书/监听或覆盖管理员并发更新。
+            say("锁外月度补查未能安排；请保留原账本，使用菜单 12 核对 timer 与连接。")
+
+    @contextmanager
+    def lock(self):
+        """与独立助手使用同一 flock；不等待正在执行的月度请求或盲目停止它。"""
+        if fcntl is None:
+            raise RuntimeError("月度任务锁只支持 Linux，未执行任何用户更新。")
+        path = self.paths.sui_monthly_lock
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for parent in path.parents:
+            if parent.is_symlink():
+                raise RuntimeError("月度锁路径经过符号链接，拒绝操作。")
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except OSError as error:
+            raise RuntimeError("不能安全创建或读取月度任务锁。") from error
+        try:
+            metadata = os.fstat(fd)
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or
+                    stat.S_IMODE(metadata.st_mode) & 0o077 or metadata.st_nlink != 1):
+                raise RuntimeError("月度锁文件权限或类型异常。")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("已有月度任务运行；请等待本次请求完成后再操作。") from error
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def guard_existing(self):
+        # 未安装月度计划时，原有证书/面板功能完全按原流程执行。
+        if not self.paths.sui_monthly_config.exists() and not self.paths.sui_monthly_config.is_symlink():
+            yield
+            return
+        allowed = False
+        try:
+            with self.lock():
+                config = self.existing()
+                self.existing_state(config)
+                self.deployment.sui_monthly_sync_failed = False
+                allowed = self.timer_enabled()
+                yield
+        finally:
+            # 包括管理员取消/操作回滚：持锁期间错过的到期事件仍需补查。
+            self.post_lock_check(allowed)
+
+    def check_instance(self, config, service):
+        self.private(self.paths.sui_monthly_receipt)
+        receipt = read_json(self.paths.sui_monthly_receipt)
+        if (receipt.get("owner") != "reality-site-setup" or config["service"] != service.unit or
+                receipt.get("service") != service.unit or receipt.get("binary") != str(service.binary) or
+                receipt.get("db_folder") != str(service.db_folder)):
+            raise RuntimeError("月度计划与当前 S-UI 实例不一致，未重绑定或清空账本。")
+        return receipt
+
+    def sync_endpoint(self, service, endpoint, *, token, ca_file=None, replace_ca=False, verify=True):
+        """调用者已持有月度锁：更新本机入口与 plan_hash，保留完成/未决记录。"""
+        config = self.existing()
+        if config is None:
+            return
+        receipt = self.check_instance(config, service)
+        state = self.existing_state(config)
+        target = asdict(endpoint)
+        # 监听切换 URL 可以是 loopback，但不能把原计划的公网 HTTP Host 改成它。
+        try:
+            if not ipaddress.ip_address(endpoint.host).is_global:
+                target["host"] = config["endpoint"]["host"]
+        except ValueError:
+            pass
+        if ca_file:
+            target["ca_file"] = str(ca_file)
+        elif not replace_ca and config["endpoint"].get("ca_file"):
+            target["ca_file"] = config["endpoint"]["ca_file"]
+        new_config = self.module.rebind_endpoint(config, state, target)
+        # TLS 的 SNI/HTTP Host 可能参与原生节点链接重建；在写计划前检查。
+        if verify:
+            api = self.module.API(new_config["endpoint"], token)
+            self.module.preflight_selected(new_config, api)
+        self.module.write_private_json(self.paths.sui_monthly_config, new_config)
+        self.module.write_private_json(self.paths.sui_monthly_state, state)
+        receipt["endpoint"] = new_config["endpoint"]
+        receipt["updated_at"] = self.clock().isoformat()
+        self.module.write_private_json(self.paths.sui_monthly_receipt, receipt)
+        say("已同步月度任务的本机 API 入口，首次账单日和已有完成/未决账本保持原样。")
+
+    def sync_after_recovery(self, service, endpoint, *, token):
+        """S-UI 已完成 API 局部恢复；附属计划失败不能触发整库恢复覆盖并发设置。"""
+        if not self.paths.sui_monthly_config.exists():
+            return
+        try:
+            # 恢复入口已经通过 API/socket 验收；月度写前仍有自身的 links/Host 检查。
+            self.sync_endpoint(service, endpoint, token=token, verify=False)
+        except Exception:
+            self.deployment.sui_monthly_sync_failed = True
+            try:
+                stopped = self.run(["systemctl", "disable", "--now", self.TIMER],
+                                   check=False, quiet=True).returncode == 0
+            except Exception:
+                stopped = False
+            # systemctl 自身不可执行也只是附属失败，绝不能向上抛出触发整库恢复。
+            say("S-UI 原生设置已恢复，但月度入口文件同步未完成；" +
+                ("已停用后续月度 timer。" if stopped else "未能停用月度 timer，请人工核查。") +
+                "请通过菜单 12 核对连接计划与原账本，不能删除账本后重试清零。")
+
+    def units(self, config):
+        calendars = monthly_calendars(config, self.module)
+        service = f"""# {MARKER}
+[Unit]
+Description=S-UI natural monthly billing reset
+Wants=network-online.target
+After=network-online.target {config["service"]}
+ConditionPathExists={self.paths.sui_monthly_config}
+ConditionPathExists={self.paths.sui_monthly_token}
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 {self.paths.sui_monthly_helper} --config {self.paths.sui_monthly_config} --wait-lock 30
+TimeoutStartSec=10min
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths={self.paths.sui_monthly_state.parent} {self.paths.sui_monthly_lock.parent}
+"""
+        timer = f"""# {MARKER}
+[Unit]
+Description=S-UI calendar billing timer
+
+[Timer]
+Unit={self.SERVICE}
+""" + "".join("OnCalendar=" + value + "\n" for value in calendars) + """# 仅每月账单边界及开机补查，不每分钟启动 Python。
+OnBootSec=2min
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target
+"""
+        return service, timer
+
+    @staticmethod
+    def public_host(endpoint):
+        try:
+            value = ipaddress.ip_address(endpoint.host)
+        except ValueError:
+            return  # sui_url 已检查域名语法；传输仍连接单独的本机 connect IP。
+        if not value.is_global:
+            raise ValueError("月度 API 的 Host 请填写真实公网域名/IP，不能默认使用 127.0.0.1。"
+                             "实际连接地址仍可用 --sui-connect 127.0.0.1。")
+
+    def endpoint(self, args, service, config=None):
+        saved = read_json(self.paths.sui_binding, {})
+        fallback = None
+        if (saved.get("owner") == "reality-site-setup" and saved.get("service") == service.unit and
+                saved.get("db_folder") == str(service.db_folder)):
+            fallback = SuiEndpoint(**saved["web"])
+        if config is not None:
+            values = {key: config["endpoint"][key] for key in SuiEndpoint.__dataclass_fields__}
+            fallback = SuiEndpoint(**values)
+        address = (getattr(args, "sui_url", None) or (fallback.url if fallback else None) or
+                   ask("S-UI 完整公网面板 URL（保留真实 Host、端口和路径）"))
+        connect = getattr(args, "sui_connect", None) or (fallback.connect if fallback else "127.0.0.1")
+        endpoint = sui_url(address, connect)
+        self.public_host(endpoint)
+        if endpoint.connect not in self.binder.local_addresses():
+            raise ValueError("月度 API 实际连接 IP 必须属于本机。")
+        self.binder.listeners(service, [endpoint])
+        return endpoint
+
+    def selected(self, api, ids):
+        result = []
+        for client_id in ids:
+            rows = api.clients(client_id)
+            if not isinstance(rows, list) or len(rows) != 1:
+                raise RuntimeError("不能唯一读取所选用户 ID；没有发送修改请求。")
+            result.append(self.module.validate_client(rows[0], client_id))
+        return result
+
+    def show_plan(self, config, selected):
+        schedule = self.module.schedule_from_config(config)
+        say("\n所选 S-UI 用户与当前已付有效期：")
+        for client in selected:
+            value = client["expiry"]
+            expiry = (datetime.datetime.fromtimestamp(value, schedule.zone).isoformat()
+                      if value else "未设置（0）")
+            name = "".join(char for char in client["name"] if ord(char) >= 32 and ord(char) != 127)
+            say(f"  ID {client['id']} / {name} / 当前到期 {expiry} / 启用 {client['enable']}")
+        say("首次账单/清零边界：" + schedule.first.isoformat())
+        say("配置安装本身不清零、不延期；已有逾期计划将在锁外补查最近账期。首次执行后延至：" +
+            schedule.next_after(schedule.first).isoformat())
+        say(f"原始账单日号 {schedule.day}，时区 {config['timezone']}；短月取月底，之后恢复原日号。")
+        say("到期重置后重新启用所选停用用户：" +
+            ("是（包括手动停用账号，仅选择自己的用户）" if config["reenable_disabled"] else "否（保留禁用）"))
+        say("完整令牌将仅写入独立 root/0600 文件：" + str(self.paths.sui_monthly_token))
+
+    def fresh_config(self, args, api, service, endpoint, *, ca_file=None):
+        # 展示列表只用于选 ID；实际修改前必须按 ID 再读完整用户对象。
+        rows = api.clients()
+        if not isinstance(rows, list):
+            raise RuntimeError("S-UI 用户列表不兼容。")
+        say("可选用户（仅 ID 与名称）：")
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), int) and isinstance(row.get("name"), str):
+                name = "".join(char for char in row["name"] if ord(char) >= 32 and ord(char) != 127)
+                say(f"  {row['id']}: {name}")
+        ids = monthly_ids(getattr(args, "sui_client_ids", None) or ask("选择用户 ID，多个用逗号分隔"))
+        selected = self.selected(api, ids)
+        zone = getattr(args, "sui_timezone", None) or ask("IANA 账单时区", "Asia/Shanghai")
+        try:
+            tz = self.module.ZoneInfo(zone)
+        except (ValueError, self.module.ZoneInfoNotFoundError) as error:
+            raise ValueError("账单时区不存在，请核实系统 tzdata。") from error
+        default = ""
+        if selected and selected[0]["expiry"] and all(
+                item["expiry"] == selected[0]["expiry"] for item in selected):
+            default = datetime.datetime.fromtimestamp(selected[0]["expiry"], tz).replace(
+                tzinfo=None).isoformat(timespec="seconds")
+        first = getattr(args, "sui_first_reset", None) or ask(
+            "首次账单/重置时间 YYYY-MM-DDTHH:MM:SS（本期已付截至日）", default)
+        try:
+            entered = datetime.datetime.fromisoformat(first)
+            local = entered.replace(tzinfo=tz) if entered.tzinfo is None else entered.astimezone(tz)
+        except ValueError as error:
+            raise ValueError("首次账单时间格式错误。") from error
+        day = getattr(args, "sui_anchor_day", None) or int(ask("原始账单日号（1–31）", str(local.day)))
+        choice = getattr(args, "sui_reenable", None)
+        if choice is None:
+            say("重新启用策略：yes 推荐用于所选自用用户，会连同手动停用账号一起重新启用；no 保留禁用。")
+            choice = ask("账单重置后重新启用所选停用用户 yes/no", "yes").lower()
+        if choice not in ("yes", "no"):
+            raise ValueError("重新启用策略只接受 yes 或 no。")
+        target = asdict(endpoint)
+        # REPLACE 也保留当前已核验的旧自签名 CA；不能只在本次 API 读操作使用
+        # 它，却把无人值守任务的 CA 丢掉而令下一个账期突然证书校验失败。
+        if getattr(args, "sui_ca_file", None):
+            target["ca_file"] = str(Path(args.sui_ca_file).resolve())
+        elif ca_file:
+            target["ca_file"] = str(ca_file)  # 已有计划通过 validate_config 核验的绝对路径。
+        config = self.module.validate_config({
+            "owner": "reality-site-setup", "schema": 1, "service": service.unit,
+            "endpoint": target, "token_file": "/etc/reality-site/s-ui-monthly.token",
+            "state_file": "/var/lib/reality-site/s-ui-monthly-state.json",
+            "lock_file": "/run/lock/reality-site-s-ui-monthly.lock", "client_ids": ids,
+            "first_reset": first, "anchor_day": day, "anchor_time": local.strftime("%H:%M:%S"),
+            "timezone": zone, "reenable_disabled": choice == "yes"})
+        self.show_plan(config, selected)
+        due = int(self.module.schedule_from_config(config).first.timestamp())
+        if any(client["expiry"] != due for client in selected):
+            raise RuntimeError("所选用户当前 expiry 与首次账单边界不一致；请先在 S-UI 填写本期已付截至日。"
+                               "未清零或修改任何有效期，也不会缩短已有更长有效期。")
+        if self.module.schedule_from_config(config).first <= self.clock():
+            raise RuntimeError("首次账单边界必须尚未来到；不能在配置时追溯清流量。")
+        self.module.preflight_selected(config, api)
+        return config, selected
+
+    def rollback_flags(self, api, before, config):
+        """配置安装失败只恢复原生开关，以当前完整模型保留并发流量/有效期。"""
+        failed = []
+        for original in before:
+            try:
+                current = self.selected(api, [original["id"]])[0]
+                if (current["autoReset"], current["delayStart"]) == (
+                        original["autoReset"], original["delayStart"]):
+                    continue
+                target = copy.deepcopy(current)
+                target.update(autoReset=original["autoReset"], delayStart=original["delayStart"], up=1, down=0)
+                # 原生到期任务可能在 GET/POST 之间改变 enable；恢复开关也不能绕过
+                # 同一套 Host/Addrs 写前核查，以免 editbulk 临时重建错误节点链接。
+                self.module.preflight_selected(config, api)
+                api.save_client(target)
+                checked = self.selected(api, [original["id"]])[0]
+                if (checked["autoReset"], checked["delayStart"]) != (
+                        original["autoReset"], original["delayStart"]):
+                    raise RuntimeError("开关未恢复")
+            except Exception:
+                failed.append(original["id"])
+        return failed
+
+    def durable_token(self, token):
+        """令牌只保存在独立普通文件；原子替换后同步目录，不写 JSON 或 unit。"""
+        path = self.paths.sui_monthly_token
+        write(path, token + "\n", 0o600)
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def setup(self, settings, args):
+        self._setup_catchup = False
+        try:
+            return self._setup(settings, args)
+        finally:
+            self.post_lock_check(self._setup_catchup)
+
+    def _setup(self, settings, args):
+        if getattr(args, "sui_api_insecure", False):
+            raise ValueError("无人值守月度任务必须验证 HTTPS，不能使用 --sui-api-insecure。")
+        if not self.paths.at("/usr/share/zoneinfo/UTC").is_file():
+            self.deployment.packages(["tzdata"])
+        with self.lock():
+            old_config = self.existing()
+            old_state = self.existing_state(old_config) if old_config else None
+            self.deployment.sui_monthly_sync_failed = False
+            self._setup_catchup = bool(old_config and self.timer_enabled())
+            # 不接管残留的未知令牌/账本，也不把软链接或公开私有文件替换成新文件。
+            for path in (self.paths.sui_monthly_token, self.paths.sui_monthly_state,
+                         self.paths.sui_monthly_receipt):
+                if path.exists() or path.is_symlink():
+                    self.private(path)
+                    if old_config is None:
+                        raise RuntimeError("月度私有文件存在但没有本脚本的完整计划，请先人工核对；未覆盖文件。")
+            service = self.binder.discover_service(getattr(args, "sui_service", None) or
+                                                   (old_config["service"] if old_config else None))
+            if old_config:
+                self.check_instance(old_config, service)
+            endpoint = self.endpoint(args, service, old_config)
+            token = sui_token(args)
+            ca_file = (getattr(args, "sui_ca_file", None) or
+                       (old_config["endpoint"].get("ca_file") if old_config else None))
+            api = self.module.API(asdict(endpoint), token, ca_file=ca_file)
+            current_settings = api.settings()
+            if endpoint.port != port(current_settings["webPort"]) or endpoint.path != sui_path(
+                    current_settings["webPath"]):
+                raise RuntimeError("月度地址不是 S-UI 原生面板端口/路径，未安装计划。")
+            replace = bool(getattr(args, "sui_new_plan", False))
+            if old_state and replace and any(entry.get("status") != "complete"
+                                            for entry in old_state["clients"].values()):
+                raise RuntimeError("原月度账本仍有未决/未知请求；请先核查并通过菜单 12 确认，"
+                                   "不能建立新计划抹去这些记录。")
+            if old_config and not replace:
+                say("已有月度计划：默认更新连接/令牌，保留原始账单日、用户 ID 和完成/未决账本。")
+                if any(getattr(args, key, None) is not None for key in
+                       ("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable")):
+                    raise ValueError("修改月度日期/用户必须明确使用 --sui-new-plan 并审阅新计划；未清空账本。")
+                target = asdict(endpoint)
+                if ca_file:
+                    target["ca_file"] = str(Path(ca_file).resolve())
+                config = self.module.rebind_endpoint(old_config, old_state, target)
+                selected = self.module.preflight_selected(config, api)
+                if any(client["autoReset"] or client["delayStart"] for client in selected):
+                    raise RuntimeError("已有计划的原生自动重置/延迟启动被开启；请先在面板处理冲突。")
+                self.show_plan(config, selected)
+                state = old_state
+            else:
+                config, selected = self.fresh_config(args, api, service, endpoint, ca_file=ca_file)
+                state = self.module.initial_state(config)
+            was_enabled = self.timer_enabled()
+            should_enable = old_config is None or was_enabled
+            say("安装后 timer 状态：" + ("启用。" if should_enable else "保留停用，不自动恢复。"))
+            if old_config and replace:
+                say("这是明确替换月度计划；旧配置和完整完成/未决账本会保存到本次 root 私有备份。")
+                if ask("确认新计划后输入 REPLACE，其他输入取消") != "REPLACE":
+                    say("已取消，原计划保持原样。")
+                    return
+            elif ask("确认以上所选用户和账单计划后输入 INSTALL，其他输入取消") != "INSTALL":
+                say("已取消，没有发送用户修改请求。")
+                return
+            for path in (self.paths.sui_monthly_helper, self.paths.sui_monthly_service,
+                         self.paths.sui_monthly_timer):
+                guarded(path)
+            # 确认期间若操作者停用了旧 timer，也保留最新停用状态。
+            was_enabled = self.timer_enabled()
+            should_enable = old_config is None or was_enabled
+            snapshot = Snapshot(self.paths, "s-ui-monthly-setup")
+            for path in (self.paths.state, self.paths.manager, self.paths.wrapper,
+                         self.paths.sui_monthly_config, self.paths.sui_monthly_token,
+                         self.paths.sui_monthly_state, self.paths.sui_monthly_receipt,
+                         self.paths.sui_monthly_helper, self.paths.sui_monthly_service,
+                         self.paths.sui_monthly_timer):
+                snapshot.capture(path)
+            save_json(snapshot.folder / "selected-users-before.json", selected)
+            flags_may_have_changed = False
+            try:
+                service_text, timer_text = self.units(config)
+                # 安装前让本机 systemd 真正解析 calendar；解析失败不会改用户。
+                for calendar in monthly_calendars(config, self.module):
+                    self.run(["systemd-analyze", "calendar", calendar], quiet=True, timeout=10)
+                for parent in (self.paths.sui_monthly_config.parent, self.paths.sui_monthly_state.parent):
+                    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    parent.chmod(0o700)
+                write(self.paths.sui_monthly_helper, MARKER + "\n" + monthly_source(), 0o755)
+                write(self.paths.sui_monthly_service, service_text)
+                write(self.paths.sui_monthly_timer, timer_text)
+                self.run(["systemd-analyze", "verify", self.paths.sui_monthly_service,
+                          self.paths.sui_monthly_timer], quiet=True, timeout=20)
+                if not old_config or replace:
+                    flags_may_have_changed = True  # 包括服务端提交后成功响应丢失的情形。
+                    self.module.prepare_selected(config, api, now=self.clock())
+                self.durable_token(token)
+                self.module.write_private_json(self.paths.sui_monthly_config, config)
+                self.module.write_private_json(self.paths.sui_monthly_state, state)
+                self.module.write_private_json(self.paths.sui_monthly_receipt, {
+                    "owner": "reality-site-setup", "version": VERSION, "service": service.unit,
+                    "binary": str(service.binary), "db_folder": str(service.db_folder),
+                    "endpoint": config["endpoint"], "backup": str(snapshot.folder),
+                    "updated_at": self.clock().isoformat()})
+                self.deployment.persist(settings, "s-ui-monthly")
+                self.run(["systemctl", "daemon-reload"], quiet=True)
+                # 初次 INSTALL 启用；更新连接/Token 或 REPLACE 均保留原停用状态。
+                # 锁释放后才安排一次受账本守卫保护的补查，不能在本锁内清零。
+                self.run(["systemctl", "enable" if should_enable else "disable", "--now", self.TIMER],
+                         quiet=True)
+                active = self.run(["systemctl", "is-active", "--quiet", self.TIMER],
+                                  check=False, quiet=True).returncode == 0
+                if self.timer_enabled() != should_enable or active != should_enable:
+                    raise RuntimeError("月度 timer 状态没有按计划保存。")
+                self._setup_catchup = should_enable
+            except Exception:
+                failed = self.rollback_flags(api, selected, config) if flags_may_have_changed else []
+                snapshot.restore()
+                self.run(["systemctl", "daemon-reload"], check=False, quiet=True)
+                self.run(["systemctl", "enable" if was_enabled else "disable", "--now", self.TIMER],
+                         check=False, quiet=True)
+                if failed:
+                    say("以下用户的原生开关尚需在面板人工核查：" + ",".join(map(str, failed)))
+                say("安装未完成；原配置/账本与所选用户备份：" + str(snapshot.folder))
+                raise
+            say("自然月计划已保存；配置安装未清零或延期，timer " +
+                ("已启用。" if should_enable else "保持停用。"))
+            say("查看：reality-site sui-monthly-status；停用后续任务：reality-site sui-monthly-stop")
+            say("配置：" + str(self.paths.sui_monthly_config) + "；私有账本：" + str(self.paths.sui_monthly_state))
+
+    def status(self):
+        if self.existing() is None:
+            say("尚未安装本脚本的月度计划。")
+            return
+        self.run(["python3", self.paths.sui_monthly_helper, "--config",
+                  self.paths.sui_monthly_config, "--status"])
+        self.run(["systemctl", "list-timers", self.TIMER, "--no-pager"], check=False)
+
+    def stop(self):
+        if self.existing() is None:
+            raise RuntimeError("没有本脚本保存的月度配置，未改动任何定时任务。")
+        guarded(self.paths.sui_monthly_timer)
+        self.run(["systemctl", "disable", "--now", self.TIMER], quiet=True)
+        say("已停用后续月度调度，配置/令牌/完成与未决账本保留，S-UI 服务继续运行。")
+        if self.run(["systemctl", "is-active", "--quiet", self.SERVICE],
+                    check=False, quiet=True).returncode == 0:
+            say("已有一次月度请求正在执行，将继续完成；未强行终止或重发该请求。")
+
+    def acknowledge(self, args):
+        config = self.existing()
+        if config is None:
+            raise RuntimeError("尚未安装月度计划。")
+        client_id = getattr(args, "sui_ack_client", None) or int(ask("待人工确认的用户 ID"))
+        if client_id not in config["client_ids"]:
+            raise ValueError("该用户不在此月度计划中。")
+        if not getattr(args, "sui_confirm_core_applied", False):
+            say("请先在面板与实际节点核实这次请求已清零、延期并应用到核心；本动作只记录确认，不再次清零。")
+            if ask("已完成上述人工核查后输入 CONFIRM，其他输入取消") != "CONFIRM":
+                say("已取消，未改账本。")
+                return
+        self.run(["python3", self.paths.sui_monthly_helper, "--config", self.paths.sui_monthly_config,
+                  "--acknowledge-client", client_id, "--confirm-core-applied"])
 
 
 @dataclass(frozen=True)
@@ -2317,7 +2964,8 @@ def parser():
     result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + 已安装 S-UI HTTPS 配置")
     result.add_argument("action", nargs="?", default="menu", choices=[
         "menu", "site", "acme", "nginx", "all", "status", "kernel-check", "kernel-upgrade", "kernel-cleanup",
-        "sui-cert", "sui-panel-off", "sui-panel-on"])
+        "sui-cert", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
+        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--site-port", type=port, help="OpenList 回环端口，默认 5244")
@@ -2334,6 +2982,14 @@ def parser():
     result.add_argument("--sui-token-file", help="root 所有且权限 0600 的完整 API 令牌文件；也可用 SUI_API_TOKEN")
     result.add_argument("--sui-ca-file", help="仅用于验证现有 S-UI API HTTPS 的 CA 文件；新证书始终验证系统 CA")
     result.add_argument("--sui-api-insecure", action="store_true", help="明确允许本机旧 API 自签名/过期证书；不用于新 HTTPS 验收")
+    result.add_argument("--sui-client-ids", help="月度计划所选用户 ID，例如 1,3；必须明确选择")
+    result.add_argument("--sui-first-reset", help="本期已付截至日/首次重置时间，例如 2026-12-20T00:00:00")
+    result.add_argument("--sui-timezone", help="自然月账单的 IANA 时区，交互默认 Asia/Shanghai")
+    result.add_argument("--sui-anchor-day", type=int, help="原始账单日号 1–31，短月取月底但保持原号")
+    result.add_argument("--sui-reenable", choices=["yes", "no"], help="到期后是否重新启用所选停用用户；yes 包括手动停用")
+    result.add_argument("--sui-new-plan", action="store_true", help="明确建立替换月度计划，备份旧账本并要求 REPLACE 确认")
+    result.add_argument("--sui-ack-client", type=int, help="人工核查后确认一个已观察到提交的月度未决用户 ID")
+    result.add_argument("--sui-confirm-core-applied", action="store_true", help="明确表示已人工核实本次月度请求及核心状态")
     result.add_argument("--version", action="version", version=VERSION)
     return result
 
@@ -2343,21 +2999,42 @@ def main():
     require_system()
     interactive = args.action == "menu"
     if interactive:
-        say("\n精简 OpenList / ACME / Nginx / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. 为已安装 S-UI 面板、订阅绑定证书和密钥\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n0. 退出\n")
+        say("\n精简 OpenList / ACME / Nginx / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. 为已安装 S-UI 面板、订阅绑定证书和密钥\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n0. 退出\n")
         selected = ask("请选择", "4")
         if selected == "0":
             return 0
         choices = {"1": "site", "2": "acme", "3": "nginx", "4": "all", "5": "status",
                    "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup", "9": "sui-cert",
-                   "10": "sui-panel-off", "11": "sui-panel-on"}
+                   "10": "sui-panel-off", "11": "sui-panel-on", "12": "sui-monthly-menu"}
         if selected not in choices:
             raise ValueError("无效菜单选项。")
         args.action = choices[selected]
         if args.action in ("kernel-upgrade", "kernel-cleanup"):
             args.apply = True
-    if args.action not in ("sui-cert", "sui-panel-off", "sui-panel-on") and any(getattr(args, key) for key in (
-            "sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure")):
-        raise ValueError("--sui-* 参数只用于独立 S-UI 证书/面板开关动作。")
+    if args.action == "sui-monthly-menu":
+        say("\nS-UI 自然月计划\n1. 配置/更新计划（首次不清零，已有计划补查账本）\n2. 查看日期、账本与 timer\n3. 停用后续自动任务（保留账本）\n4. 人工确认已提交的未决请求（不再次清零）\n0. 返回/退出\n")
+        selected = ask("请选择", "1")
+        if selected == "0":
+            return 0
+        choices = {"1": "sui-monthly-setup", "2": "sui-monthly-status",
+                   "3": "sui-monthly-stop", "4": "sui-monthly-acknowledge"}
+        if selected not in choices:
+            raise ValueError("无效月度菜单选项。")
+        args.action = choices[selected]
+    sui_actions = ("sui-cert", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
+                   "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge")
+    sui_keys = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure",
+                "sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable",
+                "sui_new_plan", "sui_ack_client", "sui_confirm_core_applied")
+    if args.action not in sui_actions and any(getattr(args, key) for key in sui_keys):
+        raise ValueError("--sui-* 参数只用于独立 S-UI 证书、面板开关或自然月动作。")
+    if args.action != "sui-monthly-setup" and any(getattr(args, key) is not None for key in
+            ("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable")):
+        raise ValueError("月度用户/日期参数只用于 sui-monthly-setup。")
+    if args.action != "sui-monthly-setup" and args.sui_new_plan:
+        raise ValueError("--sui-new-plan 只用于 sui-monthly-setup。")
+    if args.action != "sui-monthly-acknowledge" and (args.sui_ack_client is not None or args.sui_confirm_core_applied):
+        raise ValueError("月度人工确认参数只用于 sui-monthly-acknowledge。")
     if args.action in ("kernel-check", "kernel-upgrade", "kernel-cleanup"):
         if args.action == "kernel-check" and args.apply:
             raise ValueError("kernel-check 只查询与模拟，不接受 --apply。")
@@ -2392,6 +3069,14 @@ def main():
         SuiBinder(deployment).bind(settings, args)
     elif args.action in ("sui-panel-off", "sui-panel-on"):
         SuiBinder(deployment).panel(settings, args, enabled=args.action == "sui-panel-on")
+    elif args.action == "sui-monthly-setup":
+        SuiMonthlyManager(deployment).setup(settings, args)
+    elif args.action == "sui-monthly-status":
+        SuiMonthlyManager(deployment).status()
+    elif args.action == "sui-monthly-stop":
+        SuiMonthlyManager(deployment).stop()
+    elif args.action == "sui-monthly-acknowledge":
+        SuiMonthlyManager(deployment).acknowledge(args)
     elif args.action == "all":
         # Input and domain validation happen before installations are started.
         settings.email = email(settings.email or ask("ACME 账户邮箱"))

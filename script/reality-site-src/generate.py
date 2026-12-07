@@ -18,6 +18,14 @@ def render():
                 and any(isinstance(target, ast.Name) and target.id == "VERSION" for target in node.targets)]
     if len(versions) != 1 or not isinstance(versions[0], str):
         raise ValueError("manager.py 必须包含唯一的字符串 VERSION 常量。")
+    helper = (ROOT / "sui-monthly-reset.py").read_text("utf-8")
+    ast.parse(helper)
+    marker = 'MONTHLY_RESET_SOURCE = ""'
+    if source.count(marker) != 1:
+        raise ValueError("manager.py 必须保留唯一的 MONTHLY_RESET_SOURCE 空字符串占位。")
+    # 用 Python 字符串字面量嵌入完整助手；不执行源码，也不依赖部署时的网络下载。
+    source = source.replace(marker, "MONTHLY_RESET_SOURCE = " + repr(helper))
+    ast.parse(source)
     template = (ROOT / "launcher.sh.in").read_text("utf-8")
     for marker in ("@VERSION@", "@PYTHON_SOURCE@"):
         if template.count(marker) != 1:
