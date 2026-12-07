@@ -9,7 +9,7 @@ if [[ "${1:-}" == --version ]]; then
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。无参数进入持续菜单，输入 0 退出。动作：site/acme/nginx/status/ports/sui-route/sui-panel-off/sui-panel-on；系统设置：hostname（可用 --hostname）/timezone-shanghai；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。无参数进入持续菜单，输入 0 退出。动作：site/acme/nginx/status/ports/sui-route/sui-panel-off/sui-panel-on；系统设置：hostname（可用 --hostname）/timezone-shanghai；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup；双栈测绘与调优：network-tune（需 Win11 配套程序）。'
         exit 0
     fi
 else
@@ -21,8 +21,9 @@ else
             # 内核检查不偷偷安装网站依赖；Debian 的 Python 3 必须已存在。
             command -v python3 >/dev/null || { echo '内核维护需要已安装的 Debian python3，请先核查原生依赖。' >&2; exit 1; }
             ;;
-        hostname|timezone-shanghai)
-            # 独立基础设置只需要 Python 引擎，不因修改主机名/时区安装网站依赖。
+        hostname|timezone-shanghai|network-tune)
+            # 独立基础设置和测绘入口只先准备 Python；测速依赖由网络助手核查，
+            # 不因为网络调优安装与该动作无关的网站/证书依赖。
             if ! command -v python3 >/dev/null; then
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update

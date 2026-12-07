@@ -2,9 +2,9 @@
 
 交付文件是单个 `reality-site.sh`，在 Debian 上用 `sh` 执行，入口自动切换到 Bash。脚本安装必要依赖，提供中文菜单，也支持参数运行。精简 OpenList 使用 `bingbinghj/OpenList` 的 Lite 发行包，仅保留页面和登录等功能。
 
-脚本负责伪装站、证书和 Nginx，也可为已经安装的 S-UI 配置代理回国流量拒绝、收回面板的直接公网监听，以及管理自然月流量重置和延期；另提供主机名和上海时区两项独立系统设置。它不安装 S-UI、不创建代理入站；这些独立管理动作不加入 OpenList 程序。面板与订阅证书按第 10 节手动填写。
+脚本负责伪装站、证书和 Nginx，也可为已经安装的 S-UI 配置代理回国流量拒绝、收回面板的直接公网监听，以及管理自然月流量重置和延期；另提供主机名、上海时区和家里联通宽带与 VPS 的网络测绘调优。它不安装 S-UI、不创建代理入站；这些独立管理动作不加入 OpenList 程序。面板与订阅证书按第 10 节手动填写。
 
-版本 `1.6.2` 提供持续交互菜单，每项操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 退出。主菜单只显示简短选项，选中功能后再提示相关端口；菜单 `13` 保留完整端口快照。站点、证书和 Nginx 分别选择 `1/2/3`；菜单 `9` 配置 S-UI 回国流量拒绝，`10/11` 管理公网面板，`12` 管理自然月计划，`14` 交互修改系统主机名，`15` 设置上海时区。各项由操作者独立选择。
+版本 `1.7.0` 提供持续交互菜单，每项操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 退出。主菜单只显示简短选项，选中功能后再提示相关端口；菜单 `13` 保留完整端口快照。站点、证书和 Nginx 分别选择 `1/2/3`；菜单 `9` 配置 S-UI 回国流量拒绝，`10/11` 管理公网面板，`12` 管理自然月计划，`14` 交互修改系统主机名，`15` 设置上海时区，`16` 一键测试与调优。各项由操作者独立选择，菜单 `16` 的两端操作见第 16 节。
 
 ## 1. 准备域名和服务器
 
@@ -46,6 +46,7 @@ sh /root/reality-site.sh
 13. 检查在用端口
 14. 修改主机名
 15. 设置上海时区（UTC+8）
+16. 一键测试与调优
 0. 退出
 ```
 
@@ -464,7 +465,7 @@ PURGE
 
 ### 9.4 维护源码与验证范围
 
-维护源为 `manager.py`、`sui-monthly-reset.py`、`sui-route-guard.py` 和 `launcher.sh.in`。各助手同样完整嵌入单文件，不在安装时从外部下载执行。同步发布脚本：
+维护源为 `manager.py`、`sui-monthly-reset.py`、`sui-route-guard.py`、`network-tune.py` 和 `launcher.sh.in`。Linux 端的月度、路由和测绘助手完整嵌入单文件，不在安装时从外部下载第二份 Python 程序；Windows 配套客户端使用第 16 节的独立固定版本发行资产。同步发布脚本：
 
 ```bash
 cd script/reality-site-src
@@ -883,3 +884,218 @@ date '+%Y-%m-%d %H:%M:%S %Z %z'
 系统时区应显示 `Asia/Shanghai`，当前时间的偏移应为 `+0800`。脚本使用 `timedatectl set-timezone`，不调用 `set-time`、`set-ntp` 或 `set-local-rtc`；系统 UTC 时钟、NTP 开关和 RTC 模式保持原设置。若原系统 `LocalRTC=yes`，systemd 会按原模式同步 RTC。
 
 自然月计划中的 `--sui-timezone` 保持原值：例如原计划设置为 `UTC`，仍按该计划的 UTC 账单边界运行。若确实需要改变月度账单的时区，按第 11 节重新核对当前用户和到期、确认同步月度计划，菜单 `15` 不代替账单计划设置。
+
+## 16. 家里联通与 VPS 的一键测绘调优
+
+菜单 `16` 和独立命令 `network-tune` 配合 Win11 客户端测量家里联通宽带到当前 VPS 的真实链路。VPS 读取原生内核、TCP 算法、实际队列、缓冲、物理内存、Swap 和内存压力；电脑执行真实的 ICMP、TCP、UDP 测试，把已认证的结果交回 VPS 计算候选并复测。各项结果按 IPv4/IPv6、方向和流数分别记录。
+
+这项独立功能不依赖网站、域名、证书或 S-UI API 令牌，不进入自然月任务的锁。它使用本轮临时控制端口和测速端口；既有 SSH、FRP、EasyTier、Nginx 和代理监听保持原用途。测试是实际网络流量，会计入 VPS 的厂商双向流量。仅作数量说明：1000 Mbps 持续 10 秒约传输 1.25 GB，完整流程有多个方向和多轮测试，总量以实际报告为准。
+
+### 16.1 先在 Win11 准备程序与直连路径
+
+1. 使用 Win11 amd64 电脑。确认 `D:\iperf3\iperf3.exe` 及原有 DLL 均在；本机已有的 Cygwin iperf3 必须保留 `cygwin1.dll` 等依赖，不能只移动一个 EXE。
+2. 在 PowerShell 先检查现有 iperf3 能否启动：
+
+```powershell
+& 'D:\iperf3\iperf3.exe' --version
+& 'D:\iperf3\iperf3.exe' --help
+```
+
+3. 下载固定的配套 Windows 程序并检查 SHA-256。程序来自独立的 `reality-site-v1.7.0` 发行版，不使用 OpenList Lite 的 `latest` 下载地址：
+
+```powershell
+$tuneClientPath = 'D:\iperf3\network-tune-client-win-amd64.exe'
+Invoke-WebRequest -Uri 'https://github.com/bingbinghj/OpenList/releases/download/reality-site-v1.7.0/network-tune-client-win-amd64.exe' -OutFile $tuneClientPath
+$tuneClientExpectedSha256 = '0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16'
+$tuneClientActualSha256 = (Get-FileHash -LiteralPath $tuneClientPath -Algorithm SHA256).Hash
+if ($tuneClientActualSha256 -ne $tuneClientExpectedSha256) { throw '客户端 SHA-256 不一致，请停止运行并核对发行文件。' }
+& $tuneClientPath --version
+& $tuneClientPath --self-test
+```
+
+管理脚本版本为 `1.7.0`，配套客户端自身版本为 `1.0.0`，两端使用测试协议 `1`。运行这个 EXE 不需要安装 Go 或 Python；它调用现有的 `ping.exe` 和 `iperf3.exe`。`--self-test` 核对解析及认证测试向量，不发送测速流量，不代表已经测到 VPS。
+
+4. 将这台 VPS 的 IPv4、IPv6 和本轮 TCP/UDP 测试流量设为爱快直连联通，核对旁路由、透明代理、VPN 和 TUN 的实际转发规则。停止其他大流量传输，避免把自己的下载、视频或更新造成的排队当成空载 RTT。
+5. 电脑上的 V2Ray 若启用了 TUN，先关闭该 TUN，或明确核对这台 VPS 的实际路由已经绕过。客户端会读取每个控制端点对应的 Windows 路由；疑似 TUN/VPN 或无法确认的接口会停止加入。它不修改 Windows 路由、网卡、DNS 或系统代理设置。
+
+以下只读命令可辅助检查；将示例地址换成本轮 VPS 的真实公网 IP，仅 IPv6 的 VPS 只需检查 IPv6：
+
+```powershell
+Find-NetRoute -RemoteIPAddress '203.0.113.10'
+Find-NetRoute -RemoteIPAddress '2001:db8::10'
+Get-NetAdapter | Select-Object Name, InterfaceDescription, Status
+netsh interface tcp show global
+```
+
+Windows 路由检查只能说明电脑选用了哪个接口和下一跳；爱快、旁路由内部是否再次做透明转发，需要同时核对路由器配置。控制请求不采用系统 HTTP 代理，原生 iperf3 仍按操作系统的实际路由发送。`--confirm-direct` 表示你已自行核实直连，不会替你建立绕过规则，不能把经代理的测试变成物理链路测量。
+
+### 16.2 在 VPS 启动本轮测试
+
+先按第 2 节更新 `reality-site.sh`，使用 root 运行：
+
+```sh
+sh /root/reality-site.sh --version
+sh /root/reality-site.sh
+```
+
+1. 确认脚本版本为 `1.7.0`，主菜单输入 **`16`**。
+2. 按提示核对 VPS 带宽、家里下行、家里上行及同时使用的设备数，单位为 Mbps；下行和上行分别填写。首次参考值为 `1000 / 1000 / 200 / 10`，本机和可信旧报告能提供默认值时也必须核对，回车表示采用显示值。
+3. BageDe 的 VPS 带宽为 1000 Mbps；Debee 为 2000 Mbps。联通宽带按下行 1000 Mbps、上行 200 Mbps 填写，设备数按最多 10 台。Debee 的 2000 Mbps 不会把家里的 1000 Mbps 下行变成 2000 Mbps。
+4. 核对脚本选出的本机公网地址。多个地址时明确选择属于这台 VPS、可直连的地址；显式地址参数也必须是本机实际拥有的公网 IP。IPv6 单栈只建立 IPv6 测试入口，不需要虚构 IPv4 或借 NAT64 充当 IPv4 实测。
+5. 脚本准备原生测速依赖和本轮临时进程，显示控制入口的公网 IP、临时端口与一次性连接码；每项 iperf 测试会另显示对应 IP 和临时端口，供连通性排错。算法比较需要可用 C 编译器来构建本工具的临时 socket hook；无法验证的算法不计为成功比较。
+6. 保持 SSH 窗口和本轮脚本运行，将连接码完整复制到准备好的 Windows 程序。默认等客户端加入 300 秒；超时后重新启动测试，旧码不能用于新一轮。
+
+也可直接给出容量参数，避免依赖旧默认。普通运行会在完成测绘后进入有回滚保护的候选复测：
+
+```sh
+# BageDe：VPS 1000 Mbps，联通下行 1000 Mbps、上行 200 Mbps，最多 10 台。
+sh /root/reality-site.sh network-tune \
+  --tune-vps-mbps 1000 --tune-down-mbps 1000 --tune-up-mbps 200 --tune-devices 10
+
+# Debee：VPS 2000 Mbps，家庭宽带输入仍按实际值；仅 IPv6 时自动测 IPv6。
+sh /root/reality-site.sh network-tune \
+  --tune-vps-mbps 2000 --tune-down-mbps 1000 --tune-up-mbps 200 --tune-devices 10
+```
+
+如本轮只要测绘、算法对比与预算报告，使用：
+
+```sh
+sh /root/reality-site.sh network-tune \
+  --tune-vps-mbps 1000 --tune-down-mbps 1000 --tune-up-mbps 200 --tune-devices 10 \
+  --tune-dry-run
+```
+
+`--tune-dry-run` 只执行基线、临时测试 socket 的算法对比和报告计算，不临时写全机 sysctl、不持久化网络参数、不新增 Swap。菜单 `16` 的普通模式会进行后续候选复测；参考方案是否启用及本次预算均在报告中记录。
+
+直接执行 `network-tune` 时，入口仅在缺少 Python 3 时安装 `python3`；测绘模块再核查并安装缺少的 Debian 原生 `iperf3`、`iproute2`、`procps`、`util-linux`。需要算法比较且没有 C 编译器时，再安装 `gcc` 和 `libc6-dev`。从无参数主菜单进入 `16` 时，入口仍沿用普通管理功能的依赖检查，缺失时安装 `python3`、`curl`、`openssl`、`ca-certificates`、`iproute2`，随后执行相同的测速依赖核查。
+
+这些已安装软件包及原生 APT 日志保留。当前内核尚未注册 BBR、系统提供 `modprobe` 时，会尝试 `modprobe tcp_bbr` 加载内核自带模块；加载结果写入基线，不因此升级内核或强制更换默认算法，测试结束后不卸载该原生模块。上述准备步骤也适用于 dry-run，临时清理只针对本轮创建的测试资源。
+
+### 16.3 在 Win11 粘贴连接码并完成测试
+
+在已有 PowerShell 窗口运行，或双击同一个 EXE：
+
+```powershell
+& 'D:\iperf3\network-tune-client-win-amd64.exe' --iperf 'D:\iperf3\iperf3.exe'
+```
+
+1. 确认程序显示的 iperf3 版本和文件能正常启动。
+2. 出现 **“粘贴 VPS 显示的一次性会话代码，然后按回车（输入不回显）”** 时，粘贴 SSH 终端本轮输出的完整连接码，按回车。粘贴后看不到文字是隐藏输入的正常行为。
+3. 核对显示的目的 IP、Windows 接口和下一跳。加入后程序显示每项测试的阶段、地址家族、协议、方向、流数及真实结果。
+4. 两边保持运行，等待 VPS 完成预算、候选复测、是否保留参数的判断和清理。相同测试 ID 被重发时客户端只重报缓存结果，不重新发送一轮测试流量；VPS 等待完成摘要发送后进行清理，等待最多 15 秒后也会结束临时监听。
+5. 完成后客户端在当前工作目录保存 `network-tune-report-YYYYMMDD-HHMMSS.json`，显示报告路径并等待回车退出。VPS 端操作结束后回到主菜单，主菜单输入 `0` 才退出。
+
+客户端寻找 iperf3 的顺序是：EXE 所在目录 → `PATH` → `D:\iperf3\iperf3.exe`；显式 `--iperf` 优先。将配套程序放在原 `D:\iperf3` 中，可直接复用原 DLL。
+
+连接码含本轮随机 HMAC 密钥，最多有效 45 分钟，只允许一个已认证客户端。控制请求和响应都使用 HMAC-SHA256 与独立 nonce；密钥不作为 URL、HTTP Bearer/header 或日志发送，客户端验签后才采用任务和服务器时间。控制指标经临时 HTTP 传输，HMAC 提供认证和完整性，不提供指标内容的加密；本次使用的不是 S-UI API 令牌。
+
+确已自行核实直连，但 Windows 无法识别所选接口时，可明确运行：
+
+```powershell
+& 'D:\iperf3\network-tune-client-win-amd64.exe' --iperf 'D:\iperf3\iperf3.exe' --confirm-direct
+```
+
+需要指定本地报告文件或不等待回车时，使用 `--report` 和 `--no-pause`。`--session-file` 只读取连接码文件，不接受密钥命令行参数；该文件含临时密钥，测试后清理自己保存的文件。默认隐藏粘贴不创建连接码文件。需要中止时按 **Ctrl+C**，等待两端显示取消与清理结果。
+
+### 16.4 读懂 IPv4、IPv6、TCP、UDP 和算法结果
+
+| 项目 | 测量含义 |
+| --- | --- |
+| ICMP | 每个地址家族分别测两种载荷，保存收到的 RTT 样本、平均/P95 与丢包；无回包不伪造 RTT。 |
+| TCP download | VPS → 家里，Windows 使用 `-R` 接收，分别测单流和四流。 |
+| TCP upload | 家里 → VPS，Windows 普通发送，分别测单流和四流。 |
+| UDP download/upload | 每个家族、两个方向分级发送，固定 1200 字节载荷，记录接收速率、丢包率和 jitter。 |
+| BBR/CUBIC | 仅本工具的 Linux 测试 socket 使用显式算法，核对实际生效结果；不会给 Windows 的 iperf3 传 Linux `-C`。 |
+
+双栈 VPS 分开测试 IPv4 和 IPv6，不混合不同链路的 RTT。仅 IPv6 的 VPS 只测 IPv6；VPS 有公网 IPv6、Windows 却没有可直连 IPv6 时，记录缺测并停止全机候选和 Swap 决策，不能把没测到的家族当成通过。
+
+TCP 使用接收端实际交付吞吐作为主要比较数据；四流总吞吐不能掩盖单流退化。TCP `Retr` 是重传段计数，不能直接换算成 IP 丢包百分比。正常基线与复测不使用 `-w` 强制 socket 缓冲，以便检查系统原生自动调节的效果。
+
+iperf3 的 UDP 数据测试仍需要 TCP 控制连接；失败时先区分控制端口不通、UDP 数据丢失和统计不完整。Hysteria2/TUIC 使用应用层 QUIC 拥塞控制，Linux BBR 不自动修改这些应用的算法或 QUIC 窗口；原生 UDP 测试也不是这两个协议的实际节点验收。VLESS+REALITY 的 Linux TCP 发送端才使用这里的 TCP 拥塞控制。
+
+### 16.5 BDP、socket RAM 与 Swap 分开计算
+
+脚本按各家族的可信空载 RTT P95 和两个方向的额定瓶颈分别计算，Mbps 按十进制换算：
+
+```text
+下载上限_bps = min(VPS_Mbps, 家里下行_Mbps) × 1,000,000
+上传上限_bps = min(VPS_Mbps, 家里上行_Mbps) × 1,000,000
+各方向 BDP_bytes = 方向上限_bps × 该家族 RTT_P95_ms ÷ 8,000
+```
+
+下面只解释单位，不使用它替代本轮实测。若某家族 RTT 为 150 ms、下载上限 1000 Mbps、上传上限 200 Mbps：下载 BDP 为 `1,000,000,000 × 0.150 ÷ 8 = 18,750,000` 字节，约 17.88 MiB；上传 BDP 为 `200,000,000 × 0.150 ÷ 8 = 3,750,000` 字节，约 3.58 MiB。旧测绘中的 223/177 ms 不能作为更换路由、重置 VPS 后的新结果。
+
+BDP 是在途数据量，不等于 Linux 通告窗口或 socket 记账大小。候选以较大的受测需求为起点，给 1.5 倍余量并向上按 MiB 对齐；上述下载示例得到约 26.82 MiB，向上为 27 MiB。随后再受物理 RAM、当前 `MemAvailable`、并发预算和内存压力约束，报告会同时展示 BDP、预算上限和实际候选。
+
+每个 socket 的新窗口预算最多按 32 MiB、有效物理 RAM 的 1/16，以及可用池除以 `设备数 × 2` 计算；可用池不超过 60% RAM，并从当前 `MemAvailable` 留出至少 64 MiB 或 20% RAM 的系统余量。设备数只是并发预算起点，实际连接数可能更多。现有 TCP 三元组的最小值、初始值保留；已有最大值更大时保留而不继续盲目放大，`tcp_mem` 继续使用内核原有页阈值。受 RAM 限制时，报告不能承诺填满套餐速率。
+
+Swap 用于可交换的用户态内存，不能承担 TCP/UDP socket 的不可交换内核缓冲。脚本独立分析至少三份有效的内存压力样本、最低可用内存、memory PSI、已用/剩余 Swap 和磁盘余量；本轮没有补充依据时保留已有 Swap，不按小内存固定追加容量，也不把短时 iperf 结论当成长期代理业务足够。
+
+有明确压力和缺口时才形成新增方案，计算目标最多 2 GiB；原有更大 Swap、交换分区、zram 或文件仍保留。文件系统、cgroup Swap 限制或磁盘余量不满足时停止创建。新的普通交换文件采用 root/0600，启动条目只追加本工具的记录，原 `fstab`、已有 Swap 和 `vm.swappiness` 保留。可用 `--tune-no-swap` 明确禁止新增 Swap。
+
+### 16.6 候选复测、接受与回滚
+
+基线与算法比较使用临时测试进程。普通调优模式在形成预算后才暂时写入明示的全机候选参数，这一阶段同机业务也会使用这些运行值；随后用相同家族、方向、流数、UDP 速率与 ICMP 载荷重新测量。队列仅观察，不自动替换现有 `mq`、整形或其他 qdisc。
+
+| 判定 | 结果 |
+| --- | --- |
+| 各 TCP 分组吞吐比值的几何平均提升至少 8% | 具备接受的吞吐条件，还须满足以下保护条件。 |
+| 任一 TCP 家族/方向/流数下降超过 10% | 拒绝并恢复候选。 |
+| RTT P95 超过该家族基线最大 RTT P95 的 `1.2 倍 + 5 ms` | 拒绝并恢复候选。 |
+| 同方向同速率 UDP 丢包增加超过 1 个百分点 | 拒绝并恢复候选。 |
+| 缺少相同测试矩阵、任一失败、指标缺失或内存压力恶化 | 不持久化未证实的方案。 |
+
+参考 `bbr.sh` 的部分缓冲值仅作为受本机 RAM 限制的备选候选，仍需完整复测；不复制其固定 `tcp_mem`、百万连接或无测量依据的超时配置。`--tune-no-fallback` 禁止该参考缓冲备选，含义与连接方式、IPv6 回退无关。剩余会话时间不足时不启动另一轮备用测试。
+
+写入持久配置前重新读取本轮参数，发现其他管理员同期修改时停止覆盖。网络候选提交前的拒绝、取消、异常、心跳失效或父进程退出，由本轮事务与独立看门狗处理恢复；只恢复仍能确认属于本轮的值，外部变更会保留并报出待核对项。
+
+网络提交与 Swap 分配是两个独立步骤。已通过复测并提交的网络参数，不因之后的 Swap 分配失败而撤销；报告分别记录网络是否已提交、Swap 是否成功及本轮异常。出现部分完成时，按各项状态核对，不能把整轮失败理解成已提交配置全部恢复。
+
+清理只针对本轮进程和 `/run/reality-site/network-tune-*` 临时目录，保留原业务、已安装依赖、原生系统日志及本次报告。原生恢复尚未完成、看门狗仍承担恢复任务时，保留其临时账本目录并报告待核对状态，不能把仍需要恢复的文件删掉后声称已清理。
+
+### 16.7 报告、配置与原生核验
+
+| 内容 | 位置 |
+| --- | --- |
+| VPS 最新报告 | `/var/lib/reality-site/network-tune/latest.json` |
+| VPS 每轮报告 | 同目录中的带时间文件名 JSON；以终端打印路径为准。 |
+| 通过复测后的持久配置 | `/etc/sysctl.d/99-bbr-direct.conf` |
+| 本轮临时资源 | `/run/reality-site/network-tune-*` |
+| Windows 报告 | 当前目录的 `network-tune-report-YYYYMMDD-HHMMSS.json`，或 `--report` 指定路径。 |
+
+VPS 报告是 root 私有文件，包含基线、分组指标、BDP、RAM/Swap 预算、候选判定、临时测试端口及回滚、清理的实际结果；清理结束后再次保存报告。Windows 报告包含工具版本、路由、结果和完成状态，不包含会话密钥、签名或会话 ID。只有报告说明候选已通过并持久化时，才把对应配置当成这台 VPS 的部署结果。测试失败、单栈缺测、dry-run 或候选不满足条件时，应看报告中的原因和原值保留情况；网络已提交后发生的独立 Swap 失败，按报告中的部分完成状态处理。
+
+原生只读核验命令：
+
+```sh
+uname -r
+sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_rmem net.ipv4.tcp_wmem
+sysctl net.core.rmem_max net.core.wmem_max net.ipv4.tcp_moderate_rcvbuf
+tc -j qdisc show
+free -h
+swapon --show
+python3 -m json.tool /var/lib/reality-site/network-tune/latest.json
+# 仅在报告标明已写入持久配置时检查这个文件。
+cat /etc/sysctl.d/99-bbr-direct.conf
+```
+
+这些检查不重新发起测速。全局默认值与已经建立的业务 TCP socket 不一定相同，实际业务算法还需结合 `ss -ti`；保存的默认 qdisc 与当前接口队列也分别核对。新增网络功能的报告和验收必须针对本轮 VPS，前面章节的历史网站、内核或 S-UI 测试记录不能替代它。
+
+### 16.8 独立参数速查
+
+以下参数只用于 `network-tune`，主菜单参数也只在选择 `16` 后传入本动作，不影响其他菜单：
+
+| 参数 | 用途 |
+| --- | --- |
+| `--tune-vps-mbps` | 本机 VPS 额定带宽上限。 |
+| `--tune-down-mbps` / `--tune-up-mbps` | 家庭宽带下行/上行，单位 Mbps。 |
+| `--tune-devices` | 预计同时使用设备数，参与 RAM 预算。 |
+| `--tune-address4` / `--tune-address6` | 明确指定这台 VPS 实际拥有的公网地址。 |
+| `--tune-seconds` | 单项 iperf 测试秒数，5–30，默认 10。 |
+| `--tune-join-timeout` | 等客户端加入的秒数，30–900，默认 300。 |
+| `--tune-dry-run` | 只测绘、算法比较和报告，不写全机参数或新增 Swap。 |
+| `--tune-no-swap` | 禁止新增 Swap，保留已有容量。 |
+| `--tune-skip-compare` | 跳过 BBR/CUBIC 对比，不把未比较算法当成胜出。 |
+| `--tune-no-fallback` | 禁止参考脚本的备用缓冲候选。 |
+
+Windows 客户端支持 `--iperf`、`--session-file`、`--report`、`--confirm-direct`、`--version`、`--help`、`--self-test`、`--no-pause`。客户端只接受有签名、类型明确的测试任务，固定生成原生命令参数，不执行 VPS 发送的任意 shell 字符串。

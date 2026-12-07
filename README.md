@@ -6,7 +6,7 @@ Go 后端独立实现，只使用标准库；页面资源内嵌在一个二进�
 
 ## 伪装站与 HTTPS：运行部署管理脚本
 
-`script/reality-site.sh` 是 Debian/Ubuntu 上的独立部署管理脚本，负责精简站点、acme.sh 证书、Nginx SNI 入口、已安装 S-UI 的独立管理，以及主机名和上海时区两项系统设置。版本 `1.6.2` 的交互操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 才退出；主菜单只显示简短选项，选中功能后再提示相关端口，菜单 `13` 保留完整端口快照。
+`script/reality-site.sh` 是 Debian/Ubuntu 上的独立部署管理脚本，负责精简站点、acme.sh 证书、Nginx SNI 入口、已安装 S-UI 的独立管理，以及主机名、上海时区和家里联通与 VPS 的网络测绘调优。版本 `1.7.0` 的交互操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 才退出；主菜单只显示简短选项，选中功能后再提示相关端口，菜单 `13` 保留完整端口快照。
 
 首次下载或更新到仓库最新版，使用 root 执行：
 
@@ -23,7 +23,7 @@ sh /root/reality-site.sh --version
 reality-site
 ```
 
-首次部署依次选择 `1` 安装站点、`2` 申请并安装证书、`3` 配置 Nginx；每项结束后可直接选择下一项。`5` 查看状态，`6–8` 维护 Debian 官方内核，`9` 配置 S-UI 中国域名与中国 IP 流量拒绝，`10/11` 收回或恢复面板直接公网监听，`12` 管理自然月流量重置与到期延期，`13` 自动识别 TCP/UDP 端口、绑定地址和进程。
+首次部署依次选择 `1` 安装站点、`2` 申请并安装证书、`3` 配置 Nginx；每项结束后可直接选择下一项。`5` 查看状态，`6–8` 维护 Debian 官方内核，`9` 配置 S-UI 中国域名与中国 IP 流量拒绝，`10/11` 收回或恢复面板直接公网监听，`12` 管理自然月流量重置与到期延期，`13` 自动识别 TCP/UDP 端口、绑定地址和进程，`16` 配合 Win11 客户端一键测绘调优。
 
 每次进入功能重读该功能相关、可核验的 OpenList、托管 Nginx 或 S-UI 配置，实际端口、域名及完整 SNI 映射作为本次默认值；显式参数和本轮输入随后应用。旧状态里已删除的映射不会被补回，未知配置结构、归属不明确或运行进程不符时停止该动作并保留原文件，独立 S-UI 动作不因无关站点的问题失败。
 
@@ -68,6 +68,38 @@ DNS 配置中的 `nameserver 127.0.0.53` 或 `nameserver 127.0.0.1` 是本地解
 Nginx 部署支持普通 HTTPS 443 迁移复用、空／未知 SNI 拒绝和新站 HTTP Host 校验。REALITY 入站仍需在 S-UI 中设置本机监听与握手目标；端口识别保留现有 SSH、FRP、EasyTier 等服务，不自动关闭未知监听。完整操作、端口复用和各项验证范围见 [部署教程](script/reality-site-src/README.zh-CN.md)。
 
 创建 VLESS 遇到 `0.0.0.0:443: bind: address already in use`，按 [第 4 节：监听与订阅端口设置](script/reality-site-src/README.zh-CN.md#4-默认端口与面板衔接) 核对占用；Nginx 使用公网 TCP 443，VLESS 使用本机 1443，订阅通过“客户端 → 多域名”公布公网 443。
+
+## 家里联通与 VPS：菜单 16 测绘调优
+
+先在 Win11 保留 `D:\iperf3` 中已有的 iperf3 和 DLL，再下载配套原生 EXE。运行客户端不需要 Go 或 Python：
+
+```powershell
+Invoke-WebRequest -Uri 'https://github.com/bingbinghj/OpenList/releases/download/reality-site-v1.7.0/network-tune-client-win-amd64.exe' -OutFile 'D:\iperf3\network-tune-client-win-amd64.exe'
+$tuneClientSha256 = (Get-FileHash -LiteralPath 'D:\iperf3\network-tune-client-win-amd64.exe' -Algorithm SHA256).Hash
+if ($tuneClientSha256 -ne '0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16') { throw '客户端 SHA-256 不一致，请停止运行并核对发行文件。' }
+& 'D:\iperf3\network-tune-client-win-amd64.exe' --version
+```
+
+该资产 SHA-256 为 `0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16`，先核对再运行。管理脚本版本为 `1.7.0`，客户端自身版本为 `1.0.0`，测试协议为 `1`；独立发行标签 `reality-site-v1.7.0` 不替换 OpenList Lite 的 `latest`。
+
+然后在 VPS 用 root 运行脚本、选择 **`16. 一键测试与调优`**，或直接执行：
+
+```sh
+sh /root/reality-site.sh network-tune \
+  --tune-vps-mbps 1000 --tune-down-mbps 1000 --tune-up-mbps 200 --tune-devices 10
+```
+
+这里按联通下行 1000 Mbps、上行 200 Mbps、最多 10 个设备填写；VPS 为 2000 Mbps 时把 `--tune-vps-mbps` 改为 `2000`。脚本显示本轮一次性连接码后，在 Win11 启动：
+
+```powershell
+& 'D:\iperf3\network-tune-client-win-amd64.exe' --iperf 'D:\iperf3\iperf3.exe'
+```
+
+隐藏粘贴完整连接码，按回车，两端保持运行。先核对爱快直连联通及 TUN/透明代理绕过；客户端只读检查 Windows 路由，不自动改变路由。连接码使用临时 HMAC 认证，有效期最多 45 分钟，报告不包含密钥。
+
+程序分家族测 IPv4/IPv6、TCP 单流/四流双向、分级 UDP 和 RTT，再按 BDP、物理 RAM 与实测内存压力分别预算窗口和 Swap。网络候选通过同条件复测后才提交；提交前明显退化、缺测或取消时处理回滚。Swap 随后独立分配，失败时报告部分完成状态，已经验收并提交的网络配置保留。参考脚本只提供受 RAM 限制的备用候选，Linux BBR 不替代 Hysteria2/TUIC 的 QUIC 算法。
+
+只要基线、算法对比与报告时，添加 `--tune-dry-run`，它不临时写全机 sysctl、不持久化网络参数、不新增 Swap；`--tune-no-swap` 单独禁止新增 Swap。准备阶段可能安装缺少的 Debian 原生依赖、加载当前内核自带的 BBR 模块，软件包和原生日志保留。完整步骤、依赖、直连判断、复测条件、报告位置和回滚边界见 [第 16 节：网络测绘调优](script/reality-site-src/README.zh-CN.md#16-家里联通与-vps-的一键测绘调优)。
 
 ## 单独安装 OpenList Lite
 

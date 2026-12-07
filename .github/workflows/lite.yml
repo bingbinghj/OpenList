@@ -55,6 +55,12 @@ jobs:
         # 路由安装与恢复只使用临时夹具及模拟 S-UI API/checker，不访问 VPS 或真实面板。
         # 使用 Linux root 验证实际 POSIX 权限、umask 与私有回执，补足普通 discover 的跳过项。
         run: sudo python3 -B -m unittest -v test_route_guard.InstallationTests test_route_guard.PrivateFileTests
+      - name: Validate network tuning transaction and watchdog as Linux root
+        working-directory: script/reality-site-src
+        # 事务和看门狗只写临时 root、假的 sysctl 数据库及 fstab；sysctl 由测试 shim 接管。
+        # C socket hook 只设置测试进程的普通 socket，真实 /proc 仅用于只读校验。
+        # 额外 loopback 回归由普通 discover 按现有工具运行或明确跳过，不为 CI 安装软件。
+        run: sudo python3 -B -m unittest -v test_network_tune.LinuxNativeTests test_network_tune.LinuxWatchdogTests
       - name: Package Linux releases
         run: python3 lite/tools/package.py --output lite/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -64,6 +70,41 @@ jobs:
             lite/dist/*.tar.gz
             lite/dist/sha256sums.txt
             lite/dist/manifest.json
+          if-no-files-found: error
+  network-tune-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.2'
+          cache: false
+      - name: Validate independent network tuning client
+        working-directory: script/reality-site-src/network-tune-client
+        # 标准库解析与控制协议测试独立运行；正式网络测量由 Win11 客户端执行。
+        run: |
+          go test ./...
+          go vet ./...
+      - name: Cross-compile Windows amd64 network tuning client
+        working-directory: script/reality-site-src/network-tune-client
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        # 生成无 CGO 依赖的 Windows 控制台程序，名称与客户端使用文档保持一致。
+        run: |
+          mkdir -p dist
+          go build -buildvcs=false -trimpath -ldflags='-s -w' -o dist/network-tune-client-win-amd64.exe .
+      - name: Calculate network tuning client checksum
+        working-directory: script/reality-site-src/network-tune-client/dist
+        run: sha256sum network-tune-client-win-amd64.exe > sha256sums.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          # 专用构建产物供后续独立发布使用；发布流程仍由现有 release job 决定。
+          name: network-tune-client-win-amd64
+          path: |
+            script/reality-site-src/network-tune-client/dist/network-tune-client-win-amd64.exe
+            script/reality-site-src/network-tune-client/dist/sha256sums.txt
           if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/lite-v') && github.event_name == 'push'

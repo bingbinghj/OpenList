@@ -35,6 +35,10 @@ class MenuFlowTests(unittest.TestCase):
         self.loaded_settings = []
         self.audit_scopes = []
         self.monthly_status_arguments = []
+        self.tune_arguments = []
+        self.tune_settings = []
+        self.tune_contexts = []
+        self.tune_effect = None
         self.status_effect = None
         self.settings_effect = None
         self.original_deployment = m.Deployment
@@ -46,6 +50,23 @@ class MenuFlowTests(unittest.TestCase):
             stop=lambda: self.events.append("monthly-stop"),
             acknowledge=lambda args: self.events.append("monthly-acknowledge"))
         self.stack.enter_context(patch.object(m, "SuiMonthlyManager", return_value=monthly))
+        self.tune_loader = self.stack.enter_context(patch.object(m, "network_tune_module",
+            return_value=SimpleNamespace(NetworkTuner=self.network_tuner)))
+
+    def network_tuner(self, deployment, host_module):
+        self.assertIs(host_module, m)
+        self.tune_contexts.append(deployment)
+        return SimpleNamespace(setup=self.network_setup)
+
+    def network_setup(self, settings, args):
+        # 只替换网络助手的系统边界；主菜单、参数重建和独立 dispatch 均保留。
+        # 此夹具不得实际测速、安装依赖、写 sysctl 或创建 Swap。
+        self.tune_settings.append(settings)
+        self.tune_arguments.append(args)
+        self.events.append("network-tune")
+        if self.tune_effect:
+            self.tune_effect(settings, args)
+        return {"status": "fixture-only"}
 
     def monthly_status(self, args=None):
         self.monthly_status_arguments.append(args)
@@ -166,10 +187,130 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(self.deployments, [])
         shown = self.stdout.getvalue()
         self.assertIn("2. 申请/安装证书", shown)
+        self.assertIn("16. 一键测试与调优", shown)
         self.assertNotIn("HTTP-01", shown)
         self.assertNotIn("预演后确认", shown)
         self.assertNotIn("原始账单日号", shown)
         self.assertNotIn("完整 API 令牌", shown)
+        self.assertNotIn("Windows 客户端", shown)
+        self.assertNotIn("UDP 测试", shown)
+        self.tune_loader.assert_not_called()
+
+    def test_network_menu_can_repeat_then_run_status_with_isolated_parameters(self):
+        observed = []
+        self.settings_effect = lambda args, settings: observed.append(
+            (args.action, args.tune_vps_mbps, args.tune_seconds, args.tune_no_swap, args.tune_dry_run))
+        options = ["--tune-vps-mbps", "2000", "--tune-down-mbps", "1000", "--tune-up-mbps", "200",
+                   "--tune-devices", "10", "--tune-seconds", "10", "--tune-join-timeout", "300",
+                   "--tune-no-swap", "--tune-dry-run"]
+        result, ask = self.invoke(["16", "16", "5", "0"], options)
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(self.events, ["network-tune", "network-tune", "status"])
+        self.assertEqual(observed, [("status", None, None, False, False)])
+        self.assertEqual(len(self.loaded_settings), 1, "网络动作不得加载网站设置")
+        self.assertEqual(self.audit_scopes, [])
+        self.assertEqual(len(self.tune_arguments), 2)
+        self.assertIsNot(self.tune_arguments[0], self.tune_arguments[1])
+        self.assertIsNot(self.tune_contexts[0], self.tune_contexts[1])
+        for settings, args in zip(self.tune_settings, self.tune_arguments):
+            self.assertEqual(settings, m.Settings())
+            self.assertEqual(args.action, "network-tune")
+            self.assertEqual((args.tune_vps_mbps, args.tune_down_mbps, args.tune_up_mbps),
+                             (2000.0, 1000.0, 200.0))
+            self.assertEqual((args.tune_devices, args.tune_seconds, args.tune_join_timeout), (10, 10, 300))
+            self.assertTrue(args.tune_no_swap)
+            self.assertTrue(args.tune_dry_run)
+            self.assertFalse(args.apply)
+            self.assertFalse(args.sui_new_token)
+        self.assertNotIn("本项操作失败", self.stderr.getvalue())
+
+    def test_network_action_ignores_broken_website_certificate_nginx_and_monthly_state(self):
+        # 独立动作要能在全新或旧状态损坏的 VPS 上开始，不能被无关配置挡住。
+        broken = {self.paths.state: "{broken website state", self.paths.main: "broken nginx {",
+                  self.paths.cert: "not a certificate", self.paths.sui_monthly_config: "{bad plan",
+                  self.paths.sui_monthly_state: "{bad ledger"}
+        for path, content in broken.items():
+            m.write(path, content)
+        result, _ = self.invoke(["16", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["network-tune"])
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.audit_scopes, [])
+        self.assertEqual(self.tune_settings, [m.Settings()])
+        self.assertNotIn("本项操作失败", self.stderr.getvalue())
+        for path, content in broken.items():
+            self.assertEqual(path.read_text("utf-8"), content)
+
+    def test_network_failure_finishes_then_returns_to_main_menu(self):
+        self.tune_effect = Mock(side_effect=RuntimeError("network fixture failed"))
+        result, _ = self.invoke(["16", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["network-tune", "status"])
+        self.assertIn("network fixture failed", self.stderr.getvalue())
+
+    def test_network_explicit_cli_runs_once_without_loading_website_or_opening_menu(self):
+        with patch.object(sys, "argv", ["manager.py", "network-tune", "--tune-address4", "203.0.113.7",
+                                       "--tune-address6", "2001:db8::7", "--tune-skip-compare", "--tune-no-fallback"]), \
+                patch.object(m, "ask", side_effect=AssertionError("模拟助手无需请求菜单输入")) as ask:
+            self.assertEqual(m.main(), 0)
+        self.assertEqual(self.events, ["network-tune"])
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.tune_arguments[0].tune_address4, "203.0.113.7")
+        self.assertEqual(self.tune_arguments[0].tune_address6, "2001:db8::7")
+        self.assertTrue(self.tune_arguments[0].tune_skip_compare)
+        self.assertTrue(self.tune_arguments[0].tune_no_fallback)
+        self.assertIsNone(self.tune_arguments[0].tune_seconds)
+        self.assertIsNone(self.tune_arguments[0].tune_join_timeout)
+        ask.assert_not_called()
+
+    def test_explicit_tuning_parameters_only_accept_network_action_even_at_default_or_zero(self):
+        options = [("--tune-vps-mbps", "0"), ("--tune-down-mbps", "0"), ("--tune-up-mbps", "0"),
+                   ("--tune-devices", "0"), ("--tune-address4", ""), ("--tune-address6", ""),
+                   ("--tune-seconds", "10"), ("--tune-join-timeout", "300"),
+                   ("--tune-no-swap",), ("--tune-skip-compare",), ("--tune-dry-run",), ("--tune-no-fallback",)]
+        actions = ("status", "site", "kernel-check", "sui-route", "timezone-shanghai", "sui-monthly-menu")
+        for index, option in enumerate(options):
+            action = actions[index % len(actions)]
+            with self.subTest(action=action, option=option), \
+                    patch.object(sys, "argv", ["manager.py", action, *option]), \
+                    patch.object(m, "ask", side_effect=AssertionError("无效动作不得请求调优输入")) as ask:
+                with self.assertRaisesRegex(ValueError, "--tune-\\*"):
+                    m.main()
+                ask.assert_not_called()
+        self.assertEqual(self.deployments, [])
+        self.assertEqual(self.events, [])
+        self.tune_loader.assert_not_called()
+
+    def test_network_menu_arguments_are_fresh_and_exclude_other_action_inputs(self):
+        base = m.parser().parse_args(["--domain", "files.example.com", "--sui-new-token",
+                                      "--tune-seconds", "10", "--tune-no-swap"])
+        first = m.menu_arguments(base, "network-tune")
+        self.assertIsNone(first.domain)
+        self.assertFalse(first.sui_new_token)
+        self.assertEqual(first.tune_seconds, 10)
+        self.assertTrue(first.tune_no_swap)
+        first.tune_seconds = 30
+        first.tune_no_swap = False
+        repeated = m.menu_arguments(base, "network-tune")
+        other = m.menu_arguments(base, "site")
+        self.assertEqual(repeated.tune_seconds, 10)
+        self.assertTrue(repeated.tune_no_swap)
+        self.assertEqual(other.domain, "files.example.com")
+        self.assertFalse(other.sui_new_token)
+        for key in m.TUNE_VALUE_ARGUMENTS:
+            self.assertIsNone(getattr(other, key))
+        for key in m.TUNE_FLAG_ARGUMENTS:
+            self.assertFalse(getattr(other, key))
+
+    def test_network_cli_rejects_unrelated_system_and_sui_options_before_setup(self):
+        for option in (["--apply"], ["--kernel-package", "linux-image-amd64"],
+                       ["--sui-new-token"], ["--hostname", "test-vps"]):
+            with self.subTest(option=option), patch.object(sys, "argv", ["manager.py", "network-tune", *option]):
+                with self.assertRaises(ValueError):
+                    m.main()
+        self.assertEqual(self.deployments, [])
+        self.tune_loader.assert_not_called()
 
     def test_menu_actions_pass_only_their_port_prompt_scope(self):
         result, read = self.invoke_input(["1", "2", "3", "", "13", "0"],
@@ -453,6 +594,51 @@ class MenuFlowTests(unittest.TestCase):
             with self.assertRaises(m.TerminalInputError):
                 m.main()
         self.assertEqual(ask.call_count, 1)
+
+
+class NetworkHelperLoadingTests(unittest.TestCase):
+    def setUp(self):
+        self.previous_modules = set(sys.modules)
+        self.addCleanup(self.cleanup_modules)
+        self.c_source = '#include <sys/socket.h>\nint main(void) { return 0; }\n'
+        self.source = ('from dataclasses import dataclass\n'
+                       'C_SHIM_SOURCE = ' + repr(self.c_source) + '\n'
+                       '@dataclass\nclass NetworkTuner:\n'
+                       '    deployment: object\n    host_module: object\n'
+                       'if __name__ == "__main__":\n'
+                       '    raise RuntimeError("独立 CLI 不得在加载助手定义时执行")\n')
+
+    def cleanup_modules(self):
+        for name in set(sys.modules) - self.previous_modules:
+            if name.startswith("reality_site_network_tune_"):
+                sys.modules.pop(name, None)
+
+    def test_embedded_helper_loads_complete_c_source_and_dataclass_without_cli_or_file_read(self):
+        with patch.object(m, "NETWORK_TUNE_SOURCE", self.source), \
+                patch.object(Path, "read_text", side_effect=AssertionError("嵌入源码不读取或下载旁置助手")):
+            module = m.network_tune_module()
+            repeated = m.network_tune_module()
+        self.assertIs(module, repeated)
+        self.assertEqual(module.C_SHIM_SOURCE, self.c_source)
+        self.assertIs(module.NetworkTuner("fixture-deployment", m).host_module, m)
+
+    def test_maintenance_source_loads_helper_from_its_own_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "network-tune.py").write_text(self.source, "utf-8")
+            with patch.object(m, "NETWORK_TUNE_SOURCE", ""), patch.object(m, "__file__", str(root / "manager.py")):
+                module = m.network_tune_module()
+            self.assertEqual(module.__file__, str(root / "network-tune.py"))
+            self.assertEqual(module.C_SHIM_SOURCE, self.c_source)
+
+    def test_load_failure_removes_partial_module_before_retry(self):
+        before = {name for name in sys.modules if name.startswith("reality_site_network_tune_")}
+        with patch.object(m, "NETWORK_TUNE_SOURCE", 'raise RuntimeError("fixture load failed")\n'):
+            for attempt in range(2):
+                with self.subTest(attempt=attempt), self.assertRaisesRegex(RuntimeError, "fixture load failed"):
+                    m.network_tune_module()
+                after = {name for name in sys.modules if name.startswith("reality_site_network_tune_")}
+                self.assertEqual(after, before)
 
 
 SS_FIXTURE = '''Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process

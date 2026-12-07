@@ -41,11 +41,17 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.6.2"
-# 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
+VERSION = "1.7.0"
+# 维护源码保持可直接解析；生成器把独立助手完整注入各自的字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
 ROUTE_GUARD_SOURCE = ""
+NETWORK_TUNE_SOURCE = ""
+# 数值参数以 None 表示未显式提供，由网络助手在独立流程内选择默认值。
+# 这样即使手工填入默认秒数，也能阻止调优参数误传到其他业务动作。
+TUNE_VALUE_ARGUMENTS = ("tune_vps_mbps", "tune_down_mbps", "tune_up_mbps", "tune_devices",
+                        "tune_address4", "tune_address6", "tune_seconds", "tune_join_timeout")
+TUNE_FLAG_ARGUMENTS = ("tune_no_swap", "tune_skip_compare", "tune_dry_run", "tune_no_fallback")
 MARKER = "# Managed by reality-site-setup"
 INCLUDE_HTTP = "# reality-site-setup HTTP include"
 INCLUDE_STREAM = "# reality-site-setup stream include"
@@ -4057,12 +4063,12 @@ def require_system():
 
 
 def parser():
-    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 管理 + 系统主机名与上海时区")
+    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 管理 + 系统设置与独立网络测试调优")
     result.add_argument("action", nargs="?", default="menu", choices=[
         "menu", "site", "acme", "nginx", "status", "ports", "hostname", "timezone-shanghai",
         "kernel-check", "kernel-upgrade", "kernel-cleanup",
         "sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
-        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge"])
+        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "network-tune"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--hostname", type=system_hostname, help="新静态/瞬态主机名；仅用于 hostname 动作，未提供时交互输入")
@@ -4093,6 +4099,18 @@ def parser():
     result.add_argument("--sui-probe-outbound", help="连通性检测使用的现有 direct 出站 tag")
     result.add_argument("--sui-probe-domains", help="额外允许的精确检测域名，多个用逗号分隔；不接受整个域名后缀")
     result.add_argument("--sui-route-checker", help="可选已安装的同版本 sing-box 绝对路径，用于新增规则片段语法检查")
+    result.add_argument("--tune-vps-mbps", type=float, help="VPS 带宽上限，单位 Mbps；仅用于 network-tune")
+    result.add_argument("--tune-down-mbps", type=float, help="本地宽带下行上限，单位 Mbps；仅用于 network-tune")
+    result.add_argument("--tune-up-mbps", type=float, help="本地宽带上行上限，单位 Mbps；仅用于 network-tune")
+    result.add_argument("--tune-devices", type=int, help="预计同时使用的设备数；仅用于 network-tune")
+    result.add_argument("--tune-address4", help="供配套客户端连接的本机公网 IPv4；仅用于 network-tune")
+    result.add_argument("--tune-address6", help="供配套客户端连接的本机公网 IPv6；仅用于 network-tune")
+    result.add_argument("--tune-seconds", type=int, help="单项测试秒数 5–30，未提供时为 10；仅用于 network-tune")
+    result.add_argument("--tune-join-timeout", type=int, help="等待配套客户端加入的秒数 30–900，未提供时为 300；仅用于 network-tune")
+    result.add_argument("--tune-no-swap", action="store_true", help="不新增 Swap；仅用于 network-tune")
+    result.add_argument("--tune-skip-compare", action="store_true", help="跳过候选算法比较；仅用于 network-tune")
+    result.add_argument("--tune-dry-run", action="store_true", help="只测试并生成报告，不应用持久调优；仅用于 network-tune")
+    result.add_argument("--tune-no-fallback", action="store_true", help="不复测参考脚本的缓冲备选；仅用于 network-tune")
     result.add_argument("--version", action="version", version=VERSION)
     return result
 
@@ -4120,8 +4138,36 @@ def install_sui_route_guard(deployment, settings, args):
     return route_guard_module().RouteGuard(deployment, sys.modules[__name__]).setup(settings, args)
 
 
+def network_tune_module():
+    """加载完整网络助手定义，不执行独立 CLI；按源码指纹缓存维护更新。"""
+    source = NETWORK_TUNE_SOURCE or Path(__file__).with_name("network-tune.py").read_text("utf-8")
+    if not source.strip():
+        raise RuntimeError("网络测试与调优助手源码为空，未执行测试或修改。")
+    name = "reality_site_network_tune_" + hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    if name not in sys.modules:
+        module = types.ModuleType(name)
+        module.__file__ = str(Path(__file__).with_name("network-tune.py"))
+        # dataclass 等定义需要先登记模块身份；失败必须移除未初始化的模块，
+        # 不能让下一次菜单操作误用部分加载的助手或跳过原始加载异常。
+        sys.modules[name] = module
+        try:
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def tuning_arguments_supplied(args):
+    """显式的零值、空地址和默认秒数也算调优参数，不能按真值过滤。"""
+    return (any(getattr(args, key, None) is not None for key in TUNE_VALUE_ARGUMENTS) or
+            any(getattr(args, key, False) for key in TUNE_FLAG_ARGUMENTS))
+
+
 def execute_action(args, *, interactive=False):
     """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
+    if args.action != "network-tune" and tuning_arguments_supplied(args):
+        raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
     if getattr(args, "hostname", None) is not None and args.action != "hostname":
         raise ValueError("--hostname 只用于 hostname 动作。")
     sui_actions = ("sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
@@ -4144,6 +4190,15 @@ def execute_action(args, *, interactive=False):
     if args.action != "sui-route" and any(getattr(args, key) is not None for key in
             ("sui_inbound_tags", "sui_probe_outbound", "sui_probe_domains", "sui_route_checker")):
         raise ValueError("入站、检测例外和规则检查参数只用于 sui-route。")
+    if args.action == "network-tune":
+        if args.apply or args.kernel_package:
+            raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
+        # 仅借用 Deployment 的路径和执行器，不读站点/证书/S-UI 状态，
+        # 也不进入账单锁；坏网站配置不能阻止从头测绘当前 VPS 的网络。
+        deployment = Deployment()
+        network_tune_module().NetworkTuner(deployment, sys.modules[__name__]).setup(Settings(), args)
+        say("本项操作已结束。")
+        return 0
     if args.action in ("kernel-check", "kernel-upgrade", "kernel-cleanup"):
         if args.action == "kernel-check" and args.apply:
             raise ValueError("kernel-check 只查询与模拟，不接受 --apply。")
@@ -4211,7 +4266,9 @@ def menu_arguments(base, action):
     common = ("domain", "email", "site_port", "reality_port", "tls_port", "legacy_port",
               "sni_backend", "remove_sni_backend")
     sui = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure")
-    keys = list(common)
+    keys = [] if action == "network-tune" else list(common)
+    if action == "network-tune":
+        keys.extend(TUNE_VALUE_ARGUMENTS + TUNE_FLAG_ARGUMENTS)
     if action.startswith("sui-"):
         keys.extend(sui)
     if action in ("kernel-check", "kernel-upgrade"):
@@ -4269,6 +4326,10 @@ def monthly_menu(base):
 
 def main():
     base = parser().parse_args()
+    # 主菜单可以携带选项供第 16 项使用；其他直接入口（含月度子菜单）
+    # 必须在请求输入或实例化业务管理器之前拒绝不属于当前动作的调优选项。
+    if base.action not in ("menu", "network-tune") and tuning_arguments_supplied(base):
+        raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
     require_system()
     if base.action == "sui-monthly-menu":
         return monthly_menu(base)
@@ -4278,9 +4339,9 @@ def main():
     choices = {"1": "site", "2": "acme", "3": "nginx", "5": "status",
                "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup",
                "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports",
-               "14": "hostname", "15": "timezone-shanghai"}
+               "14": "hostname", "15": "timezone-shanghai", "16": "network-tune"}
     while True:
-        say("\nReality Site 管理\n1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n5. 查看状态\n6. 检查内核更新\n7. 升级内核\n8. 清理旧内核\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板\n11. 恢复公网面板\n12. S-UI 自然月计划\n13. 检查在用端口\n14. 修改主机名\n15. 设置上海时区（UTC+8）\n0. 退出\n")
+        say("\nReality Site 管理\n1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n5. 查看状态\n6. 检查内核更新\n7. 升级内核\n8. 清理旧内核\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板\n11. 恢复公网面板\n12. S-UI 自然月计划\n13. 检查在用端口\n14. 修改主机名\n15. 设置上海时区（UTC+8）\n16. 一键测试与调优\n0. 退出\n")
         try:
             selected = ask("请选择")
         except KeyboardInterrupt:
