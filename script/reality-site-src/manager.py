@@ -20,6 +20,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import sqlite3
@@ -39,10 +40,11 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 # 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
+ROUTE_GUARD_SOURCE = ""
 MARKER = "# Managed by reality-site-setup"
 INCLUDE_HTTP = "# reality-site-setup HTTP include"
 INCLUDE_STREAM = "# reality-site-setup stream include"
@@ -93,6 +95,35 @@ def save_json(path, value):
     write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n", 0o600)
 
 
+class TerminalInputError(ValueError):
+    """终端已关闭或不存在：与可重新选择的普通菜单输入错误分开。"""
+
+
+class OperationInterrupted(RuntimeError):
+    """交互动作收到 SIGINT，按普通异常进入该动作已有的恢复分支。"""
+
+
+@contextmanager
+def menu_interrupts():
+    """仅在菜单执行动作期间把 Ctrl+C 交给已有事务恢复逻辑。
+
+    原事务捕获 Exception；默认 KeyboardInterrupt 属于 BaseException，直接
+    返回菜单会跳过恢复。首次 SIGINT 改为普通异常，并暂时忽略重复 SIGINT，
+    让恢复过程执行完；离开动作后恢复原信号处理器。命令行动作保持原语义。
+    """
+    previous = signal.getsignal(signal.SIGINT)
+
+    def interrupt(signum, frame):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise OperationInterrupted("操作收到 Ctrl+C")
+
+    try:
+        signal.signal(signal.SIGINT, interrupt)
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def ask(prompt, default=""):
     suffix = " [" + str(default) + "]" if default != "" else ""
     try:
@@ -102,9 +133,12 @@ def ask(prompt, default=""):
             with open("/dev/tty", "r+", encoding="utf-8") as terminal:
                 terminal.write(prompt + suffix + "：")
                 terminal.flush()
-                result = terminal.readline().strip()
+                raw = terminal.readline()
+                if raw == "":
+                    raise EOFError("控制终端已关闭")
+                result = raw.strip()
     except (EOFError, OSError) as error:
-        raise ValueError("非交互运行请通过参数提供域名、邮箱和动作；使用 --help 查看。") from error
+        raise TerminalInputError("终端输入已结束；非交互运行请提供具体动作和参数，使用 --help 查看。") from error
     return result or str(default)
 
 
@@ -130,6 +164,126 @@ def email(value):
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
         raise ValueError("请输入有效的 ACME 账户邮箱。")
     return value
+
+
+def public_certificate_address(value):
+    """公共 HTTP-01 目标须为单播地址；is_global 本身不排除组播。"""
+    address = ipaddress.ip_address(value)
+    return address.is_global and not address.is_multicast and "%" not in str(address)
+
+
+class ACMEDNSHTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    """公网 DNS 查询始终验证 HTTPS，拒绝被重定向到明文 HTTP。"""
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise RuntimeError("ACME 公网 DNS 查询被重定向到非 HTTPS 地址。")
+        return super().redirect_request(request, fp, code, message, headers, newurl)
+
+
+def public_certificate_addresses(name):
+    """通过公开 HTTPS DNS 核对 A/AAAA，不修改任何系统解析配置。
+
+    主机名常在 /etc/hosts 中映射到回环，glibc NSS 和某些本地 DNS stub 都
+    可以返回这个合法映射。证书由 CA 从公网验证，所以本机映射异常时直接
+    查询 Google DNS，网络/协议失败再用 Cloudflare DNS 备用。两个服务均有
+    IPv6 HTTPS 入口；连接沿用系统 TLS CA 验证，不依赖 IPv4 字面地址，
+    也不读取 HTTP_PROXY/HTTPS_PROXY。这里的结果仍不证明公网 80 已可达。
+    """
+    name = domain(name)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ACMEDNSHTTPSRedirect())
+    failures = []
+    for label, base in (("Google DNS", "https://dns.google/resolve"),
+                        ("Cloudflare DNS", "https://cloudflare-dns.com/dns-query")):
+        addresses = set()
+        try:
+            # 即使服务器仅有 IPv6，也检查 A 与 AAAA；没有 A 是正常结果，
+            # 不能补造 127.0.0.1 或把 IPv6-only 判为证书申请条件不满足。
+            for kind, number in (("A", 1), ("AAAA", 28)):
+                url = base + "?" + urllib.parse.urlencode({"name": name, "type": kind})
+                request = urllib.request.Request(url, headers={"Accept": "application/dns-json",
+                    "User-Agent": "Reality-Site-Setup/" + VERSION})
+                with opener.open(request, timeout=10) as response:
+                    if response.status != 200:
+                        raise ValueError("DNS HTTPS 状态码不是 200。")
+                    data = response.read(65537)
+                if len(data) > 65536:
+                    raise ValueError("DNS 响应超过允许长度。")
+                result = json.loads(data)
+                if (not isinstance(result, dict) or type(result.get("Status")) is not int or
+                        result["Status"] != 0 or not isinstance(result.get("Answer", []), list)):
+                    raise ValueError("DNS 返回错误状态或不兼容的数据。")
+                for record in result.get("Answer", []):
+                    if not isinstance(record, dict) or type(record.get("type")) is not int:
+                        raise ValueError("DNS Answer 不是记录列表。")
+                    if record.get("type") == number:
+                        value = record.get("data", "")
+                        if not isinstance(value, str):
+                            raise ValueError("DNS 地址不是字符串。")
+                        address = ipaddress.ip_address(value)
+                        if address.version != (4 if number == 1 else 6):
+                            raise ValueError("DNS 地址与 A/AAAA 记录类型不一致。")
+                        addresses.add(str(address))
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            failures.append(label + "：" + str(error))
+            continue
+        if not addresses:
+            failures.append(label + "：没有可用的 A/AAAA 记录。")
+            continue
+        invalid = [value for value in sorted(addresses) if not public_certificate_address(value)]
+        if invalid:
+            raise RuntimeError("公网 DNS 的 A/AAAA 包含非公网地址：" + ", ".join(invalid) +
+                               "；尚未修改服务或申请证书。")
+        say(label + " 核对的公网 A/AAAA：" + ", ".join(sorted(addresses)))
+        return sorted(addresses)
+    raise RuntimeError("无法核对公网 A/AAAA；保留 hosts 与系统 DNS，尚未申请证书。\n" +
+                       "\n".join(failures))
+
+
+def certificate_addresses(name, *, public_resolver=None):
+    """先读取 NSS；本地映射异常时用公网结果，不删除合法主机名映射。
+
+    IPv6-only 可以只有 AAAA。本机 getaddrinfo 遵循 hosts/NSS 配置；调用者
+    提供 public_resolver 时，非公网、空结果或解析失败会触发只读公网查询。
+    公网查询也失败时才停止。无 resolver 的纯检查保持 fail-closed，方便
+    离线测试；任何分支都不修改 hosts、系统 DNS、路由或防火墙。
+    """
+    def query_public():
+        # 调用边界再次验证完整结果，不能让空结果或混合私网记录绕过检查。
+        values = public_resolver(name)
+        if not isinstance(values, list) or not values or not all(isinstance(value, str) for value in values):
+            raise RuntimeError("公网 DNS 未返回完整地址列表，尚未申请证书。")
+        try:
+            result = sorted({str(ipaddress.ip_address(value)) for value in values})
+        except ValueError as error:
+            raise RuntimeError("公网 DNS 地址格式错误，尚未申请证书。") from error
+        if any(not public_certificate_address(value) for value in result):
+            raise RuntimeError("公网 DNS 结果包含非公网地址，尚未申请证书。")
+        return result
+
+    try:
+        records = socket.getaddrinfo(name, 80, family=socket.AF_UNSPEC,
+                                     type=socket.SOCK_STREAM)
+    except socket.gaierror as error:
+        if public_resolver is not None:
+            say("系统域名解析失败，正在只读核对公网 A/AAAA；系统解析配置保留。")
+            return query_public()
+        raise RuntimeError("域名尚未解析，请先设置 A 或 AAAA 记录再申请证书。") from error
+    addresses = sorted({record[4][0] for record in records})
+    if not addresses:
+        if public_resolver is not None:
+            say("系统没有返回域名地址，正在只读核对公网 A/AAAA。")
+            return query_public()
+        raise RuntimeError("系统没有返回域名的 IPv4/IPv6 地址，尚未开始申请证书。")
+    invalid = [value for value in addresses if not public_certificate_address(value)]
+    if invalid:
+        if public_resolver is not None:
+            say("系统解析包含本地主机名映射或非公网地址：" + ", ".join(invalid) +
+                "；保留 hosts，正在核对公网 A/AAAA。")
+            return query_public()
+        raise RuntimeError("域名的系统解析包含非公网地址：" + ", ".join(invalid) +
+                           "。请核对 /etc/hosts、/etc/nsswitch.conf 和 DNS 的 A/AAAA 记录；" +
+                           "这不是本机 HTTP 验证使用的 127.0.0.1，尚未修改服务或申请证书。")
+    return addresses
 
 
 def port(value):
@@ -548,6 +702,9 @@ def insert_include(node, marker, target, changed=None):
 
 
 def http_config(settings, paths, *, default=False):
+    # HTTP-01 申请和日后自动续期都依赖公网 TCP 80；部署 HTTPS 后仍保留
+    # 此 HTTP 入口及验证路径。启用 AAAA 时，IPv6 的 80 端口同样必须可达。
+    # 普通请求与验证请求分开处理，不能因为只使用 HTTPS 就删除此监听。
     name = settings.domain
     ipv6 = "    listen [::]:" + str(settings.http_port) + ";\n" if settings.ipv6 else ""
     default_block = ""
@@ -666,13 +823,44 @@ server {{
 '''
 
 
+def parse_listening_ports(text):
+    """解析 ss -H -lntup 的 TCP/UDP 端口快照，不推断服务是否可以停用。
+
+    UDP 表示已绑定的 socket，可能属于动态业务；没有监听记录也不能排除
+    NAT、容器端口映射或后续才启用的服务，所以此函数不生成自动关闭清单。
+    """
+    rows = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[0] not in ("tcp", "udp"):
+            continue
+        endpoint = fields[4]
+        match = re.fullmatch(r"(.+):(\d+)", endpoint)
+        if not match or not 1 <= int(match.group(2)) <= 65535:
+            continue
+        address = match.group(1).strip("[]")
+        try:
+            parsed = ipaddress.ip_address(address.split("%", 1)[0])
+            mapped = getattr(parsed, "ipv4_mapped", None)
+            loopback = parsed.is_loopback or bool(mapped and mapped.is_loopback)
+        except ValueError:
+            loopback = False
+        # 进程名称仅用于展示归属，不依赖名称决定是否修改系统或放行防火墙。
+        detail = " ".join(fields[6:])
+        processes = re.findall(r'\("([^"\r\n]+)",pid=(\d+)', detail)
+        owner = ", ".join(name + "(PID " + pid + ")" for name, pid in processes) or "未提供进程信息"
+        rows.append({"protocol": fields[0], "address": address, "port": int(match.group(2)),
+                     "loopback": loopback, "owner": owner})
+    return sorted(rows, key=lambda item: (item["port"], item["protocol"], item["address"]))
+
+
 class Deployment:
     def __init__(self, paths=None, runner=run):
         self.paths = paths or Paths()
         self.run = runner
         self.nginx_version = (1, 26, 0)
 
-    def settings(self, args):
+    def settings(self, args, *, interactive=False):
         stored = read_json(self.paths.state, {})
         if stored and stored.get("owner") != "reality-site-setup":
             raise RuntimeError("已有状态文件不属于本工具，拒绝覆盖。")
@@ -690,9 +878,14 @@ class Deployment:
         # IPv6 is enabled when the Linux IPv6 stack has a usable interface.
         interfaces = self.paths.at("/proc/net/if_inet6")
         settings.ipv6 = socket.has_ipv6 and interfaces.is_file() and bool(interfaces.read_text().strip())
-        if args.action not in ("site", "status", "sui-panel-off", "sui-panel-on",
+        needs_domain = args.action not in ("site", "status", "ports", "sui-route", "sui-panel-off", "sui-panel-on",
                 "sui-monthly-menu", "sui-monthly-setup", "sui-monthly-status",
-                "sui-monthly-stop", "sui-monthly-acknowledge") and not settings.domain:
+                "sui-monthly-stop", "sui-monthly-acknowledge")
+        if needs_domain and args.action == "acme" and interactive and getattr(args, "domain", None) is None:
+            # 每次菜单申请都展示保存的域名并重新确认；不能因上次失败已保存
+            # bootstrap 状态，就跳过本次输入。命令行显式 --domain 继续可复用。
+            settings.domain = ask("本次申请/续期使用的域名", settings.domain)
+        elif needs_domain and not settings.domain:
             settings.domain = ask("网站域名，例如 files.example.com")
         if settings.domain:
             settings.domain = domain(settings.domain)
@@ -722,6 +915,32 @@ class Deployment:
     def active(self):
         return self.run(["systemctl", "is-active", "--quiet", "nginx"],
                         check=False, quiet=True).returncode == 0
+
+    def audit_ports(self, settings):
+        """自动显示在用端口，并单独核对本方案内部后端是否暴露。
+
+        本步骤是只读快照；部署事务仍在真正写配置前重新检测冲突。
+        对未知监听、SSH、FRP、EasyTier 等业务保留原状，不能仅凭端口号
+        或进程名称停止服务、修改绑定地址，或建立一份不完整的防火墙白名单。
+        """
+        result = self.run(["ss", "-H", "-lntup"], quiet=True)
+        rows = parse_listening_ports(result.stdout)
+        say("\n自动识别在用端口（TCP 监听 / UDP 已绑定）：")
+        if not rows:
+            say("未读取到监听记录；仍需核对 NAT、容器和动态端口映射。")
+        for row in rows:
+            scope = "仅回环" if row["loopback"] else "非回环绑定"
+            say(f"  {row['protocol'].upper():3} {row['address']}:{row['port']}  {scope}  {row['owner']}")
+        internal = {settings.site_port: "OpenList", settings.tls_port: "网站 TLS",
+                    settings.legacy_port: "原网站复用后端", settings.reality_port: "REALITY 后端"}
+        exposed = [row for row in rows if row["protocol"] == "tcp" and
+                   row["port"] in internal and not row["loopback"]]
+        for row in exposed:
+            say(f"  需核对：{internal[row['port']]} 端口 {row['port']} 当前不是回环绑定；" +
+                "确认服务归属后将本方案后端设为 127.0.0.1 或 ::1。")
+        say("现有服务保持原状态；非回环绑定是否可从公网到达还取决于防火墙与端口映射。")
+        say("请持续放行公网 TCP 80 用于 HTTP-01 自动续期；有 AAAA 时同时保留 IPv6 可达性。")
+        return rows
 
     def reload_nginx(self):
         self.run(["nginx", "-t"], quiet=True)
@@ -970,18 +1189,17 @@ class Deployment:
         if settings.http_port != 80:
             raise ValueError("公开 HTTP-01 验证必须使用 TCP 80。")
         settings.email = email(settings.email or ask("ACME 账户邮箱"))
-        try:
-            resolved = sorted({record[4][0] for record in socket.getaddrinfo(settings.domain, 80,
-                               type=socket.SOCK_STREAM)})
-        except socket.gaierror as error:
-            raise RuntimeError("域名尚未解析，请先设置 A/AAAA 记录再申请证书。") from error
-        say("域名当前解析：" + ", ".join(resolved))
-        say("请确保这些地址的公网 TCP 80 能到达本机；错误的 AAAA 或 CDN 代理可能导致验证失败。")
+        resolved = certificate_addresses(settings.domain, public_resolver=public_certificate_addresses)
+        say("HTTP-01 检查使用的域名地址：" + ", ".join(resolved))
+        say("请确保这些地址的公网 TCP 80 持续可达，申请成功后也不要关闭；错误的 AAAA 或 CDN 代理可能导致验证失败。")
         self.bootstrap(settings)
         self.install_acme(settings)
+        # 不硬编码 --keylength，交由官方 acme.sh 使用自身默认值。新版默认
+        # 使用 ECC，已不再接受普通 ec-256 申请；安装仍用 --ecc 和固定路径。
+        # 日后续期由 acme.sh 管理，不添加 --force 去绕过官方检查。
         issued = self.run(["sh", self.paths.acme, "--issue", "--server", "letsencrypt",
                            "-d", settings.domain, "--webroot", self.paths.webroot,
-                           "--keylength", "ec-256", "--home", self.paths.acme_home,
+                           "--home", self.paths.acme_home,
                            "--accountemail", settings.email], check=False, quiet=True, timeout=600)
         if issued.returncode not in (0, 2):
             raise RuntimeError("ACME 申请失败。HTTP 验证配置已保留，可修正 DNS/80 端口后重试。\n" +
@@ -1007,6 +1225,7 @@ class Deployment:
         say("证书已安装：" + str(self.paths.cert))
         say("私钥路径：" + str(self.paths.key))
         say("续期由 acme.sh 自己的 cron 处理，续期后自动重载 Nginx。")
+        say("自动续期继续使用 HTTP-01：保留 Nginx 的 TCP 80 和验证路径，以及所有 A/AAAA 地址的公网可达性。")
 
     def validate_certificate(self, settings):
         if not self.paths.cert.is_file() or not self.paths.key.is_file():
@@ -1340,18 +1559,89 @@ class SuiBinder:
                                          sui_path(values[prefix + "Path"]), connect))
         return endpoints
 
+    @staticmethod
+    def listener_record(line, family):
+        """解析明确家族的 ss 监听行；进程名称不参与 PID/套接字选项匹配。"""
+        # ss -n 提供数字地址。去掉带引号的进程名，避免名称中的 pid= 或
+        # v6only: 文本被误当成真正的进程/内核字段。
+        details = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
+        fields = details.split()
+        if len(fields) < 5 or fields[0] != "LISTEN":
+            return None
+        try:
+            address, number = fields[3].rsplit(":", 1)
+            if not number.isdecimal() or not 0 < int(number) <= 65535:
+                return None
+            address = address.strip("[]")
+            if address == "*":
+                address = "0.0.0.0" if family == 4 else "::"
+            address = ipaddress.ip_address(address)
+            if family == 4 and address.version != 4:
+                return None
+            if family == 6 and address.version == 4:
+                # 部分 ss 版本把 IPv4-mapped IPv6 地址显示成 IPv4。
+                # 地址家族来自独立的 ss -6 查询，而不是从显示格式猜测。
+                address = ipaddress.IPv6Address("::ffff:" + str(address))
+        except ValueError:
+            return None
+        options = re.findall(r"(?:^|\s)v6only:([01])(?=\s|$)", details)
+        v6only = int(options[0]) if len(options) == 1 else None
+        pids = {int(value) for value in re.findall(r"\bpid=(\d+)(?=[,)])", details)}
+        return {"address": address, "port": int(number), "family": family,
+                "pids": pids, "v6only": v6only}
+
+    @staticmethod
+    def listener_reaches(record, target):
+        """True 是已证实可达；None 仅表示 IPv6 通配的双栈状态未知。"""
+        address = record["address"]
+        if target.version == 4:
+            if record["family"] == 4:
+                return address.is_unspecified or address == target
+            mapped = address.ipv4_mapped
+            if mapped is not None:
+                # 显式绑定 mapped 地址本身是 IPv4 目标的证据；v6only:1
+                # 与此矛盾时仍拒绝，不把显示相似当成可以连接。
+                return record["v6only"] != 1 and mapped == target
+            if address.is_unspecified:
+                if record["v6only"] is None:
+                    return None
+                return record["v6only"] == 0
+            return False
+        if record["family"] != 6 or address.ipv4_mapped is not None:
+            return False
+        return address.is_unspecified or address == target
+
     def listeners(self, service, endpoints):
-        result = self.run(["ss", "-H", "-lntp"], quiet=True)
-        for endpoint in endpoints:
-            found = False
+        # 两个家族分别查询，才能区分 ss 显示成 * 的 IPv4/IPv6 通配地址。
+        # -e 请求内核的 v6only 信息；旧内核/旧 ss 不提供时保留未知状态。
+        records = []
+        for family in (4, 6):
+            result = self.run(["ss", "-H", "-lntp", "-" + str(family), "-e"], quiet=True)
             for line in result.stdout.splitlines():
-                fields = line.split()
-                if (len(fields) >= 4 and fields[3].endswith(":" + str(endpoint.port)) and
-                        re.search(r"\bpid=" + str(service.pid) + r"(?:,|\))", line)):
-                    found = True
-            if not found:
-                raise RuntimeError("面板/订阅 TCP " + str(endpoint.port) +
+                record = self.listener_record(line, family)
+                if record is not None:
+                    records.append(record)
+        for endpoint in endpoints:
+            target = ipaddress.ip_address(endpoint.connect)
+            if target.version == 6 and target.ipv4_mapped is not None:
+                target = target.ipv4_mapped
+            matches = [(record, self.listener_reaches(record, target)) for record in records
+                       if record["port"] == endpoint.port]
+            owned = [record for record, reaches in matches
+                     if reaches is True and service.pid in record["pids"]]
+            if not owned:
+                if any(reaches is None and service.pid in record["pids"]
+                       for record, reaches in matches):
+                    raise RuntimeError("所选 S-UI 只有 IPv6 通配监听，但 ss 未提供 v6only 状态；"
+                                       "请用 --sui-connect ::1 或实际本机 IPv6 地址，未假设它接受 IPv4。")
+                raise RuntimeError("面板/订阅 TCP " + str(endpoint.connect) + ":" + str(endpoint.port) +
                                    " 未由所选 S-UI 进程监听，已停止配置。")
+            # 同地址/端口被其他进程覆盖，或存在无法排除的双栈重叠时，
+            # 不能只凭某一行含有选定 PID 就把请求发给可能的另一实例。
+            if any(reaches is not False and record["pids"] != {service.pid}
+                   for record, reaches in matches):
+                raise RuntimeError("面板/订阅 TCP " + str(endpoint.connect) + ":" + str(endpoint.port) +
+                                   " 存在其他进程或归属不明的重叠监听，未确认 API 属于所选 S-UI。")
 
     def validate(self, settings, endpoints, service=None):
         self.deployment.validate_certificate(settings)
@@ -2961,10 +3251,10 @@ def require_system():
 
 
 def parser():
-    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + 已安装 S-UI HTTPS 配置")
+    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 路由与自然月管理")
     result.add_argument("action", nargs="?", default="menu", choices=[
-        "menu", "site", "acme", "nginx", "all", "status", "kernel-check", "kernel-upgrade", "kernel-cleanup",
-        "sui-cert", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
+        "menu", "site", "acme", "nginx", "status", "ports", "kernel-check", "kernel-upgrade", "kernel-cleanup",
+        "sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
         "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
@@ -2990,44 +3280,47 @@ def parser():
     result.add_argument("--sui-new-plan", action="store_true", help="明确建立替换月度计划，备份旧账本并要求 REPLACE 确认")
     result.add_argument("--sui-ack-client", type=int, help="人工核查后确认一个已观察到提交的月度未决用户 ID")
     result.add_argument("--sui-confirm-core-applied", action="store_true", help="明确表示已人工核实本次月度请求及核心状态")
+    result.add_argument("--sui-inbound-tags", help="回国流量屏蔽的代理入站 tag，多个用逗号分隔；未提供时交互选择")
+    result.add_argument("--sui-probe-outbound", help="连通性检测使用的现有 direct 出站 tag")
+    result.add_argument("--sui-probe-domains", help="额外允许的精确检测域名，多个用逗号分隔；不接受整个域名后缀")
+    result.add_argument("--sui-route-checker", help="可选已安装的同版本 sing-box 绝对路径，用于新增规则片段语法检查")
     result.add_argument("--version", action="version", version=VERSION)
     return result
 
 
-def main():
-    args = parser().parse_args()
-    require_system()
-    interactive = args.action == "menu"
-    if interactive:
-        say("\n精简 OpenList / ACME / Nginx / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. 为已安装 S-UI 面板、订阅绑定证书和密钥\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n0. 退出\n")
-        selected = ask("请选择", "4")
-        if selected == "0":
-            return 0
-        choices = {"1": "site", "2": "acme", "3": "nginx", "4": "all", "5": "status",
-                   "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup", "9": "sui-cert",
-                   "10": "sui-panel-off", "11": "sui-panel-on", "12": "sui-monthly-menu"}
-        if selected not in choices:
-            raise ValueError("无效菜单选项。")
-        args.action = choices[selected]
-        if args.action in ("kernel-upgrade", "kernel-cleanup"):
-            args.apply = True
-    if args.action == "sui-monthly-menu":
-        say("\nS-UI 自然月计划\n1. 配置/更新计划（首次不清零，已有计划补查账本）\n2. 查看日期、账本与 timer\n3. 停用后续自动任务（保留账本）\n4. 人工确认已提交的未决请求（不再次清零）\n0. 返回/退出\n")
-        selected = ask("请选择", "1")
-        if selected == "0":
-            return 0
-        choices = {"1": "sui-monthly-setup", "2": "sui-monthly-status",
-                   "3": "sui-monthly-stop", "4": "sui-monthly-acknowledge"}
-        if selected not in choices:
-            raise ValueError("无效月度菜单选项。")
-        args.action = choices[selected]
-    sui_actions = ("sui-cert", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
+def route_guard_module():
+    """从单文件中的完整源码加载路由助手，维护源码运行时读取同目录文件。"""
+    name = "reality_site_route_guard"
+    if name in sys.modules:
+        return sys.modules[name]
+    source = ROUTE_GUARD_SOURCE or Path(__file__).with_name("sui-route-guard.py").read_text("utf-8")
+    module = types.ModuleType(name)
+    module.__file__ = str(Path(__file__).with_name("sui-route-guard.py"))
+    # dataclass 等标准库需要先能找到模块身份；失败时移除未完整初始化的模块。
+    sys.modules[name] = module
+    try:
+        exec(compile(source, module.__file__, "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def install_sui_route_guard(deployment, settings, args):
+    """交给独立助手管理所选代理入站规则；不对全机防火墙或账号进行修改。"""
+    return route_guard_module().RouteGuard(deployment, sys.modules[__name__]).setup(settings, args)
+
+
+def execute_action(args, *, interactive=False):
+    """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
+    sui_actions = ("sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
                    "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge")
     sui_keys = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure",
                 "sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable",
-                "sui_new_plan", "sui_ack_client", "sui_confirm_core_applied")
+                "sui_new_plan", "sui_ack_client", "sui_confirm_core_applied", "sui_inbound_tags",
+                "sui_probe_outbound", "sui_probe_domains", "sui_route_checker")
     if args.action not in sui_actions and any(getattr(args, key) for key in sui_keys):
-        raise ValueError("--sui-* 参数只用于独立 S-UI 证书、面板开关或自然月动作。")
+        raise ValueError("--sui-* 参数只用于独立 S-UI 路由、面板开关或自然月动作。")
     if args.action != "sui-monthly-setup" and any(getattr(args, key) is not None for key in
             ("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable")):
         raise ValueError("月度用户/日期参数只用于 sui-monthly-setup。")
@@ -3035,6 +3328,9 @@ def main():
         raise ValueError("--sui-new-plan 只用于 sui-monthly-setup。")
     if args.action != "sui-monthly-acknowledge" and (args.sui_ack_client is not None or args.sui_confirm_core_applied):
         raise ValueError("月度人工确认参数只用于 sui-monthly-acknowledge。")
+    if args.action != "sui-route" and any(getattr(args, key) is not None for key in
+            ("sui_inbound_tags", "sui_probe_outbound", "sui_probe_domains", "sui_route_checker")):
+        raise ValueError("入站、检测例外和规则检查参数只用于 sui-route。")
     if args.action in ("kernel-check", "kernel-upgrade", "kernel-cleanup"):
         if args.action == "kernel-check" and args.apply:
             raise ValueError("kernel-check 只查询与模拟，不接受 --apply。")
@@ -3049,8 +3345,12 @@ def main():
     if args.apply or args.kernel_package:
         raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
     deployment = Deployment()
-    settings = deployment.settings(args)
-    if interactive and args.action in ("nginx", "all"):
+    settings = deployment.settings(args, interactive=True) if interactive and args.action == "acme" else deployment.settings(args)
+    if args.action in ("site", "acme", "nginx"):
+        # 快照只用于显示与发现冲突；真正变更前仍执行各动作原有的占用复核。
+        # ss 无监听不等于不存在 DNAT、Docker 或未来动态端口，不能据此停用其他服务。
+        deployment.audit_ports(settings)
+    if interactive and args.action == "nginx":
         extra = ask("其他 TLS 服务的 SNI 映射（域名=127.0.0.1:端口，多条用逗号分隔；回车跳过）")
         if extra:
             for value in extra.split(","):
@@ -3065,8 +3365,10 @@ def main():
         deployment.certificate(settings)
     elif args.action == "nginx":
         deployment.configure_nginx(settings)
-    elif args.action == "sui-cert":
-        SuiBinder(deployment).bind(settings, args)
+    elif args.action == "ports":
+        deployment.audit_ports(settings)
+    elif args.action == "sui-route":
+        install_sui_route_guard(deployment, settings, args)
     elif args.action in ("sui-panel-off", "sui-panel-on"):
         SuiBinder(deployment).panel(settings, args, enabled=args.action == "sui-panel-on")
     elif args.action == "sui-monthly-setup":
@@ -3077,15 +3379,96 @@ def main():
         SuiMonthlyManager(deployment).stop()
     elif args.action == "sui-monthly-acknowledge":
         SuiMonthlyManager(deployment).acknowledge(args)
-    elif args.action == "all":
-        # Input and domain validation happen before installations are started.
-        settings.email = email(settings.email or ask("ACME 账户邮箱"))
-        deployment.listener_preflight(settings)
-        deployment.install_site(settings)
-        deployment.certificate(settings)
-        deployment.configure_nginx(settings)
-    say("完成。再次管理可运行：reality-site")
+    say("本项操作已结束。")
     return 0
+
+
+def menu_arguments(base, action):
+    """每次从解析器默认值重建参数，只传递当前动作相关的显式输入。"""
+    args = parser().parse_args([action])
+    common = ("domain", "email", "site_port", "reality_port", "tls_port", "legacy_port",
+              "sni_backend", "remove_sni_backend")
+    sui = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure")
+    keys = list(common)
+    if action.startswith("sui-"):
+        keys.extend(sui)
+    if action in ("kernel-check", "kernel-upgrade"):
+        keys.append("kernel_package")
+    if action == "sui-monthly-setup":
+        keys.extend(("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day",
+                     "sui_reenable", "sui_new_plan"))
+    if action == "sui-monthly-acknowledge":
+        keys.extend(("sui_ack_client", "sui_confirm_core_applied"))
+    if action == "sui-route":
+        keys.extend(("sui_inbound_tags", "sui_probe_outbound", "sui_probe_domains", "sui_route_checker"))
+    for key in keys:
+        setattr(args, key, copy.deepcopy(getattr(base, key)))
+    # 交互内核动作仍先预演并由原生确认流程决定是否修改；不向后续动作传播 apply。
+    args.apply = action in ("kernel-upgrade", "kernel-cleanup")
+    return args
+
+
+def run_menu_action(base, action):
+    """一般操作错误回菜单；终端已失效则退出，避免无输入时无限刷屏。"""
+    try:
+        with menu_interrupts():
+            return execute_action(menu_arguments(base, action), interactive=True)
+    except TerminalInputError:
+        raise
+    except OperationInterrupted:
+        say("当前操作已中止，返回菜单；请按本项输出核对操作状态。")
+    except KeyboardInterrupt:
+        say("当前操作已中止，返回菜单。")
+    except Exception as error:
+        print("本项操作失败：" + str(error), file=sys.stderr, flush=True)
+    return 1
+
+
+def monthly_menu(base):
+    """月度子菜单持续运行，0 只返回调用它的上一层。"""
+    choices = {"1": "sui-monthly-setup", "2": "sui-monthly-status",
+               "3": "sui-monthly-stop", "4": "sui-monthly-acknowledge"}
+    while True:
+        say("\nS-UI 自然月计划\n1. 配置/更新计划\n2. 查看日期、账本与 timer\n3. 停用后续自动任务（保留账本）\n4. 人工确认未决请求（不再次清零）\n0. 返回上一层\n")
+        try:
+            selected = ask("请选择")
+        except KeyboardInterrupt:
+            say("输入 0 返回上一层。")
+            continue
+        if selected == "0":
+            return 0
+        if selected not in choices:
+            say("无效选择，请输入菜单中的编号。")
+            continue
+        run_menu_action(base, choices[selected])
+
+
+def main():
+    base = parser().parse_args()
+    require_system()
+    if base.action == "sui-monthly-menu":
+        return monthly_menu(base)
+    if base.action != "menu":
+        # 自动化调用明确动作时保持单次执行及原错误退出码，不进入交互循环。
+        return execute_action(base)
+    choices = {"1": "site", "2": "acme", "3": "nginx", "5": "status",
+               "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup",
+               "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports"}
+    while True:
+        say("\n精简 OpenList / ACME / Nginx / S-UI / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n13. 自动识别在用端口与内部端口暴露\n0. 退出\n")
+        try:
+            selected = ask("请选择")
+        except KeyboardInterrupt:
+            say("输入 0 退出脚本。")
+            continue
+        if selected == "0":
+            return 0
+        if selected == "12":
+            monthly_menu(base)
+        elif selected in choices:
+            run_menu_action(base, choices[selected])
+        else:
+            say("无效选择，请输入菜单中的编号。")
 
 
 if __name__ == "__main__":

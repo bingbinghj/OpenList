@@ -18,13 +18,20 @@ def render():
                 and any(isinstance(target, ast.Name) and target.id == "VERSION" for target in node.targets)]
     if len(versions) != 1 or not isinstance(versions[0], str):
         raise ValueError("manager.py 必须包含唯一的字符串 VERSION 常量。")
-    helper = (ROOT / "sui-monthly-reset.py").read_text("utf-8")
-    ast.parse(helper)
-    marker = 'MONTHLY_RESET_SOURCE = ""'
-    if source.count(marker) != 1:
-        raise ValueError("manager.py 必须保留唯一的 MONTHLY_RESET_SOURCE 空字符串占位。")
-    # 用 Python 字符串字面量嵌入完整助手；不执行源码，也不依赖部署时的网络下载。
-    source = source.replace(marker, "MONTHLY_RESET_SOURCE = " + repr(helper))
+    replacements = []
+    for constant, filename in (("MONTHLY_RESET_SOURCE", "sui-monthly-reset.py"),
+                               ("ROUTE_GUARD_SOURCE", "sui-route-guard.py")):
+        helper = (ROOT / filename).read_text("utf-8")
+        ast.parse(helper)
+        marker = constant + ' = ""'
+        if source.count(marker) != 1:
+            raise ValueError("manager.py 必须保留唯一的 " + constant + " 空字符串占位。")
+        # 在原管理器中定位两个唯一占位，然后由后向前替换。助手自己的
+        # 注释或字符串即使包含另一助手的占位文字，也不能参与下一次匹配。
+        # 用 Python 字符串字面量完整嵌入，不执行助手、也不需要部署时下载。
+        replacements.append((source.index(marker), marker, constant + " = " + repr(helper)))
+    for position, marker, replacement in sorted(replacements, reverse=True):
+        source = source[:position] + replacement + source[position + len(marker):]
     ast.parse(source)
     template = (ROOT / "launcher.sh.in").read_text("utf-8")
     for marker in ("@VERSION@", "@PYTHON_SOURCE@"):

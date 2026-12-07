@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""持续菜单与端口审计的行为回归，只使用临时文件和模拟的系统边界。
+
+菜单测试调用正式 main/execute_action，保留真实参数解析和状态读取；仅替换
+部署、内核及面板的外部操作，不启动服务、联网或修改测试目录外的文件。
+端口测试使用固定 ss 输出，检查 TCP/UDP、IPv4/IPv6 和服务归属的实际结果。
+"""
+
+import contextlib
+import io
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import manager as m
+
+
+class MenuFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        root = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.paths = m.Paths(Path(root))
+        self.stdout = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.stderr = self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.stack.enter_context(patch.object(m, "require_system"))
+        self.events = []
+        self.deployments = []
+        self.loaded_settings = []
+        self.status_effect = None
+        self.settings_effect = None
+        self.original_deployment = m.Deployment
+        self.stack.enter_context(patch.object(m, "Deployment", side_effect=self.deployment))
+        kernel = SimpleNamespace(upgrade=self.kernel_upgrade, cleanup=self.kernel_cleanup)
+        self.stack.enter_context(patch.object(m, "KernelManager", return_value=kernel))
+        monthly = SimpleNamespace(status=lambda: self.events.append("monthly-status"),
+            setup=lambda settings, args: self.events.append("monthly-setup"),
+            stop=lambda: self.events.append("monthly-stop"),
+            acknowledge=lambda args: self.events.append("monthly-acknowledge"))
+        self.stack.enter_context(patch.object(m, "SuiMonthlyManager", return_value=monthly))
+
+    @staticmethod
+    def unexpected_system_call(args, **kwargs):
+        raise AssertionError("菜单测试不允许执行真实系统命令：" + repr(args))
+
+    def deployment(self):
+        value = self.original_deployment(self.paths, runner=self.unexpected_system_call)
+        self.deployments.append(value)
+        original_settings = value.settings
+
+        def settings(args, **kwargs):
+            result = original_settings(args, **kwargs)
+            self.loaded_settings.append(result)
+            if self.settings_effect:
+                self.settings_effect(args, result)
+            return result
+
+        def status():
+            if self.status_effect:
+                return self.status_effect()
+            self.events.append("status")
+
+        value.settings = settings
+        value.status = status
+        value.install_site = lambda settings: self.events.append("site")
+        value.certificate = lambda settings: self.events.append("acme")
+        value.configure_nginx = lambda settings: self.events.append("nginx")
+        value.audit_ports = lambda settings: self.events.append(("port-audit", settings.domain))
+        return value
+
+    def kernel_upgrade(self, *, apply=False, requested=None, check_only=False):
+        self.events.append(("kernel-upgrade", apply, requested, check_only))
+        # False 表示操作者取消或无需升级；仍应正常返回菜单。
+        return False
+
+    def kernel_cleanup(self, *, apply=False):
+        self.events.append(("kernel-cleanup", apply))
+        return False
+
+    def invoke(self, choices, arguments=()):
+        with patch.object(sys, "argv", ["manager.py", *arguments]), \
+                patch.object(m, "ask", side_effect=choices) as ask:
+            result = m.main()
+        return result, ask
+
+    def invoke_input(self, values, arguments=()):
+        # 域名确认测试使用正式 ask，让真实的回车/默认值行为参与验证。
+        # 只模拟键盘输入；证书申请和端口扫描仍由上面的系统边界 fixture 替代。
+        stdin = SimpleNamespace(isatty=lambda: True)
+        with patch.object(sys, "argv", ["manager.py", *arguments]), patch.object(sys, "stdin", stdin), \
+                patch("builtins.input", side_effect=values) as read:
+            result = m.main()
+        return result, read
+
+    def test_each_acme_menu_action_confirms_saved_domain_again(self):
+        m.save_json(self.paths.state, {"owner": "reality-site-setup",
+            "settings": {"domain": "files.example.com"}})
+        result, read = self.invoke_input(["2", "", "2", "", "0"])
+        self.assertEqual(result, 0)
+        prompts = [call.args[0] for call in read.call_args_list]
+        domains = [prompt for prompt in prompts if "本次申请/续期使用的域名" in prompt]
+        self.assertEqual(len(domains), 2)
+        self.assertTrue(all("files.example.com" in prompt for prompt in domains))
+        self.assertEqual(read.call_count, 5)
+        self.assertEqual(self.events.count("acme"), 2)
+        self.assertEqual([settings.domain for settings in self.loaded_settings],
+                         ["files.example.com", "files.example.com"])
+
+    def test_first_acme_action_requests_domain_only_once(self):
+        result, read = self.invoke_input(["2", "fresh.example.com", "0"])
+        self.assertEqual(result, 0)
+        prompts = [call.args[0] for call in read.call_args_list]
+        self.assertEqual(sum("域名" in prompt for prompt in prompts), 1)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(self.events.count("acme"), 1)
+        self.assertEqual(self.loaded_settings[0].domain, "fresh.example.com")
+
+    def test_explicit_domain_avoids_redundant_acme_menu_confirmation(self):
+        m.save_json(self.paths.state, {"owner": "reality-site-setup",
+            "settings": {"domain": "files.example.com"}})
+        result, read = self.invoke_input(["2", "2", "0"], ["--domain", "files.example.com"])
+        self.assertEqual(result, 0)
+        self.assertEqual(read.call_count, 3)
+        self.assertFalse(any("域名" in call.args[0] for call in read.call_args_list))
+        self.assertEqual(self.events.count("acme"), 2)
+
+    def test_changing_saved_domain_is_rejected_and_returns_to_menu(self):
+        m.save_json(self.paths.state, {"owner": "reality-site-setup",
+            "settings": {"domain": "files.example.com"}})
+        result, read = self.invoke_input(["2", "other.example.com", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(self.events, ["status"])
+        self.assertIn("已有站点的域名不同", self.stderr.getvalue())
+        self.assertEqual(m.read_json(self.paths.state)["settings"]["domain"], "files.example.com")
+        self.assertEqual(self.loaded_settings[0].domain, "files.example.com")
+
+    def test_status_can_run_twice_before_explicit_zero(self):
+        result, ask = self.invoke(["5", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["status", "status"])
+        self.assertEqual(ask.call_count, 3)
+        self.assertEqual(len(self.deployments), 2)
+        self.assertIsNot(self.deployments[0], self.deployments[1])
+
+    def test_cancelled_kernel_action_does_not_leak_apply_to_next_action(self):
+        result, _ = self.invoke(["7", "5", "6", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, [("kernel-upgrade", True, None, False),
+                                      "status", ("kernel-upgrade", False, None, True)])
+        self.assertNotIn("本项操作失败", self.stderr.getvalue())
+
+    def test_monthly_zero_returns_to_main_and_allows_another_action(self):
+        result, ask = self.invoke(["12", "2", "0", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["monthly-status", "status"])
+        self.assertEqual(ask.call_count, 5)
+
+    def test_direct_monthly_menu_can_repeat_then_finish_with_zero(self):
+        result, _ = self.invoke(["2", "2", "0"], ["sui-monthly-menu"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["monthly-status", "monthly-status"])
+
+    def test_action_failure_finishes_finally_before_next_action(self):
+        calls = [0]
+
+        def failing_once():
+            calls[0] += 1
+            if calls[0] == 1:
+                try:
+                    self.events.append("first-start")
+                    raise RuntimeError("fixture operation failed")
+                finally:
+                    self.events.append("first-finally")
+            self.events.append("second-status")
+
+        self.status_effect = failing_once
+        result, _ = self.invoke(["5", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["first-start", "first-finally", "second-status"])
+        self.assertIn("fixture operation failed", self.stderr.getvalue())
+
+    def test_action_keyboard_interrupt_returns_to_menu_after_finally(self):
+        calls = [0]
+
+        def interrupted_once():
+            calls[0] += 1
+            if calls[0] == 1:
+                try:
+                    self.events.append("interrupted-start")
+                    raise KeyboardInterrupt()
+                finally:
+                    self.events.append("interrupted-finally")
+            self.events.append("next-status")
+
+        self.status_effect = interrupted_once
+        result, _ = self.invoke(["5", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, ["interrupted-start", "interrupted-finally", "next-status"])
+
+    def test_real_sigint_enters_exception_recovery_and_ignores_repeat_until_complete(self):
+        previous = signal.getsignal(signal.SIGINT)
+        restored_calls = []
+
+        def prior_handler(signum, frame):
+            restored_calls.append(signum)
+
+        calls = [0]
+
+        def transactional_status():
+            calls[0] += 1
+            if calls[0] == 1:
+                try:
+                    self.events.append("transaction-start")
+                    # 真实发送给当前 Python 进程；不是直接手动抛出模拟异常。
+                    signal.raise_signal(signal.SIGINT)
+                    self.fail("首次 SIGINT 应进入现有 Exception 恢复分支")
+                except Exception as error:
+                    self.assertIsInstance(error, m.OperationInterrupted)
+                    self.events.append("exception-recovery")
+                    self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+                    # 恢复期间再次 Ctrl+C 不应中断恢复，也不应重复调用旧 handler。
+                    signal.raise_signal(signal.SIGINT)
+                    self.events.append("recovery-survived-repeat")
+                    raise
+                finally:
+                    self.events.append("transaction-finally")
+            else:
+                self.assertNotEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+                self.events.append("next-status")
+
+        signal.signal(signal.SIGINT, prior_handler)
+        try:
+            self.status_effect = transactional_status
+            result, _ = self.invoke(["5", "5", "0"])
+            self.assertEqual(result, 0)
+            self.assertEqual(self.events, ["transaction-start", "exception-recovery",
+                "recovery-survived-repeat", "transaction-finally", "next-status"])
+            self.assertIs(signal.getsignal(signal.SIGINT), prior_handler)
+            self.assertEqual(restored_calls, [])
+            # 退出菜单后，真实信号再次由进入动作前的 handler 接收。
+            signal.raise_signal(signal.SIGINT)
+            self.assertEqual(restored_calls, [signal.SIGINT])
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    def test_sigint_during_handler_installation_still_restores_previous_handler(self):
+        previous = signal.getsignal(signal.SIGINT)
+        real_signal = signal.signal
+        pending = [True]
+
+        def prior_handler(signum, frame):
+            self.fail("测试期间不应调用旧信号处理器")
+
+        def install_then_deliver(signum, handler):
+            result = real_signal(signum, handler)
+            if pending[0] and signum == signal.SIGINT and callable(handler) and handler is not prior_handler:
+                pending[0] = False
+                # 模拟安装 handler 时已有信号排队：安装完成立即交付真实 SIGINT。
+                signal.raise_signal(signal.SIGINT)
+            return result
+
+        real_signal(signal.SIGINT, prior_handler)
+        try:
+            with patch.object(m.signal, "signal", side_effect=install_then_deliver):
+                with self.assertRaises(m.OperationInterrupted):
+                    with m.menu_interrupts():
+                        self.fail("进入动作前的中断不应继续执行动作")
+            self.assertFalse(pending[0])
+            self.assertIs(signal.getsignal(signal.SIGINT), prior_handler)
+        finally:
+            real_signal(signal.SIGINT, previous)
+
+    def test_empty_invalid_and_removed_four_never_start_deployment(self):
+        result, ask = self.invoke(["", "4", "not-a-choice", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.deployments, [])
+        self.assertEqual(ask.call_count, 4)
+        self.assertNotIn("按顺序全部执行", self.stdout.getvalue())
+        self.assertNotIn("绑定证书和密钥", self.stdout.getvalue())
+
+    def test_menu_keyboard_interrupt_still_waits_for_explicit_zero(self):
+        result, ask = self.invoke([KeyboardInterrupt(), "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(self.deployments, [])
+
+    def test_state_is_reloaded_between_operations(self):
+        calls = [0]
+
+        def update_state_after_first_status():
+            calls[0] += 1
+            if calls[0] == 1:
+                m.save_json(self.paths.state, {"owner": "reality-site-setup",
+                    "settings": {"site_port": 6280}})
+
+        self.status_effect = update_state_after_first_status
+        result, _ = self.invoke(["5", "5", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual([settings.site_port for settings in self.loaded_settings], [5244, 6280])
+        self.assertIsNot(self.loaded_settings[0], self.loaded_settings[1])
+
+    def test_mutated_action_list_does_not_change_next_action_inputs(self):
+        observed = []
+
+        def mutate_action_input(args, settings):
+            observed.append(list(args.sni_backend))
+            args.sni_backend.append("temporary.example.com=127.0.0.1:9445")
+
+        self.settings_effect = mutate_action_input
+        mapping = "existing.example.com=127.0.0.1:9444"
+        result, _ = self.invoke(["5", "5", "0"], ["--sni-backend", mapping])
+        self.assertEqual(result, 0)
+        self.assertEqual(observed, [[mapping], [mapping]])
+
+    def test_explicit_status_cli_runs_once_and_never_opens_menu(self):
+        with patch.object(sys, "argv", ["manager.py", "status"]), \
+                patch.object(m, "ask", side_effect=AssertionError("CLI 不应请求菜单输入")) as ask:
+            self.assertEqual(m.main(), 0)
+        self.assertEqual(self.events, ["status"])
+        ask.assert_not_called()
+
+    def test_explicit_cli_error_is_not_swallowed_by_menu(self):
+        self.status_effect = Mock(side_effect=RuntimeError("CLI fixture failed"))
+        with patch.object(sys, "argv", ["manager.py", "status"]), \
+                patch.object(m, "ask", side_effect=AssertionError("不应进入菜单")):
+            with self.assertRaisesRegex(RuntimeError, "CLI fixture failed"):
+                m.main()
+        self.assertEqual(len(self.deployments), 1)
+
+    def test_removed_all_and_certificate_cli_are_rejected_before_actions(self):
+        for action in ("all", "sui-cert"):
+            with self.subTest(action=action), patch.object(sys, "argv", ["manager.py", action]):
+                with self.assertRaises(SystemExit) as stopped:
+                    m.main()
+                self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(self.deployments, [])
+        self.assertEqual(self.events, [])
+
+    def test_stdin_eof_ends_menu_instead_of_repeating_empty_choices(self):
+        stdin = SimpleNamespace(isatty=lambda: True)
+        with patch.object(sys, "argv", ["manager.py"]), patch.object(sys, "stdin", stdin), \
+                patch("builtins.input", side_effect=EOFError()) as read:
+            with self.assertRaises(m.TerminalInputError):
+                m.main()
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.deployments, [])
+
+    def test_missing_control_terminal_ends_menu_without_retry_loop(self):
+        stdin = SimpleNamespace(isatty=lambda: False)
+        with patch.object(sys, "argv", ["manager.py"]), patch.object(sys, "stdin", stdin), \
+                patch("builtins.open", side_effect=OSError("no controlling terminal")) as opened:
+            with self.assertRaises(m.TerminalInputError):
+                m.main()
+        opened.assert_called_once_with("/dev/tty", "r+", encoding="utf-8")
+        self.assertEqual(self.deployments, [])
+
+    def test_control_terminal_eof_does_not_apply_prompt_default(self):
+        terminal = Mock()
+        terminal.readline.return_value = ""
+        opened = Mock()
+        opened.__enter__ = Mock(return_value=terminal)
+        opened.__exit__ = Mock(return_value=False)
+        stdin = SimpleNamespace(isatty=lambda: False)
+        with patch.object(sys, "stdin", stdin), patch("builtins.open", return_value=opened):
+            with self.assertRaises(m.TerminalInputError):
+                m.ask("不能在 EOF 执行动作", "1")
+        terminal.readline.assert_called_once()
+
+    def test_terminal_failure_during_action_escapes_to_process_exit(self):
+        self.status_effect = Mock(side_effect=m.TerminalInputError("terminal closed during action"))
+        with patch.object(sys, "argv", ["manager.py"]), \
+                patch.object(m, "ask", side_effect=["5", "0"]) as ask:
+            with self.assertRaises(m.TerminalInputError):
+                m.main()
+        self.assertEqual(ask.call_count, 1)
+
+
+SS_FIXTURE = '''Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=18,fd=3))
+tcp LISTEN 0 511 127.0.0.1:5244 0.0.0.0:* users:(("openlist-lite",pid=24,fd=3))
+tcp LISTEN 0 511 [::1]:8443 [::]:* users:(("nginx",pid=26,fd=6))
+tcp LISTEN 0 512 [::]:443 [::]:* users:(("nginx",pid=26,fd=8),("nginx",pid=27,fd=8))
+udp UNCONN 0 0 [::]:443 [::]:* users:(("sui",pid=41,fd=7))
+udp UNCONN 0 0 0.0.0.0:11010 0.0.0.0:* users:(("easytier",pid=47,fd=9))
+tcp LISTEN 0 511 [2001:db8::7]:5244 [::]:* users:(("other-web",pid=51,fd=5))
+tcp LISTEN 0 511 :::9443 :::* users:(("legacy-nginx",pid=53,fd=6))
+tcp LISTEN 0 511 [::1%lo]:1443 [::]:*
+udp UNCONN 0 0 0.0.0.0:5244 0.0.0.0:* users:(("frps",pid=58,fd=10))
+sctp LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
+tcp LISTEN 0 511 0.0.0.0:65536 0.0.0.0:*
+tcp LISTEN 0 511 bad-address:bad 0.0.0.0:*
+incomplete row
+'''
+
+
+class PortAuditTests(unittest.TestCase):
+    def test_ipv4_mapped_loopback_is_private_but_mapped_other_address_is_not(self):
+        text = '''tcp LISTEN 0 511 [::ffff:127.0.0.1]:5244 [::]:* users:(("openlist-lite",pid=24,fd=3))
+tcp LISTEN 0 511 [::ffff:127.4.3.2]:8443 [::]:* users:(("nginx",pid=26,fd=6))
+tcp LISTEN 0 511 [::ffff:192.0.2.8]:1443 [::]:* users:(("sui",pid=41,fd=7))
+'''
+        rows = {row["port"]: row for row in m.parse_listening_ports(text)}
+        self.assertTrue(rows[5244]["loopback"])
+        self.assertTrue(rows[8443]["loopback"])
+        self.assertFalse(rows[1443]["loopback"])
+        runner = Mock(return_value=subprocess.CompletedProcess(["ss"], 0, text, ""))
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as output:
+            m.Deployment(m.Paths(Path(root)), runner=runner).audit_ports(m.Settings())
+            warnings = [line for line in output.getvalue().splitlines() if line.strip().startswith("需核对：")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("端口 1443", warnings[0])
+        runner.assert_called_once_with(["ss", "-H", "-lntup"], quiet=True)
+
+    def test_mixed_protocol_families_preserve_endpoint_and_owner(self):
+        rows = m.parse_listening_ports(SS_FIXTURE)
+        by_endpoint = {(row["protocol"], row["address"], row["port"]): row for row in rows}
+        self.assertEqual(len(rows), 10)
+        self.assertTrue(by_endpoint[("tcp", "127.0.0.1", 5244)]["loopback"])
+        self.assertTrue(by_endpoint[("tcp", "::1", 8443)]["loopback"])
+        self.assertTrue(by_endpoint[("tcp", "::1%lo", 1443)]["loopback"])
+        self.assertEqual(by_endpoint[("tcp", "::1%lo", 1443)]["owner"], "未提供进程信息")
+        self.assertFalse(by_endpoint[("tcp", "::", 443)]["loopback"])
+        self.assertEqual(by_endpoint[("tcp", "::", 443)]["owner"], "nginx(PID 26), nginx(PID 27)")
+        self.assertEqual(by_endpoint[("udp", "::", 443)]["owner"], "sui(PID 41)")
+        self.assertEqual(by_endpoint[("udp", "0.0.0.0", 11010)]["owner"], "easytier(PID 47)")
+        self.assertEqual(by_endpoint[("udp", "0.0.0.0", 5244)]["owner"], "frps(PID 58)")
+        self.assertFalse(by_endpoint[("tcp", "2001:db8::7", 5244)]["loopback"])
+
+    def test_audit_only_flags_nonloopback_internal_tcp_and_never_mutates_services(self):
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append((list(args), kwargs))
+            return subprocess.CompletedProcess(args, 0, SS_FIXTURE, "")
+
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as output:
+            deployment = m.Deployment(m.Paths(Path(root)), runner=runner)
+            rows = deployment.audit_ports(m.Settings())
+            text = output.getvalue()
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(calls, [(["ss", "-H", "-lntup"], {"quiet": True})])
+        warnings = [line for line in text.splitlines() if line.strip().startswith("需核对：")]
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("端口 5244" in line for line in warnings))
+        self.assertTrue(any("端口 9443" in line for line in warnings))
+        self.assertIn("sshd(PID 18)", text)
+        self.assertIn("frps(PID 58)", text)
+        self.assertIn("easytier(PID 47)", text)
+        self.assertIn("还取决于防火墙与端口映射", text)
+
+    def test_empty_snapshot_is_not_a_claim_that_all_ports_are_safe(self):
+        runner = Mock(return_value=subprocess.CompletedProcess(["ss"], 0, "", ""))
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as output:
+            deployment = m.Deployment(m.Paths(Path(root)), runner=runner)
+            self.assertEqual(deployment.audit_ports(m.Settings()), [])
+            self.assertIn("NAT、容器和动态端口映射", output.getvalue())
+        runner.assert_called_once_with(["ss", "-H", "-lntup"], quiet=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

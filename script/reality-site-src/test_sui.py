@@ -1,6 +1,7 @@
 """S-UI 证书绑定的兼容性、原子部分更新与失败恢复检查；不会操作真实服务。"""
 import contextlib
 from copy import deepcopy
+import errno
 import io
 import json
 import os
@@ -143,11 +144,18 @@ class BindingTests(unittest.TestCase):
             listen = self.store.listen
             if listen in ("", "0.0.0.0", "::"):
                 listen = self.store.wildcard_display
-            if ":" in listen:
+            family = 6 if ":" in listen else 4
+            if family == 6:
                 listen = "[" + listen + "]"
-            out = ('LISTEN 0 4096 ' + listen + ':' + str(self.store.web_port) +
-                   ' 0.0.0.0:* users:(("sui",pid=77,fd=4))\n'
-                   'LISTEN 0 4096 [::]:12096 [::]:* users:(("sui",pid=77,fd=5))\n')
+            # 独立模拟 ss -4/-6 输出；订阅的 IPv6 通配明确带有内核
+            # v6only:0 证据，不能靠缺少字段假定它能接受 IPv4。
+            rows = [(family, 'LISTEN 0 4096 ' + listen + ':' + str(self.store.web_port) +
+                     ' 0.0.0.0:* users:(("sui",pid=77,fd=4))' +
+                     (' v6only:0' if family == 6 else '')),
+                    (6, 'LISTEN 0 4096 [::]:12096 [::]:* users:(("sui",pid=77,fd=5)) v6only:0')]
+            selected_family = 4 if "-4" in args else (6 if "-6" in args else None)
+            out = "".join(line + "\n" for row_family, line in rows
+                          if selected_family is None or row_family == selected_family)
         elif "backup" in args:
             if not self.fail_backup:
                 destination = Path(args[args.index("-output") + 1])
@@ -485,6 +493,196 @@ os._exit(0)
         self.assertEqual(self.store.saves, [{"webListen": "127.0.0.1"}, {"webListen": ""}])
         self.assertFalse(self.paths.sui_panel.exists())
         self.assertFalse(any(call[0][:2] == ["systemctl", "stop"] for call in self.calls))
+
+
+class ListenerTests(unittest.TestCase):
+    """同端口多个本地地址必须按实际目标与 PID 核对，不连接真实服务。"""
+    def setUp(self):
+        self.outputs = {4: "", 6: ""}
+        self.calls = []
+        def runner(command, **kwargs):
+            command = list(map(str, command))
+            self.calls.append(command)
+            family = 4 if "-4" in command else 6
+            return subprocess.CompletedProcess(command, 0, self.outputs[family], "")
+        self.binder = m.SuiBinder(SimpleNamespace(paths=None, run=runner))
+        self.service = SimpleNamespace(pid=77)
+
+    def row(self, address, pid=77, *, number=2095, extra="", name="sui"):
+        if ":" in address:
+            address = "[" + address + "]"
+        return ('LISTEN 0 4096 ' + address + ':' + str(number) +
+                ' *:* users:(("' + name + '",pid=' + str(pid) + ',fd=4)) ' + extra + '\n')
+
+    def check(self, connect):
+        endpoint = m.SuiEndpoint("http", "panel.example.com", 2095, "/panel/", connect)
+        self.binder.listeners(self.service, [endpoint])
+
+    def test_different_ipv4_local_addresses_do_not_match_same_pid_and_port(self):
+        for own, target in (("127.0.0.1", "198.51.100.7"), ("198.51.100.7", "127.0.0.1"),
+                            ("127.0.0.1", "127.0.0.2")):
+            self.outputs[4] = self.row(own) + self.row(target, pid=88)
+            with self.subTest(own=own, target=target), self.assertRaises(RuntimeError):
+                self.check(target)
+
+    def test_exact_ipv4_and_ipv6_local_addresses_keep_selected_service(self):
+        for family, target, other in ((4, "127.0.0.1", "198.51.100.7"),
+                                      (4, "198.51.100.7", "127.0.0.1"),
+                                      (6, "::1", "2001:db8::7"),
+                                      (6, "2001:db8::7", "::1")):
+            self.outputs = {4: "", 6: ""}
+            self.outputs[family] = self.row(target) + self.row(other, pid=88)
+            with self.subTest(target=target):
+                self.check(target)
+        self.assertTrue(all("-4" in command or "-6" in command for command in self.calls))
+        self.assertTrue(all("-e" in command for command in self.calls))
+
+    def test_ipv4_and_ipv6_same_port_instances_cannot_be_confused(self):
+        self.outputs = {4: self.row("127.0.0.1", pid=88), 6: self.row("::1", pid=77)}
+        with self.assertRaises(RuntimeError):
+            self.check("127.0.0.1")
+        self.check("::1")
+
+    def test_ipv4_wildcards_only_cover_ipv4_targets(self):
+        for address in ("0.0.0.0", "*"):
+            self.outputs = {4: self.row(address), 6: ""}
+            with self.subTest(address=address):
+                self.check("127.0.0.1")
+                self.check("198.51.100.7")
+                with self.assertRaises(RuntimeError):
+                    self.check("::1")
+
+    def test_ipv6_wildcards_accept_ipv6_without_guessing_ipv4_dual_stack(self):
+        for address in ("::", "*"):
+            for extra in ("", "v6only:1"):
+                self.outputs = {4: "", 6: self.row(address, extra=extra)}
+                with self.subTest(address=address, extra=extra):
+                    self.check("::1")
+                    self.check("2001:db8::7")
+                    with self.assertRaises(RuntimeError):
+                        self.check("127.0.0.1")
+        self.outputs[6] = self.row("::")
+        with self.assertRaisesRegex(RuntimeError, "--sui-connect ::1"):
+            self.check("127.0.0.1")
+
+    def test_confirmed_dual_stack_ipv6_wildcard_accepts_both_families(self):
+        for address in ("::", "*"):
+            self.outputs = {4: "", 6: self.row(address, extra="uid:0 ino:123 v6only:0")}
+            with self.subTest(address=address):
+                self.check("127.0.0.1")
+                self.check("198.51.100.7")
+                self.check("::1")
+
+    def test_ipv4_mapped_targets_and_bindings_match_the_underlying_ipv4(self):
+        for address in ("::ffff:127.0.0.1", "127.0.0.1"):
+            self.outputs = {4: "", 6: self.row(address)}
+            with self.subTest(address=address):
+                self.check("127.0.0.1")
+                self.check("::ffff:127.0.0.1")
+                with self.assertRaises(RuntimeError):
+                    self.check("127.0.0.2")
+                with self.assertRaises(RuntimeError):
+                    self.check("::1")
+        self.outputs = {4: self.row("127.0.0.1"), 6: ""}
+        self.check("::ffff:127.0.0.1")
+
+    def test_v6only_blocks_even_contradictory_mapped_binding(self):
+        self.outputs[6] = self.row("::ffff:127.0.0.1", extra="v6only:1")
+        with self.assertRaises(RuntimeError):
+            self.check("127.0.0.1")
+
+    def test_port_and_actual_pid_are_both_required(self):
+        for row in (self.row("127.0.0.1", pid=177), self.row("127.0.0.1", number=12095),
+                    self.row("127.0.0.1", pid=88, name="fake,pid=77,fd=1")):
+            self.outputs[4] = row
+            with self.subTest(row=row), self.assertRaises(RuntimeError):
+                self.check("127.0.0.1")
+
+    def test_process_name_cannot_forge_dual_stack_kernel_evidence(self):
+        self.outputs[6] = self.row("::", name="fake v6only:0")
+        with self.assertRaisesRegex(RuntimeError, "未提供 v6only"):
+            self.check("127.0.0.1")
+
+    def test_other_or_unknown_owner_on_matching_address_is_a_conflict(self):
+        for foreign in (self.row("0.0.0.0", pid=88),
+                        'LISTEN 0 4096 0.0.0.0:2095 *:*\n'):
+            self.outputs = {4: self.row("127.0.0.1") + foreign, 6: ""}
+            with self.subTest(foreign=foreign), self.assertRaisesRegex(RuntimeError, "重叠监听"):
+                self.check("127.0.0.1")
+
+    def test_unknown_ipv6_dual_stack_overlap_is_not_assumed_safe(self):
+        self.outputs = {4: self.row("127.0.0.1"), 6: self.row("::", pid=88)}
+        with self.assertRaisesRegex(RuntimeError, "重叠监听"):
+            self.check("127.0.0.1")
+        self.outputs[6] = self.row("::", pid=88, extra="v6only:1")
+        self.check("127.0.0.1")
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("ss"),
+                     "原生监听烟测需要 Linux/iproute2；Windows 不执行")
+class NativeListenerTests(unittest.TestCase):
+    """只开放当前进程的临时回环套接字，用系统 ss 核验实际输出。"""
+    def setUp(self):
+        def runner(command, **kwargs):
+            return subprocess.run(list(map(str, command)), capture_output=True, text=True,
+                                  check=kwargs.get("check", True), timeout=10)
+        self.runner = runner
+        self.binder = m.SuiBinder(SimpleNamespace(paths=None, run=runner))
+        self.service = SimpleNamespace(pid=os.getpid())
+
+    def records(self, family, number):
+        result = self.runner(["ss", "-H", "-lntp", "-" + str(family), "-e"])
+        records = [self.binder.listener_record(line, family) for line in result.stdout.splitlines()]
+        return [record for record in records if record is not None and record["port"] == number
+                and os.getpid() in record["pids"]]
+
+    def check(self, address, number):
+        endpoint = m.SuiEndpoint("http", "panel.example.com", number, "/panel/", address)
+        self.binder.listeners(self.service, [endpoint])
+
+    def test_native_ipv4_loopback_socket_matches_only_its_actual_address(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            number = listener.getsockname()[1]
+            records = self.records(4, number)
+            self.assertTrue(records, "系统 ss 必须返回当前进程实际持有的监听")
+            self.assertTrue(all(str(record["address"]) == "127.0.0.1" for record in records))
+            self.check("127.0.0.1", number)
+            with self.assertRaises(RuntimeError):
+                self.check("127.0.0.2", number)
+
+    @unittest.skipUnless(socket.has_ipv6, "当前 Linux Python 未提供 IPv6")
+    def test_native_ipv6_loopback_reports_family_and_kernel_v6only_option(self):
+        # 两种选项均绑定 ::1，不使用 :: 通配，避免把测试端口暴露到公网。
+        for v6only in (0, 1):
+            try:
+                listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            except OSError as error:
+                if error.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                    self.skipTest("当前 Linux 内核未提供 IPv6 套接字")
+                raise
+            with self.subTest(v6only=v6only), listener:
+                try:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+                    listener.bind(("::1", 0))
+                    listener.listen(1)
+                except OSError as error:
+                    if error.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.ENETUNREACH):
+                        self.skipTest("当前 Linux 未启用 IPv6 回环")
+                    raise
+                self.assertEqual(listener.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), v6only)
+                number = listener.getsockname()[1]
+                records = self.records(6, number)
+                self.assertTrue(records, "ss -6 必须返回 ::1 监听和当前 PID")
+                for record in records:
+                    self.assertEqual(str(record["address"]), "::1")
+                    # 现代内核明确返回时必须与 getsockopt 一致；旧内核
+                    # 不返回字段时保留 None，不能推断它是双栈或仅 IPv6。
+                    self.assertIn(record["v6only"], (None, v6only))
+                self.check("::1", number)
+                with self.assertRaises(RuntimeError):
+                    self.check("127.0.0.1", number)
 
 
 class APITests(unittest.TestCase):

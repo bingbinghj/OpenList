@@ -4,7 +4,42 @@
 
 Go 后端独立实现，只使用标准库；页面资源内嵌在一个二进制中。没有注册、网盘驱动、文件上传下载、搜索索引、媒体处理、任务队列或 WebDAV。页面不显示不存在的文件操作。
 
-## 一键安装
+## 伪装站与 HTTPS：运行部署管理脚本
+
+`script/reality-site.sh` 是 Debian/Ubuntu 上的独立部署管理脚本，负责精简站点、acme.sh 证书、Nginx SNI 入口及已安装 S-UI 的独立管理。版本 `1.4.0` 的交互操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 才退出。
+
+首次下载或更新到仓库最新版，使用 root 执行：
+
+```sh
+curl -fL --retry 3 https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/reality-site.sh -o /root/reality-site.sh
+sh /root/reality-site.sh
+```
+
+再次运行下载的脚本、检查版本，或打开已安装的本地管理入口：
+
+```sh
+sh /root/reality-site.sh
+sh /root/reality-site.sh --version
+reality-site
+```
+
+首次部署依次选择 `1` 安装站点、`2` 申请并安装证书、`3` 配置 Nginx；每项结束后可直接选择下一项。`5` 查看状态，`6–8` 维护 Debian 官方内核，`9` 配置 S-UI 中国域名与中国 IP 流量拒绝，`10/11` 收回或恢复面板直接公网监听，`12` 管理自然月流量重置与到期延期，`13` 自动识别 TCP/UDP 端口、绑定地址和进程。
+
+菜单 `9` 要求 S-UI 实际内置核心为 sing-box `1.14.0` 或更新的稳定版本；脚本使用同版本检查器校验新增规则片段与规则集，不自动升级 S-UI。
+
+HTTP-01 申请及自动续期都需要持续放行公网 **TCP 80**，申请成功后也不能关闭；启用 AAAA 记录时，IPv6 的 TCP 80 同样必须可达。Nginx 保留 `/.well-known/acme-challenge/` 验证路径，普通请求按站点配置跳转或拒绝。脚本不执行防火墙关端口操作。
+
+菜单 `2` 每次确认申请域名，已保存域名作为默认值；显式传入 `--domain` 时不重复询问，已有站点的域名迁移保护仍然保留。仅 IPv6 的服务器可用 AAAA 完成域名验证，不要求 A 记录。
+
+证书算法和密钥长度由官方 acme.sh 的默认值自动选择，证书与私钥仍安装到原来的固定路径。
+
+系统解析可能包含 `/etc/hosts` 和本机 DNS 的结果，同一域名作为 VPS 主机名时，回环 hosts 映射可以合法保留。系统解析失败或返回非公网地址时，脚本自动通过 HTTPS 查询公网 A/AAAA（Google，Cloudflare 备用），直连并校验 HTTPS 证书；确认仅有公网地址后继续 HTTP-01，公网查询失败或含非公网地址才停止。原 hosts、localhost 及系统 DNS 保持原样。
+
+DNS 配置中的 `nameserver 127.0.0.53` 或 `nameserver 127.0.0.1` 是本地解析器地址，不等于目标域名的 A 记录。主动连接 `127.0.0.1` 的本机 HTTP 自检用于检查 Nginx 验证路径，与域名解析不同；公网 DNS 查询或本机自检成功，都不能代替 CA 的实际公网 HTTP-01 验证。
+
+Nginx 部署支持普通 HTTPS 443 迁移复用、空／未知 SNI 拒绝和新站 HTTP Host 校验。REALITY 入站仍需在 S-UI 中设置本机监听与握手目标；端口识别保留现有 SSH、FRP、EasyTier 等服务，不自动关闭未知监听。完整操作、端口复用和各项验证范围见 [部署教程](script/reality-site-src/README.zh-CN.md)。
+
+## 单独安装 OpenList Lite
 
 支持使用 systemd 的 Debian/Ubuntu，预编译包支持 Linux amd64 和 arm64。使用 root 执行：
 
@@ -31,17 +66,6 @@ ssh -L 5244:127.0.0.1:5244 root@服务器地址
 ```
 
 然后在本机打开 `http://127.0.0.1:5244`。本次安装器只部署精简站点，HTTPS 和对外接入可后续另行配置。
-
-## 独立部署伪装站与 HTTPS
-
-`script/reality-site.sh` 提供精简站点、acme.sh 证书和 Nginx SNI 入口的独立部署菜单。使用 root 运行：
-
-```sh
-curl -fL --retry 3 https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/reality-site.sh -o /root/reality-site.sh
-sh /root/reality-site.sh
-```
-
-菜单 `1–4` 处理部署，`5` 查看状态；`6–8` 单独维护 Debian 官方内核。`9` 为已安装的 S-UI 面板、订阅绑定现有证书；`10/11` 收回或恢复面板直接公网监听。`12` 管理所选用户的自然月流量重置和到期延期，保留 UUID、密码、节点链接及额度；首次未来账期安装不提前清零，更新令牌保留原账本和停用状态。S-UI 首次证书或监听切换需官方应用重建，可能短暂断流；续期使用固定路径原生热加载。单文件可独立运行，详细步骤和公开维护源码见 [部署教程](script/reality-site-src/README.zh-CN.md)。
 
 ## 登录与账号资料
 

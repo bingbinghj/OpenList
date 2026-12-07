@@ -50,6 +50,11 @@ jobs:
         # 仅在临时测试目录验证 root 权限、原子写入、锁和安装接线；API/systemd 使用模拟器。
         # 真实 systemd-analyze 只解析自然月日历，不启动实际服务或接触面板。
         run: sudo python3 -B -m unittest -v test_monthly.PrivateFileTests test_monthly_setup
+      - name: Validate S-UI routing private files and recovery as Linux root
+        working-directory: script/reality-site-src
+        # 路由安装与恢复只使用临时夹具及模拟 S-UI API/checker，不访问 VPS 或真实面板。
+        # 使用 Linux root 验证实际 POSIX 权限、umask 与私有回执，补足普通 discover 的跳过项。
+        run: sudo python3 -B -m unittest -v test_route_guard.InstallationTests test_route_guard.PrivateFileTests
       - name: Package Linux releases
         run: python3 lite/tools/package.py --output lite/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

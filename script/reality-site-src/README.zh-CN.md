@@ -2,18 +2,18 @@
 
 交付文件是单个 `reality-site.sh`，在 Debian 上用 `sh` 执行，入口自动切换到 Bash。脚本安装必要依赖，提供中文菜单，也支持参数运行。精简 OpenList 使用 `bingbinghj/OpenList` 的 Lite 发行包，仅保留页面和登录等功能。
 
-脚本负责伪装站、证书和 Nginx，也可为已经安装的 S-UI 面板、订阅绑定现有证书，或收回面板的直接公网监听。它不安装 S-UI、不创建代理入站；这些独立管理动作不加入 OpenList 程序。
+脚本负责伪装站、证书和 Nginx，也可为已经安装的 S-UI 配置代理回国流量拒绝、收回面板的直接公网监听，以及管理自然月流量重置和延期。它不安装 S-UI、不创建代理入站；这些独立管理动作不加入 OpenList 程序。面板与订阅证书按第 10 节手动填写。
 
-版本 `1.3.0` 保留 Debian 官方内核维护、S-UI 证书绑定和公网面板开关，新增菜单 `12` 管理所选 S-UI 用户的自然月流量重置与到期延期。网站的一键安装 `all` 只执行站点、证书和 Nginx；S-UI、月度计划及内核动作由操作者单独选择。
+版本 `1.4.0` 提供持续交互菜单，每项操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 退出。站点、证书和 Nginx 分别选择 `1/2/3`；菜单 `9` 配置 S-UI 回国流量拒绝，`10/11` 管理公网面板，`12` 管理自然月计划，`13` 自动识别在用端口。各项由操作者独立选择。
 
 ## 1. 准备域名和服务器
 
 推荐 Debian 12 或 Debian 13，使用 systemd，以 root 运行。
 
 1. 准备一个域名，例如 `files.example.com`。
-2. 将 A 记录指向服务器公网 IPv4。如果设置 AAAA，也必须指向这台服务器可用的公网 IPv6。
+2. 有公网 IPv4 时将 A 记录指向这台服务器；有可用公网 IPv6 时设置对应 AAAA。仅有 IPv6 的服务器使用可达的 AAAA 即可，域名验证不要求 A 记录；已有错误或不可达的 A／AAAA 记录需要先修正。
 3. 域名使用直接 DNS 解析，不开启 CDN 代理。
-4. 确认公网 TCP 80 能到达服务器。HTTP-01 申请和后续续期都需要它；已有 Nginx 的 HTTP 网站可保留。
+4. 持续放行公网 TCP 80，申请成功后也不关闭。HTTP-01 申请和后续自动续期都需要它；启用 AAAA 时 IPv6 的 TCP 80 同样必须可达。已有 Nginx 的 HTTP 网站可保留。
 5. TCP 443 用于网站和 VLESS+REALITY。UDP 443 可给已有的 TUIC 使用，两者是不同的端口占用。
 
 如果 TCP 80 或 TCP 443 已被 Nginx 以外的程序占用，先按第 5 节安排复用。脚本不会停止占用它们的其他服务，也不会清空防火墙。
@@ -35,29 +35,31 @@ sh /root/reality-site.sh
 1. 一键安装伪装站
 2. 安装 acme.sh、申请并安装证书
 3. 一键配置 Nginx
-4. 按顺序全部执行
 5. 查看状态
 6. 检查 Debian 官方内核候选
 7. 升级 Debian 官方内核（预演后确认）
 8. 清理旧内核（预演后确认）
-9. 为已安装 S-UI 面板、订阅绑定证书和密钥
+9. S-UI 屏蔽代理回国流量
 10. 关闭公网面板（仅监听本机）
 11. 恢复公网面板（还原原监听）
 12. S-UI 自然月账单、流量重置与到期延期
+13. 自动识别在用端口与内部端口暴露
 0. 退出
 ```
 
-首次部署输入 `4`，然后输入域名、ACME 账户邮箱。如果没有额外的 TLS 服务需要复用，SNI 映射提示直接回车。
+首次部署依次选择 `1` 安装精简站点、`2` 输入域名和 ACME 账户邮箱申请证书、`3` 配置 Nginx。每项结束后回到主菜单，可继续选择下一项；如果没有额外的 TLS 服务需要复用，SNI 映射提示直接回车。
 
 也可直接传入参数，替换下面的域名和邮箱：
 
 ```bash
-sh /root/reality-site.sh all \
-  --domain files.example.com \
-  --email you@example.com
+sh /root/reality-site.sh site
+sh /root/reality-site.sh acme --domain files.example.com --email you@example.com
+sh /root/reality-site.sh nginx --domain files.example.com
 ```
 
 交付文件可使用 Debian 的 `sh reality-site.sh` 运行，入口自动切换到 Bash；也可直接使用 `bash reality-site.sh`。
+
+主菜单回车或无效选项只重新显示菜单，不默认安装。月度子菜单的 `0` 返回主菜单；直接用参数执行的单项命令仍在完成后退出。终端关闭或输入流结束会结束交互，避免无限循环。
 
 部署期间可能需要下载软件包。Python 3 用于安全读取已有 Nginx 配置并保存备份，它由脚本安装；不需要另外下载或手动运行 `.py` 文件，也没有常驻 Python 进程。
 
@@ -87,7 +89,27 @@ sh /root/reality-site.sh acme \
   --email you@example.com
 ```
 
-脚本先配置 Nginx 的 HTTP-01 验证路径，然后安装官方 acme.sh，使用 Let's Encrypt 申请 ECC P-256 证书，并通过 `--install-cert` 安装到：
+菜单 `2` 每次都会确认本次申请或续期使用的域名，已保存域名作为默认值，回车沿用；显式传入 `--domain` 时直接使用该参数，不重复询问。重新确认不代表自动更换已有站点域名：保存记录与本次输入不同仍会停止，以保护原站点和证书，需先手工迁移，不能通过删除状态文件绕过保护。
+
+申请前的系统主机名解析（NSS）遵循 `/etc/nsswitch.conf`，结果可能来自 `/etc/hosts`、本机 DNS 或其他已配置的解析来源，并非只查询公网 DNS。同一域名同时作为 VPS 主机名时，hosts 中的回环映射可能合法，不需要为了申请证书删除它。
+
+系统解析失败，或结果包含回环、未指定、链路本地或私网地址时，脚本自动通过 HTTPS 查询公网 A 和 AAAA：先使用 Google，Cloudflare 作为备用，采用直连并验证 HTTPS 证书。确认公网结果仅含公网地址后继续 HTTP-01；公网查询失败或返回非公网地址时停止。这个步骤不修改 hosts、localhost 或系统 DNS，也不依赖 `dig`。仅有正常可达 AAAA 的情况不要求补 A 记录。
+
+若输出显示目标域名当前解析为 `127.0.0.1` 或 `::1`，按下面的只读步骤核对，先替换示例域名：
+
+```bash
+# 将 files.example.com 替换成实际申请域名；这些命令只读取数据。
+getent ahosts files.example.com
+grep -n -i -F -- files.example.com /etc/hosts
+command -v dig
+```
+
+1. `getent ahosts` 显示本机的系统解析结果；记录它与公网记录的差异，本机回环结果不等同于公网 DNS 记录。
+2. 搜索 `/etc/hosts` 时确认是相同域名且未被注释的条目，不能把相似域名或注释当作生效条目。`/etc/resolv.conf` 中的 `nameserver 127.0.0.53` 或 `nameserver 127.0.0.1` 表示本地 DNS 服务地址，不是目标域名的 A 记录。
+3. 手工对照时，已安装 `dig` 可用 `dig @可达公共DNS的IP 实际域名 AAAA +short` 和 `dig @可达公共DNS的IP 实际域名 A +short` 查询公共解析器；仅 IPv6 的 VPS 使用可达的 IPv6 公共解析器。没有 `dig` 时，到 DNS 管理界面核对该域名的 AAAA/A 记录；脚本的自动 HTTPS 公网查询不需要安装 `dig`。
+4. 核对该 hosts 条目是否用于 VPS 主机名或已有服务。合法主机名映射、localhost 条目、lo 回环接口及其他服务配置都保留，不要求为了签发证书删除或修改它们。公网 DNS 记录本身错误时，再到 DNS 管理界面修正目标域名的记录。
+
+脚本先配置 Nginx 的 HTTP-01 验证路径，然后安装官方 acme.sh，由 acme.sh 自动使用其默认算法和密钥长度申请 Let's Encrypt 证书，并通过 `--install-cert` 安装到：
 
 ```text
 证书：/etc/ssl/reality-site/fullchain.pem
@@ -96,7 +118,11 @@ sh /root/reality-site.sh acme \
 
 私钥权限为 `0600`，证书目录仅 root 可访问。面板和 TUIC 可以直接使用这两个文件路径。
 
+本机 HTTP-01 自检主动连接 `127.0.0.1:80`，同时设置申请域名的 HTTP Host，用于检查 Nginx 的 `/.well-known/acme-challenge/` 路径。这不是域名的 DNS 解析结果，也不表示要求服务器有公网 IPv4。本机自检成功只证明本机路径可用，不能证明公网 DNS 解析、外部 IPv6 可达性或 CA 验证已经成功；签发仍由 CA 从公网验证域名和 TCP 80。
+
 续期使用 acme.sh 自己安装的 cron 任务。脚本不创建另一套续期定时任务。证书安装时保存 Nginx 重载命令，续期后检查配置并重载正在运行的 Nginx。
+
+HTTP-01 续期仍通过公网 TCP 80 访问 `/.well-known/acme-challenge/`，不是通过 HTTPS 443 完成。Nginx 的 80 端口和该验证路径持续保留；普通网页请求继续按原配置跳转或拒绝。防火墙及提供商安全组都要持续允许此入口，域名存在 AAAA 时 IPv6 也需要可达。脚本没有自动关闭 TCP 80 或其他端口的防火墙动作。
 
 如果证书申请失败，保留 HTTP 验证入口。修正 DNS、错误 AAAA 或公网 TCP 80 后，重新执行本动作即可。再次申请时不会强制重签尚未到续期时间的证书。
 
@@ -153,9 +179,10 @@ IPv4 和 IPv6 的 VLESS 客户端可使用不同服务器地址连接同一个 N
 若内部端口已占用，首次部署时可指定：
 
 ```bash
-sh /root/reality-site.sh all \
-  --domain files.example.com --email you@example.com \
+sh /root/reality-site.sh site \
   --site-port 5245 --reality-port 1444 --tls-port 8444 --legacy-port 9444
+sh /root/reality-site.sh acme --domain files.example.com --email you@example.com
+sh /root/reality-site.sh nginx --domain files.example.com
 ```
 
 端口不能彼此重复，也不能与 80、443 相同。已有 OpenList 的账号和端口不会被强制替换；后续应沿用已有参数。改变 REALITY 端口时，需要在面板中同步修改。
@@ -166,7 +193,7 @@ sh /root/reality-site.sh all \
 
 例如现有 `app.example.com` 在 Nginx 的 TCP 443 上提供网站，新增 `files.example.com` 提供 OpenList。
 
-执行 `nginx` 或 `all` 时，脚本解析现有配置，将可安全迁移的 HTTPS 虚拟主机改为 `127.0.0.1:9443`，保留原证书、应用配置和 HTTP 80 入口。再由统一的 TCP 443 SNI 入口转发：
+执行 `nginx` 时，脚本解析现有配置，将可安全迁移的 HTTPS 虚拟主机改为 `127.0.0.1:9443`，保留原证书、应用配置和 HTTP 80 入口。再由统一的 TCP 443 SNI 入口转发：
 
 ```text
 files.example.com → 本机 REALITY 1443 → 本机网站 TLS 8443
@@ -182,11 +209,11 @@ app.example.com   → 原 Nginx HTTPS 网站 9443
 
 例如 Caddy 或其他标准 TLS 服务。先把它的 TLS 监听改到空闲的本机端口，例如 `127.0.0.1:9555`，保留它自己的证书和应用配置。
 
-随后添加 SNI 映射：
+完成第 3 节的站点和证书部署后，添加 SNI 映射：
 
 ```bash
-sh /root/reality-site.sh all \
-  --domain files.example.com --email you@example.com \
+sh /root/reality-site.sh nginx \
+  --domain files.example.com \
   --sni-backend app.example.com=127.0.0.1:9555
 ```
 
@@ -220,6 +247,10 @@ reality-site nginx --remove-sni-backend app.example.com
 - 原业务的配置和证书保留；脚本不额外改变原业务的 Host 策略。
 - 脚本不重置 iptables/nftables/UFW，不自动关闭 SSH、FRP、EasyTier 或其他已有监听。
 
+这些限制适用于新 OpenList 网站。`server_tokens off` 隐藏 Nginx 版本号，响应中仍可出现 `Server: nginx`；原业务的 Host 规则和响应头保持其原配置。REALITY 只有在 S-UI 绑定 `127.0.0.1:1443` 时才作为内部后端，不能把它另设为公网监听后仍认为所有访问都经过 Nginx。
+
+部署动作会自动识别 TCP/UDP 监听、绑定地址和所属进程，菜单 `13` 可单独查看同样信息及内部端口监听状态。空闲候选端口与已有业务占用不同；无法确认用途的监听会显示详情，不自动判为闲置。端口快照不能代替 Docker、FRP、NAT 转发或动态端口配置的完整核查，脚本没有自动关闭任意闲置端口的防火墙动作。
+
 自己的有效域名仍然可以被别人填作 REALITY 的握手目标。公开可访问的网站和合法 SNI 无法仅靠 Nginx 完全阻止这种用法；上述设置针对未知 SNI、错误 Host 和内部端口暴露。
 
 ## 7. 管理、备份和排查
@@ -229,6 +260,18 @@ reality-site nginx --remove-sni-backend app.example.com
 ```bash
 reality-site
 ```
+
+更新并运行仓库最新版，重新下载单文件即可：
+
+```bash
+curl -fL --retry 3 \
+  https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/reality-site.sh \
+  -o /root/reality-site.sh
+sh /root/reality-site.sh --version
+sh /root/reality-site.sh
+```
+
+`sh /root/reality-site.sh` 使用本次下载的代码；`reality-site` 打开本机已经保存的管理入口。先下载最新版再执行所需管理动作，可避免继续运行旧文件。
 
 查看状态和日志：
 
@@ -257,7 +300,7 @@ Nginx 写入前保存受影响文件的备份。配置检查或启动失败时�
 
 ## 8. 验证范围
 
-16 项单元测试和 42 项 Debian 13 隔离检查通过。测试覆盖配置解析、输入校验、双栈监听迁移、已有 stream、SNI 映射、冲突保护和文件恢复。隔离检查使用独立网络命名空间，运行真实 Nginx 1.26.3、公开 OpenList Lite 二进制、官方 acme.sh 安装及证书安装流程，并验证原业务复用、REALITY 和 TUIC 的 IPv4/IPv6 连接。测试机原有 s-ui、SSH、监听和 nftables 规则保持不变。
+原网站部署功能的 16 项单元测试和 42 项 Debian 13 隔离检查已通过。测试覆盖配置解析、输入校验、双栈监听迁移、已有 stream、SNI 映射、冲突保护和文件恢复。隔离检查使用独立网络命名空间，运行真实 Nginx 1.26.3、公开 OpenList Lite 二进制、官方 acme.sh 安装及证书安装流程，并验证原业务复用、REALITY 和 TUIC 的 IPv4/IPv6 连接。测试机原有 s-ui、SSH、监听和 nftables 规则保持不变。
 
 测试中 systemd 由隔离的进程管理替代，公网 CA 的证书签发用短期自签证书替代。**没有使用用户的真实域名向公网 CA 申请证书**。实际签发仍取决于域名解析和公网 TCP 80 可达性。
 
@@ -378,102 +421,78 @@ PURGE
 
 ### 9.4 维护源码与验证范围
 
-维护源为 `manager.py`、`sui-monthly-reset.py` 和 `launcher.sh.in`。月度助手同样完整嵌入单文件，不在安装时从外部下载执行。同步发布脚本：
+维护源为 `manager.py`、`sui-monthly-reset.py`、`sui-route-guard.py` 和 `launcher.sh.in`。各助手同样完整嵌入单文件，不在安装时从外部下载执行。同步发布脚本：
 
 ```bash
 cd script/reality-site-src
 python3 -B generate.py
 python3 -B generate.py --check
-python3 -B -m unittest -v test_manager test_kernel test_sui test_monthly test_monthly_setup
+python3 -B -m unittest discover -s . -p 'test_*.py' -v
 ```
 
-生成器只输出父目录的 `../reality-site.sh`（即仓库中的 `script/reality-site.sh`），采用 UTF-8/LF 并嵌入完整维护引擎和月度助手；部署时只需下载这个单文件，无需下载维护源码目录。
+生成器只输出父目录的 `../reality-site.sh`（即仓库中的 `script/reality-site.sh`），采用 UTF-8/LF 并嵌入完整维护引擎和各助手；部署时只需下载这个单文件，无需下载维护源码目录。
 
-既有内核功能有 31 项本地 mock/解析测试，覆盖已启用 BBR 仍升级新候选、同 ABI 包补丁更新、官方源隔离、来源核验、auto/manual、hold、容器、回退保护、共享包保留及实际 APT 事务守卫；原配置功能有 16 项测试，均已通过。新增 31 项 S-UI 检查也已通过，合计 78 项。S-UI 检查覆盖四键部分更新、交互令牌不回显或额外保存、官方备份、响应丢失后恢复、真实 WAL 已提交变更的一致快照、实际 TLS 的 SNI/域名/叶证书验收、面板只改 Web 监听、重复关闭保留原值、通配监听显示、先关闭 HTTP 再绑定 HTTPS 后恢复，以及并发设置更新时的单键回滚。**新增功能没有在 VPS 上操作真实 S-UI 或内核；真实 TLS 检查仅运行本机临时服务。前述 42 项 Debian 13 隔离检查属于原网站部署验证，不包括新增 S-UI 或内核操作。**
+既有内核功能有 31 项本地 mock/解析测试，覆盖已启用 BBR 仍升级新候选、同 ABI 包补丁更新、官方源隔离、来源核验、auto/manual、hold、容器、回退保护、共享包保留及实际 APT 事务守卫；原配置功能有 16 项测试，均已通过。1.2.0 增加的 31 项 S-UI 检查也已通过，当时合计 78 项，覆盖四键部分更新、交互令牌不回显或额外保存、官方备份、响应丢失后恢复、真实 WAL 已提交变更的一致快照、实际 TLS 的 SNI/域名/叶证书验收、面板只改 Web 监听、重复关闭保留原值、通配监听显示、先关闭 HTTP 再绑定 HTTPS 后恢复，以及并发设置更新时的单键回滚。1.4.0 已移除公开的 S-UI 自动证书绑定入口，旧绑定实现和相关测试仅为内部兼容保留。**这些功能没有在 VPS 上操作真实 S-UI 或内核；真实 TLS 检查仅运行本机临时服务。前述 42 项 Debian 13 隔离检查属于原网站部署验证，不包括新增 S-UI 或内核操作。**
 
 单文件脚本另通过 Bash `-n` 语法检查和 `--version` 验证；`generate.py --check` 确认父目录发布脚本与维护源码一致。所有维护源和生成产物均经过 UTF-8 检查，没有替换字符。
 
-1.3.0 另有 74 项月度助手和 22 项安装器/接线检查，完整套件共 174 项；本机 Windows 164 项通过、10 项按平台跳过。跳过项与 Linux CI 验证边界见第 11 节，不将 Windows 跳过记为已通过。
+1.3.0 另有 74 项月度助手和 22 项安装器/接线检查，当时完整套件共 174 项；本机 Windows 164 项通过、10 项按平台跳过，Linux CI 的普通套件与 root 补验共同覆盖这些检查。跳过项与平台验证边界见第 11 节，不将 Windows 跳过记为已通过。
 
 实现参考 Debian 官方文档：`apt-get(8)` 的模拟、`--no-remove`、认证和自动删除选项；`apt.conf(5)` 的 `Pre-Install-Pkgs` Version 3 协议；Debian kernel handbook 的原生 image/initramfs/引导器钩子。参考加速脚本只作只读对照，没有执行其代码或复制其固定 sysctl 参数。
 
-## 10. 已安装 S-UI：绑定证书和公网面板开关
+## 10. 已安装 S-UI：手动启用 HTTPS 和公网面板开关
 
 ### 10.1 先确认面板与证书
 
-1. S-UI 必须已经安装且由 systemd 运行。此功能按官方 `v1.6.10` 的原生 API 实现，也验收更新版本的实际接口；脚本不会安装或升级面板。
-2. 先用菜单 `2` 或 `acme` 为站点域名申请并安装证书。绑定动作只使用本脚本保存的 `/etc/ssl/reality-site/fullchain.pem` 与 `privkey.pem`，不另行签发证书。
-3. 保存当前面板完整地址，包括协议、端口和整个根路径。例如当前地址为 `http://你的地址:2095/8888/`，根路径就是 `/8888/`，不能替换成默认的 `/app/`。
-4. 若原面板/订阅已经设置 `webDomain/subDomain`，它们也必须被现有证书覆盖。脚本不更改这些域名；证书不匹配时会在写入前停止。
-5. 使用非 root 用户运行 S-UI 时，先使该服务用户可以读取证书及私钥。脚本不自动放宽私钥权限，也不改变服务的用户或隔离目录。
+1. S-UI 必须已经安装且由 systemd 运行。公网面板开关按官方 `v1.6.10` 原生 API 实现；脚本不安装或升级面板。
+2. 先用菜单 `2` 或 `acme` 为站点域名申请并安装证书。证书与私钥继续使用 `/etc/ssl/reality-site/fullchain.pem` 和 `/etc/ssl/reality-site/privkey.pem`。
+3. 保存当前面板完整地址，包括协议、端口和整个根路径。例如 `http://你的地址:2095/8888/` 的根路径是 `/8888/`，不能替换成默认的 `/app/`。
+4. 面板、订阅的域名必须被证书覆盖。使用非 root 用户运行 S-UI 时，使该服务用户可以读取证书及私钥；脚本不自动放宽私钥权限，也不改变服务用户或隔离目录。
 
-脚本从当前 systemd 主进程发现实际二进制和数据库目录，继承真实的 `SUI_DB_FOLDER`。安装位置可以不是 `/usr/local/s-ui`；存在多实例或服务被重命名时，用 `--sui-service` 明确选择实例。
+脚本从当前 systemd 主进程发现实际二进制和数据库目录，继承真实的 `SUI_DB_FOLDER`。安装位置可以不是 `/usr/local/s-ui`；多实例或服务被重命名时，用 `--sui-service` 明确选择实例。
 
 ### 10.2 在实际页面创建 API 令牌
 
-1. 登录当前 S-UI 面板。
-2. 点击左侧 **管理员**。
-3. 点击页面上方 **令牌**。
-4. 在令牌弹窗点击 **添加**，填写描述和到期天数，再点击 **添加**。
-5. 立即复制新生成的完整令牌；以后列表仅显示遮罩。脚本需要完整令牌，不能填写 `****`。
+菜单 `9` 的路由配置、`10/11` 的面板开关和 `12` 的自然月任务使用 API 令牌；手动填写证书不需要提供这个令牌。
 
-如果面板根路径是 `/8888/`，管理员页面为 `/8888/admins`，没有 `#`。脚本运行时会要求输入令牌，输入不显示；无终端时可以使用 `SUI_API_TOKEN` 环境变量或 root 所有、权限 `0600` 的令牌文件。菜单 `9–11` 的证书和面板动作不额外保存输入令牌；菜单 `12` 经确认后将令牌保存为独立 root/`0600` 文件供无人值守月度任务使用，见第 11 节。令牌不写进日志、命令行参数、JSON 或 systemd 单元。
+1. 登录当前 S-UI 面板，点击左侧 **管理员**。
+2. 点击页面上方 **令牌**。
+3. 在令牌弹窗点击 **添加**，填写描述和到期天数，再点击 **添加**。
+4. 立即复制新生成的完整令牌；以后列表仅显示遮罩，不能填写 `****`。
 
-### 10.3 一键绑定面板与订阅 HTTPS
+根路径为 `/8888/` 时，管理员页面是 `/8888/admins`，没有 `#`。脚本输入令牌时不回显；无终端时可使用 `SUI_API_TOKEN` 环境变量或 root 所有、权限 `0600` 的令牌文件。面板开关不额外保存输入令牌；菜单 `12` 经确认后将令牌保存为独立 root/`0600` 文件供无人值守任务使用。令牌不写进日志、命令行参数、JSON 或 systemd 单元。
 
-选择菜单 `9`，或运行：
+当前 API 使用自签名 CA 时可指定 `--sui-ca-file /root/old-ca.pem`。面板开关可用 `--sui-api-insecure` 明确访问本机旧自签名或过期 HTTPS；无人值守月度任务不接受此选项。实际 TCP 连接始终指向本机，不能借此操作远程面板。
 
-```bash
-sh /root/reality-site.sh sui-cert \
-  --domain files.example.com \
-  --sui-service s-ui.service \
-  --sui-url http://127.0.0.1:2095/8888/
-```
+### 10.3 在面板手动填写证书和私钥
 
-随后按隐藏输入提示粘贴令牌。上面的端口、根路径和服务名都要替换成已有面板的实际值。脚本实际连接本机，不使用 HTTP 代理环境变量，也不根据输入域名绕到公网。
+1. 登录当前面板，进入左侧 **设置**。根路径为 `/8888/` 时，页面是 `/8888/settings`。
+2. 在 **界面** 页签填写下列两个字段。
+3. 在 **订阅** 页签填写同样两个字段。
 
-若当前面板已限定 HTTP Host 或 HTTPS SNI，`--sui-url` 中使用该域名，例如 `https://panel.example.com:2095/8888/`；连接仍指向本机。若只监听 IPv6 本机地址，可追加 `--sui-connect ::1`；若只绑定本机某个公网 IP，指定该本机 IP。不能借此操作远程面板。
+| 字段 | 文件路径 |
+| --- | --- |
+| SSL 密钥 (Key) 路径 | `/etc/ssl/reality-site/privkey.pem` |
+| SSL 证书 (cert) 路径 | `/etc/ssl/reality-site/fullchain.pem` |
 
-非交互运行可追加：
+4. 点击 **保存**，再点击 **重启面板**。
+5. 使用 `https://证书域名:原面板端口/原根路径/` 访问，例如 `https://files.example.com:2095/8888/`。订阅也使用 HTTPS，端口和根路径保持面板中的实际值。
 
-```bash
-sh /root/reality-site.sh sui-cert \
-  --sui-service s-ui.service \
-  --sui-url http://127.0.0.1:2095/8888/ \
-  --sui-token-file /root/s-ui-api.token
-```
+这里填写文件路径，不复制 PEM 内容，也不填写单独的公钥文件。面板直接读取证书，不需要 Nginx 反代。手动页面不要求 API 令牌；网页内部仍使用已登录会话调用保存和重启接口。首次 HTTP 切换为 HTTPS 会重建应用及核心，可能短暂中断节点。
 
-令牌文件需事先由 root 保存并设为 `0600`。当前 API 的旧 HTTPS 使用自签名 CA 时可指定 `--sui-ca-file /root/old-ca.pem`；若明确要替换本机旧自签名或过期证书，可使用 `--sui-api-insecure`。这个选项只用于访问旧 API；新 HTTPS 的验收始终校验系统 CA、域名和实际叶证书。
+若 `webURI/subURI` 手动固定了旧 HTTP 地址，按新的实际 HTTPS 地址维护。已经配置自然月任务的实例，在手动改变面板协议、端口或根路径后，用菜单 `12 → 1` 更新该任务的本机 API 入口；完整账本和原 timer 启停状态保留。
 
-脚本执行步骤如下：
-
-1. 用官方 Token API 读取已有设置，核对实际 Web/Sub 端口属于所选 S-UI 进程。
-2. 校验证书有效期、证书与私钥匹配、系统 CA 信任及原面板/订阅域名。
-3. 用实际 S-UI 二进制的官方 `backup -output` 命令制作完整一致备份，再以 SQLite 原生只读检查验收备份。
-4. 通过原生 `apiv2/save` 在事务中只提交 `webCertFile/webKeyFile/subCertFile/subKeyFile` 四个路径；端口、路径、监听、域名、账号、订阅及核心配置保留。
-5. 第一次改变证书路径后调用一次 `apiv2/restartApp`。官方操作会重建 Web、订阅和核心，已有代理连接可能短暂中断。
-6. 等待新 HTTPS 上线，重新读取全部设置，并对面板和订阅分别做本机 TLS 握手，确认实际证书和域名。
-
-完成后会打印原端口与原路径对应的 HTTPS 地址，例如：
-
-```text
-面板：https://files.example.com:2095/8888/
-订阅基础路径：https://files.example.com:2096/sub/
-```
-
-面板直接加载证书，不经过 Nginx 反代。已有 `webURI/subURI` 保持原样；若其中手动固定了旧 HTTP 地址，应在面板内按实际 HTTPS 地址维护。已绑定同一组文件路径时重复执行不会再次请求应用重建。
-
-### 10.4 续期与失败恢复
+### 10.4 固定路径续期与面板操作备份
 
 续期继续由 acme.sh 原有 cron 负责，原 `reload-nginx.sh` 钩子保持原样。S-UI `v1.6.10` 的 Web/Sub 在新 TLS 握手时检查固定证书/密钥文件的 mtime 并重新加载；加载失败时保留旧证书。无需添加 S-UI 续期重启或第二个定时器。
 
-每次操作的备份位于 `/var/lib/reality-site/backups/时间-S-UI动作/`，目录权限 `0700`；完整数据库与设置回执为 `0600`。完整数据库可能包含原账号、已有认证令牌等敏感配置，只保存在 root 私有目录，不会输出其内容。菜单 `9–11` 的交互或 `SUI_API_TOKEN` 输入令牌不额外写入状态、回执或钩子；四键回执不包含该输入令牌。菜单 `12` 的独立令牌文件及备份另按第 11 节管理。证书绑定状态保存在 `/var/lib/reality-site/s-ui-tls.json`。
+脚本的面板开关备份位于 `/var/lib/reality-site/backups/时间-S-UI动作/`，目录权限 `0700`；完整数据库与设置回执为 `0600`。完整数据库可能包含原账号、已有认证令牌等敏感配置，只保存在 root 私有目录，不会输出其内容。交互或 `SUI_API_TOKEN` 输入令牌不额外写入状态、回执或钩子；菜单 `12` 的独立令牌文件及备份按第 11 节管理。
 
-失败时优先通过仍可访问的本机 API 写回原四键；面板开关失败只写回原 `webListen`，保留其他管理员同期提交的设置。如果重建后 API 完全不可用，才停止该实例、保存故障数据库及 WAL/SHM 原始材料，并用 SQLite 原生备份生成第二份一致快照 `failed-database/s-ui-after.db`，纳入操作期间已提交但仍位于 WAL 的变更。第二份快照通过完整性检查后，才分块原样恢复操作前官方备份并重新启动。完整恢复会还原操作前的数据库状态；操作期间新增账号、流量等已提交数据保留在第二份快照中，不会自动合并，需按实际情况核对恢复。
+面板开关失败时优先通过仍可访问的本机 API 只写回原 `webListen`，保留其他管理员同期提交的设置。如果重建后 API 完全不可用，才停止该实例、保存故障数据库及 WAL/SHM 原始材料，并用 SQLite 原生备份生成第二份一致快照 `failed-database/s-ui-after.db`。第二份快照通过完整性检查后，才分块原样恢复操作前官方备份并重新启动。完整恢复会还原操作前数据库状态；期间新增账号、流量等已提交数据保留在第二份快照中，不自动合并，需按实际情况核对恢复。
 
 ### 10.5 关闭和恢复公网面板
 
-关闭指 S-UI 原生 Web 仅监听 `127.0.0.1`；本机 Token API、订阅服务和节点配置继续保留。没有原生 `webEnable` 开关，因此采用单独更改 `webListen` 的方式。
+关闭指 S-UI 原生 Web 仅监听 `127.0.0.1`；本机 Token API、订阅服务和节点配置继续保留。没有原生 `webEnable` 开关，因此单独更改 `webListen`。
 
 选择菜单 `10`，或运行：
 
@@ -483,9 +502,9 @@ sh /root/reality-site.sh sui-panel-off \
   --sui-url https://files.example.com:2095/8888/
 ```
 
-如果还没启用 HTTPS，填写现有 HTTP 地址即可。此动作独立于证书申请，不要求先安装 acme.sh。脚本保存原 `webListen`，只提交 `{"webListen":"127.0.0.1"}`，请求一次官方应用重建，并等待 `ss` 确认实际 Web socket 已收回到本机。重建过程中 Web/Sub/核心可能短暂中断，配置和订阅监听保持原值。
+如果还没启用 HTTPS，填写现有 HTTP 地址即可。此动作独立于证书申请，不要求先安装 acme.sh。脚本保存原 `webListen`，只提交 `{"webListen":"127.0.0.1"}`，请求一次官方应用重建，并等待 `ss` 确认 Web socket 已收回到本机。重建过程中 Web/Sub/核心可能短暂中断，配置和订阅监听保持原值。
 
-重复关闭不会把第一次保存的原值覆盖为回环地址。如果先关闭 HTTP 面板，再执行证书绑定，脚本会将该实例的恢复入口同步为 HTTPS，保留原监听和关闭状态。状态位于 `/var/lib/reality-site/s-ui-panel.json`，不包含令牌。
+重复关闭不会把第一次保存的原值覆盖为回环地址。状态位于 `/var/lib/reality-site/s-ui-panel.json`，不包含令牌。若关闭后手动启用了 HTTPS，恢复时通过 `--sui-url` 指定当前仍可访问的 HTTPS 本机入口。
 
 恢复时选择菜单 `11`，或运行：
 
@@ -493,9 +512,9 @@ sh /root/reality-site.sh sui-panel-off \
 sh /root/reality-site.sh sui-panel-on --sui-service s-ui.service
 ```
 
-脚本从私有状态读取仍可用的本机入口，再次输入完整令牌即可；也可追加 `--sui-token-file`。恢复精确写回原监听，包括原先的空字符串、IPv4 或 IPv6 地址，不统一改成 `0.0.0.0`。没有本脚本保存的记录时会停止，不猜测公网地址。
+脚本从私有状态读取仍可用的本机入口，再次输入完整令牌即可；也可追加 `--sui-token-file`。若手动修改过协议、端口或根路径，追加当前 `--sui-url`。恢复精确写回原监听，包括空字符串、IPv4 或 IPv6 地址，不统一改成 `0.0.0.0`。没有本脚本保存的记录时会停止，不猜测公网地址。
 
-正常开关不停止整个 S-UI 服务、不改变 Web 端口/路径/证书，不修改 `subListen/subPort`、核心或防火墙，也不拦截 FRP、EasyTier、SSH 等业务。`127.0.0.1` 只收回 S-UI 直接公网监听；已有专门指向面板的 Nginx/FRP/DNAT 映射仍能转发到本机，需按这些映射自身配置处理。
+正常开关不停止整个 S-UI 服务、不改变 Web 端口/路径/证书，不修改 `subListen/subPort`、核心或防火墙，也不拦截 FRP、EasyTier、SSH 等业务。`127.0.0.1` 只收回 S-UI 直接公网监听；已有 Nginx/FRP/DNAT 面板映射仍能转发到本机，需按这些映射自身配置处理。
 
 实现依据：[官方 v1.6.10 API](https://github.com/alireza0/s-ui/blob/v1.6.10/api/apiV2Handler.go)、[部分设置与 TLS 字段](https://github.com/alireza0/s-ui/blob/v1.6.10/service/setting.go)、[原生证书热加载](https://github.com/alireza0/s-ui/blob/v1.6.10/network/tls.go)、[应用重建](https://github.com/alireza0/s-ui/blob/v1.6.10/app/app.go)。
 
@@ -525,7 +544,7 @@ sh /root/reality-site.sh sui-panel-on --sui-service s-ui.service
 2. 查看日期、账本与 timer
 3. 停用后续自动任务，保留账本
 4. 人工确认已提交的未决请求，不再次清零
-0. 返回/退出
+0. 返回上一级菜单
 ```
 
 第一次选择 `1` 后，依次操作：
@@ -581,7 +600,7 @@ reality-site sui-monthly-setup \
 
 timer 使用带指定时区的 `OnCalendar`，另有开机 2 分钟补查和 `Persistent=true`，没有每分钟启动 Python 的轮询。29/30 补二月末，31 使用每月最后一天。账本记录每个用户已经完成或未决的账期，重启或跨过多个账期时只补最近周期一次。
 
-每次执行先取得共享 flock，timer 最多等待 30 秒；等待期间配置发生变化时，拿锁后重读配置和令牌。安装或证书/监听动作释放锁后，只有允许调度、当前 timer 仍启用且配置/账本/回执一致，才安排一次非阻塞补查。它不停止或重启正在执行 API 请求的 oneshot。
+每次执行先取得共享 flock，timer 最多等待 30 秒；等待期间配置发生变化时，拿锁后重读配置和令牌。安装或面板监听动作释放锁后，只有允许调度、当前 timer 仍启用且配置/账本/回执一致，才安排一次非阻塞补查。它不停止或重启正在执行 API 请求的 oneshot。
 
 ```bash
 # 停用后续调度，保留计划、令牌及完成/未决账本。
@@ -597,7 +616,7 @@ systemctl start --no-block reality-site-s-ui-monthly.service
 journalctl -u reality-site-s-ui-monthly.service --no-pager -n 50
 ```
 
-停用时已有请求可继续完成，不强制终止它。菜单 `9–11`、令牌更新和 `REPLACE` 不会自动恢复原已停用 timer。
+停用时已有请求可继续完成，不强制终止它。面板监听动作、令牌更新和 `REPLACE` 不会自动恢复原已停用 timer。
 
 ### 11.5 文件与失败处理
 
@@ -607,7 +626,7 @@ journalctl -u reality-site-s-ui-monthly.service --no-pager -n 50
 | `/etc/reality-site/s-ui-monthly.token` | 独立 root/0600 完整令牌 |
 | `/var/lib/reality-site/s-ui-monthly-state.json` | 原子保存的完成/未决账本 |
 | `/var/lib/reality-site/s-ui-monthly-setup.json` | 实例与数据库位置等安装回执 |
-| `/run/lock/reality-site-s-ui-monthly.lock` | 与证书/监听动作共用的 flock |
+| `/run/lock/reality-site-s-ui-monthly.lock` | 与面板监听动作共用的 flock |
 | `/usr/local/lib/reality-site/sui-monthly-reset.py` | 安装时从单文件解出的助手 |
 | `/etc/systemd/system/reality-site-s-ui-monthly.service` | 一次性执行单元 |
 | `/etc/systemd/system/reality-site-s-ui-monthly.timer` | 自然月与开机补查调度 |
@@ -623,6 +642,91 @@ reality-site sui-monthly-acknowledge \
   --sui-confirm-core-applied
 ```
 
-安装失败只按当前完整用户模型恢复原生开关，保留同期流量和有效期，不整库还原。证书/监听动作与月度助手共用锁，成功后同步本机入口与计划指纹，保留完成/未决记录；新证书替换时清除旧 CA，监听切换保留原 CA 和公网 Host。S-UI 已恢复但月度元数据同步失败时尝试停用后续 timer，明确提示人工核查，附属调度失败不会触发覆盖管理员并发设置的整库恢复。
+安装失败只按当前完整用户模型恢复原生开关，保留同期流量和有效期，不整库还原。面板监听动作与月度助手共用锁，成功后同步本机入口与计划指纹，保留完成/未决记录和原 CA、公网 Host。手动变更证书或 API 入口后，通过菜单 `12 → 1` 更新连接配置。S-UI 已恢复但月度元数据同步失败时尝试停用后续 timer，明确提示人工核查，附属调度失败不会触发覆盖管理员并发设置的整库恢复。
 
 月度功能以 S-UI `v1.6.10` 原生 API 和用户保存行为为基线。74 项助手测试与 22 项安装器/接线测试覆盖账单、重复执行、未知提交、Host/Addrs 竞争、Token、暂停计划、证书入口同步和锁外补查。本机 Windows 的月度检查为 86 项通过、10 项跳过；跳过项需要 Linux root 的真实 flock/私有权限、创建软链接权限或 `systemd-analyze`。真实 Linux 日历解析与 root 文件检查由 CI 执行。测试没有连接或修改实际 VPS 的 S-UI 用户。
+
+## 12. S-UI：中国域名和中国 IP 拒绝
+
+菜单 `9` 为选定的代理入站配置回国流量拒绝，要求 S-UI 实际内置 sing-box 为 `1.14.0` 或更新的稳定版本，以使用原生 `http_client/initial_path` 规则集功能。脚本读取实际 `coreVersion`，旧核心或无法识别的版本停止操作，不自动安装或升级 S-UI。
+
+它在现有核心配置中添加所需规则，保留已有 DNS 策略、出站、其他路由及用户信息；不调整账号额度、有效期、订阅或监听端口。只有 DNS 的服务器、规则和默认服务器均为空时，才补充本功能管理的本地 DNS 服务器；已有自定义 DNS 策略却没有服务器时停止，先在 S-UI 完善解析器。
+
+### 12.1 交互配置与命令入口
+
+先按第 10.2 节创建完整 API 令牌，再执行 `sh /root/reality-site.sh`，选择菜单 `9`：
+
+1. 核对 S-UI systemd 实例，输入包含真实协议、端口和根路径的面板 URL。API 实际连接本机，令牌按隐藏提示输入；也可用 `--sui-token-file` 指定 root 私有令牌文件。
+2. 在启用的代理入站列表中，按显示的编号选择需要限制的入站。没有默认全选；已有其他入站继续使用其原有路由。
+3. 选择一个已有的 `direct` 出站 tag，供连通性检测例外及核心规则集下载使用。核对默认检测域名，按需输入额外的精确主机名。
+4. 脚本查找与 S-UI `coreVersion` 一致的 sing-box 检查器。没有匹配的现有程序时，临时下载官方同版本发行资产，验证 GitHub 提供的 SHA-256 digest；不安装或替换系统核心。也可用 `--sui-route-checker` 指定同版本程序的绝对路径。
+5. 下载、反编译校验中国规则集，并检查新增规则片段。任何检查失败都不提交配置。核对显示的入站、检测例外、规则顺序、DNS 补充及原规则保留情况，输入 `APPLY` 才提交，其他输入取消。
+6. 保存后持续只读核验配置和核心状态。配置连续两次匹配候选，并观察到核心 uptime 重置或停止后重新运行，才确认本次配置已应用。重建可能短暂中断代理连接；完成后用真实客户端检查连通性检测、境外访问和中国目标拒绝。
+
+也可使用明确的命令入口，下面的 tag 必须替换成自己面板中已有的值：
+
+```bash
+sh /root/reality-site.sh sui-route \
+  --sui-url https://files.example.com:2095/8888/ \
+  --sui-inbound-tags vless-reality,tuic \
+  --sui-probe-outbound direct
+```
+
+`--sui-inbound-tags` 用逗号分隔多个入站 tag；`--sui-probe-domains` 用逗号分隔额外的精确检测域名。多实例时追加 `--sui-service`，API 只监听 IPv6 本机地址时追加 `--sui-connect ::1`。显式动作执行一次后结束，需持续菜单时不传动作名称。
+
+### 12.2 规则顺序与检测例外
+
+域名规则与 IP 规则同时使用，新增规则只针对所选入站。规则顺序为：
+
+```text
+精确连通性检测域名放行（端口 80/443，使用所选 direct 出站）
+所选代理入站的域名嗅探
+中国域名拒绝
+目标域名解析
+中国 IP 拒绝
+原有路由规则
+```
+
+默认检测主机名为：
+
+```text
+www.gstatic.com
+connectivitycheck.gstatic.com
+connectivitycheck.android.com
+cp.cloudflare.com
+www.google.com
+www.cloudflare.com
+```
+
+例外按精确主机名和端口匹配，不放行整个 `google.com` 或 `cloudflare.com` 后缀，也不能只限定某个 `generate_204` URL 路径。例外位于嗅探前：客户端已经提供目标域名时可以匹配；客户端只提供 IP、随后才由嗅探取得域名时，不会返回前面的例外规则重新匹配，仍继续执行后面的域名与 IP 规则。
+
+中国域名与 IP 数据来自 SagerNet 的 sing-box 二进制规则集：
+
+```text
+https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs
+https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs
+```
+
+首次配置要求 VPS 能访问这些地址。校验后的规则种子保存在 `/usr/local/share/reality-site/rule-sets/`，用于核心首次加载；规则数据允许服务读取，仅 root 可写，私有配置与备份权限不放宽。核心后续按 `1d` 间隔、通过所选 `direct` 出站更新远程规则集。
+
+中国 IP 规则同时覆盖 IPv4 和 IPv6。域名解析同时返回境外地址和中国地址时，中国 IP 匹配可能拒绝整次请求，需要结合实际解析结果核对。新增规则的检查与 SRS 校验不等同于验证 S-UI 完整生成配置，也不能代替真实客户端和实际核心日志验收。SSH、FRP、EasyTier 等独立服务及防火墙不由这项路由规则调整。
+
+### 12.3 备份、未决状态与恢复边界
+
+回执保存在 `/var/lib/reality-site/s-ui-route-guard.json`；原生数据库备份、原配置和候选配置保存在权限为 `0700` 的 root 私有备份目录。备份可能包含已有认证信息，按私有文件管理，不把内容粘贴到公开日志。
+
+提交响应丢失时，脚本持续只读核验，不盲目重发。回读配置连续两次等于候选，并观察到核心 uptime 重置或停止后重新运行，才确认已应用；无法确认时记录 `pending` 并停止。再次选择菜单 `9` 会先核对未决操作：能确认则完成回执，仍无法确认且未明确观察到核心停机时保留未决状态，不自动再次保存配置。此时到 S-UI 核对实际配置、核心日志和真实客户端，再按实际情况人工处理。
+
+重建观测使用本次开机的单调时钟，系统校时不会影响确认。VPS 若在未决期间重启，脚本不会把整机重启当成本次配置已应用，保留未决状态并要求人工核对。
+
+若明确观察到候选配置下的核心停机，脚本只在当前配置仍等于本次候选时尝试恢复本次修改前的核心配置；不整库恢复，不改客户端、流量统计或有效期。局部恢复结果未确认时保留 `rollback-unconfirmed` 回执，不重复发送恢复请求。已有管理规则、回执与原配置不一致时先核对变更，不能删除回执后重新安装来跳过冲突检查。
+
+S-UI `v1.6.10` 的配置 API 没有 `configStamp` 条件写入（CAS）。脚本保存前重新读取并比较配置、入站和出站，发现变更就停止；但仍无法消除读取（GET）与写入（POST）之间，其他管理员通过面板或 API 并发修改的时间窗口，旧 API 的局部回滚也有同样限制。操作期间避免其他管理员同时编辑配置；脚本的本机锁不能阻止外部请求。
+
+## 13. 自动识别在用端口
+
+部署菜单 `1/2/3` 自动读取端口状态；菜单 `13` 可单独查看 TCP/UDP、本机绑定地址、端口和所属进程。TCP 443 与 UDP 443 分开显示，IPv4、IPv6 和回环监听也分别辨认。
+
+核对这些信息后再安排复用：普通 Nginx HTTPS 的 TCP 443 可按第 5 节自动迁移到回环后端；其他 TLS 服务先按自身配置迁移监听，再添加 SNI 映射。已有 SSH、FRP、EasyTier 和其他服务保持各自的端口。
+
+内部 OpenList、网站 TLS、迁移后的原网站和 REALITY 后端应使用回环地址。若 REALITY 仍绑定公网地址，其访问可以绕过 Nginx 443；按第 4 节在 S-UI 改为本机监听。没有服务监听的普通端口与正在使用的业务端口不能混同，Docker/NAT 转发和动态端口还要按对应配置核对；此功能不自动关闭用途未知的端口或重置防火墙。
