@@ -40,7 +40,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 # 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
@@ -419,6 +419,179 @@ class Snapshot:
                 write(path, Path(entry["backup"]).read_bytes(), entry["mode"])
                 if hasattr(os, "chown"):
                     os.chown(path, entry["uid"], entry["gid"])
+
+
+def system_hostname(value):
+    """按 Linux/systemd 的 64 字节限制验证静态主机名，不套用 DNS 的 253 字节上限。"""
+    # 先检查原始输入，不能让 Unicode 大小写折叠把非 ASCII 字符变成合法名称。
+    # 交互 ask 已整理首尾空白；命令行显式参数则严格按用户提供的名称验证。
+    if not isinstance(value, str) or not value.isascii():
+        raise ValueError("主机名只能使用 ASCII 字母、数字、横杠和点。")
+    value = value.lower()
+    labels = value.split(".")
+    if (not value or len(value) > 64 or not value.isascii() or
+            any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in labels)):
+        raise ValueError("主机名需为 1–64 个 ASCII 字符；各段使用字母、数字或横杠，不能以横杠开头或结尾。")
+    return value
+
+
+def hostname_hosts(content, name):
+    """只补新名称的回环映射；保留旧主机名、业务域名、注释和 IPv6 原生条目。"""
+    name = system_hostname(name)
+    found = False
+    for line in content.splitlines():
+        words = line.partition("#")[0].split()
+        if len(words) < 2 or name not in [word.lower() for word in words[1:]]:
+            continue
+        try:
+            address = ipaddress.ip_address(words[0])
+        except ValueError as error:
+            raise ValueError("新主机名已有无法识别的 hosts 映射，请先核对：" + name) from error
+        if not address.is_loopback:
+            raise ValueError("新主机名已有非回环 hosts 映射，保留原映射并停止修改：" + name)
+        found = True
+    if found:
+        return content
+    separator = "" if not content or content.endswith("\n") else "\n"
+    return content + separator + "127.0.1.1\t" + name + "\n"
+
+
+class SystemSettingsManager:
+    """使用 Debian 原生命令管理主机名和时区，不读取站点域名或 S-UI 账单状态。"""
+    SHANGHAI = "Asia/Shanghai"
+
+    def __init__(self, paths=None, runner=run, resolver=None):
+        self.paths = paths or Paths()
+        self.run = runner
+        self.resolve = resolver or socket.getaddrinfo
+
+    def hostnames(self):
+        # 显式读取两种名称，恢复时分别还原；不修改用户设置的 pretty 名称。
+        return {kind: self.run(["hostnamectl", "--" + kind], quiet=True).stdout.strip()
+                for kind in ("static", "transient")}
+
+    def hostname(self, value=None):
+        previous = self.hostnames()
+        if value is None:
+            say("当前静态主机名：" + (previous["static"] or "未设置"))
+            while True:
+                # 不把当前名称作为 ask 默认值；空输入应真正保留全部原状态，
+                # 不能意外把 transient 固化为 static 或归一化旧名称的大小写。
+                entered = ask("新主机名（回车保留，输入 0 取消）")
+                if entered in ("", "0"):
+                    say("已保留当前主机名。" if entered == "" else "已取消主机名修改。")
+                    return False
+                try:
+                    value = system_hostname(entered)
+                    break
+                except ValueError as error:
+                    say(str(error))
+        value = system_hostname(value)
+        hosts = self.paths.at("/etc/hosts")
+        static = self.paths.at("/etc/hostname")
+        for path in (hosts, static):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise RuntimeError("主机名配置需为普通文件，请先核对：" + str(path))
+        # 按原始字节解码，追加新映射时保留旧文件的 LF/CRLF 换行和注释。
+        original = hosts.read_bytes().decode("utf-8") if hosts.exists() else ""
+        candidate = hostname_hosts(original, value)
+        if previous == {"static": value, "transient": value} and candidate == original:
+            say("主机名已是 " + value + "，本机映射已存在。")
+            return True
+        # 输入主机名期间可能经过较长时间，应用前再次核对，避免覆盖同期更名。
+        if self.hostnames() != previous:
+            raise RuntimeError("输入期间主机名已被其他程序修改，请重新选择本项。")
+        snapshot = Snapshot(self.paths, "hostname")
+        snapshot.capture(static)
+        snapshot.capture(hosts)
+        attempted = False
+        try:
+            if candidate != original:
+                mode = stat.S_IMODE(hosts.stat().st_mode) if hosts.exists() else 0o644
+                snapshot.replace(hosts, candidate, mode)
+            attempted = True
+            self.run(["hostnamectl", "--static", "--transient", "set-hostname", value], quiet=True)
+            if self.hostnames() != {"static": value, "transient": value}:
+                raise RuntimeError("主机名修改后的原生状态核验失败。")
+            if not static.is_file() or static.read_text("utf-8").strip() != value:
+                raise RuntimeError("/etc/hostname 未持久保存新名称。")
+            # getent hosts 会优先单独查询 IPv6，可能绕过 hosts 中的 IPv4
+            # 回环映射而返回公网 AAAA。使用 AF_UNSPEC 的 NSS 联合查询；
+            # 不带 AI_ADDRCONFIG，以兼容仅启用 IPv6 回环地址的最小环境。
+            records = self.resolve(value, None, family=socket.AF_UNSPEC,
+                                   type=socket.SOCK_STREAM, flags=0)
+            addresses = [record[4][0] for record in records]
+            if not addresses or not all(ipaddress.ip_address(a).is_loopback for a in addresses):
+                raise RuntimeError("新主机名的本机解析未返回回环地址，请核对 NSS 配置。")
+        except (Exception, KeyboardInterrupt) as error:
+            failures = []
+            if attempted:
+                for kind in ("static", "transient"):
+                    try:
+                        self.run(["hostnamectl", "--" + kind, "set-hostname", previous[kind]], quiet=True)
+                    except Exception as restore_error:
+                        failures.append(str(restore_error))
+            try:
+                snapshot.restore()
+            except Exception as restore_error:
+                failures.append(str(restore_error))
+            if failures:
+                raise RuntimeError("主机名修改失败且恢复未完成；备份：" + str(snapshot.folder) +
+                                   "\n" + "\n".join(failures)) from error
+            raise
+        say("主机名已修改为：" + value + "；备份：" + str(snapshot.folder))
+        say("现有 SSH 会话继续使用；命令提示符中的新名称通常在重新登录后显示。")
+        return True
+
+    def timezone_shanghai(self):
+        zone = self.paths.at("/usr/share/zoneinfo/" + self.SHANGHAI)
+        if not zone.is_file():
+            # 最小化 Debian 镜像可能没有 tzdata，仅在缺失时安装原生时区数据库。
+            self.run(["apt-get", "update"], timeout=600)
+            self.run(["apt-get", "install", "-y", "--no-install-recommends", "tzdata"], timeout=600)
+        if not zone.is_file():
+            raise RuntimeError("tzdata 未提供 Asia/Shanghai，尚未修改时区。")
+        previous = self.run(["timedatectl", "show", "--property=Timezone", "--value"], quiet=True).stdout.strip()
+        if not previous:
+            raise RuntimeError("无法读取当前系统时区，尚未修改配置。")
+        localtime = self.paths.at("/etc/localtime")
+        timezone = self.paths.at("/etc/timezone")
+        if timezone.is_symlink() or (timezone.exists() and not timezone.is_file()):
+            raise RuntimeError("/etc/timezone 类型异常，请先核对。")
+        snapshot = Snapshot(self.paths, "timezone-shanghai")
+        snapshot.capture(localtime)
+        snapshot.capture(timezone)
+        try:
+            # set-timezone 不设系统时钟、不切换 NTP/RTC 模式。若原系统
+            # LocalRTC=yes，systemd 会按原模式同步 RTC，这是原生命令行为。
+            self.run(["timedatectl", "set-timezone", self.SHANGHAI], quiet=True)
+            # 兼容仍保留 /etc/timezone 的 Debian；新系统未创建该文件时保持缺省。
+            if timezone.exists():
+                snapshot.replace(timezone, self.SHANGHAI + "\n", stat.S_IMODE(timezone.stat().st_mode))
+            current = self.run(["timedatectl", "show", "--property=Timezone", "--value"], quiet=True).stdout.strip()
+            if current != self.SHANGHAI or not localtime.is_file() or localtime.read_bytes() != zone.read_bytes():
+                raise RuntimeError("上海时区的原生状态或 /etc/localtime 核验失败。")
+        except (Exception, KeyboardInterrupt) as error:
+            failures = []
+            try:
+                self.run(["timedatectl", "set-timezone", previous], quiet=True)
+            except Exception as restore_error:
+                failures.append(str(restore_error))
+            try:
+                snapshot.restore()
+            except Exception as restore_error:
+                failures.append(str(restore_error))
+            if failures:
+                raise RuntimeError("时区修改失败且恢复未完成；备份：" + str(snapshot.folder) +
+                                   "\n" + "\n".join(failures)) from error
+            raise
+        # 显式 TZ 只用于展示已核验的目标时区，避免调用环境的 TZ 覆盖显示。
+        display = self.run(["date", "+%Y-%m-%d %H:%M:%S %Z %z"], quiet=True,
+                           env_overrides={"TZ": self.SHANGHAI}).stdout.strip()
+        say("时区已设置为 Asia/Shanghai（UTC+8）；当前时间：" + display)
+        say("备份：" + str(snapshot.folder))
+        return True
 
 
 @dataclass
@@ -3251,13 +3424,15 @@ def require_system():
 
 
 def parser():
-    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 路由与自然月管理")
+    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 管理 + 系统主机名与上海时区")
     result.add_argument("action", nargs="?", default="menu", choices=[
-        "menu", "site", "acme", "nginx", "status", "ports", "kernel-check", "kernel-upgrade", "kernel-cleanup",
+        "menu", "site", "acme", "nginx", "status", "ports", "hostname", "timezone-shanghai",
+        "kernel-check", "kernel-upgrade", "kernel-cleanup",
         "sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
         "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
+    result.add_argument("--hostname", type=system_hostname, help="新静态/瞬态主机名；仅用于 hostname 动作，未提供时交互输入")
     result.add_argument("--site-port", type=port, help="OpenList 回环端口，默认 5244")
     result.add_argument("--reality-port", type=port, help="REALITY 回环端口，默认 1443")
     result.add_argument("--tls-port", type=port, help="Nginx 本机 TLS 端口，默认 8443")
@@ -3313,6 +3488,8 @@ def install_sui_route_guard(deployment, settings, args):
 
 def execute_action(args, *, interactive=False):
     """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
+    if getattr(args, "hostname", None) is not None and args.action != "hostname":
+        raise ValueError("--hostname 只用于 hostname 动作。")
     sui_actions = ("sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
                    "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge")
     sui_keys = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure",
@@ -3344,6 +3521,15 @@ def execute_action(args, *, interactive=False):
         return 0
     if args.apply or args.kernel_package:
         raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
+    if args.action in ("hostname", "timezone-shanghai"):
+        # 基础系统设置直接走原生命令，不要求输入网站域名或加载站点/S-UI 状态。
+        manager = SystemSettingsManager()
+        if args.action == "hostname":
+            manager.hostname(getattr(args, "hostname", None))
+        else:
+            manager.timezone_shanghai()
+        say("本项操作已结束。")
+        return 0
     deployment = Deployment()
     settings = deployment.settings(args, interactive=True) if interactive and args.action == "acme" else deployment.settings(args)
     if args.action in ("site", "acme", "nginx"):
@@ -3394,6 +3580,8 @@ def menu_arguments(base, action):
         keys.extend(sui)
     if action in ("kernel-check", "kernel-upgrade"):
         keys.append("kernel_package")
+    if action == "hostname":
+        keys.append("hostname")
     if action == "sui-monthly-setup":
         keys.extend(("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day",
                      "sui_reenable", "sui_new_plan"))
@@ -3453,9 +3641,10 @@ def main():
         return execute_action(base)
     choices = {"1": "site", "2": "acme", "3": "nginx", "5": "status",
                "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup",
-               "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports"}
+               "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports",
+               "14": "hostname", "15": "timezone-shanghai"}
     while True:
-        say("\n精简 OpenList / ACME / Nginx / S-UI / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n13. 自动识别在用端口与内部端口暴露\n0. 退出\n")
+        say("\n精简 OpenList / ACME / Nginx / S-UI / Debian 内核与基础设置\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n13. 自动识别在用端口与内部端口暴露\n14. 交互修改主机名\n15. 一键设置上海时区（Asia/Shanghai，UTC+8）\n0. 退出\n")
         try:
             selected = ask("请选择")
         except KeyboardInterrupt:

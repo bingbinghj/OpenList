@@ -6,7 +6,7 @@ Go 后端独立实现，只使用标准库；页面资源内嵌在一个二进�
 
 ## 伪装站与 HTTPS：运行部署管理脚本
 
-`script/reality-site.sh` 是 Debian/Ubuntu 上的独立部署管理脚本，负责精简站点、acme.sh 证书、Nginx SNI 入口及已安装 S-UI 的独立管理。版本 `1.4.0` 的交互操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 才退出。
+`script/reality-site.sh` 是 Debian/Ubuntu 上的独立部署管理脚本，负责精简站点、acme.sh 证书、Nginx SNI 入口、已安装 S-UI 的独立管理，以及主机名和上海时区两项系统设置。版本 `1.5.0` 的交互操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 才退出。
 
 首次下载或更新到仓库最新版，使用 root 执行：
 
@@ -25,6 +25,18 @@ reality-site
 
 首次部署依次选择 `1` 安装站点、`2` 申请并安装证书、`3` 配置 Nginx；每项结束后可直接选择下一项。`5` 查看状态，`6–8` 维护 Debian 官方内核，`9` 配置 S-UI 中国域名与中国 IP 流量拒绝，`10/11` 收回或恢复面板直接公网监听，`12` 管理自然月流量重置与到期延期，`13` 自动识别 TCP/UDP 端口、绑定地址和进程。
 
+`14` 交互修改静态和瞬态主机名：回车保留全部原状态并返回菜单、`0` 取消，保留所有原 hosts 条目，缺少新名称映射时追加回环记录；新名称已有非回环或无法识别的 hosts 映射时停止修改。`15` 一键设置上海时区 `Asia/Shanghai`（UTC+8），缺少时区数据库时安装 `tzdata`。两项均保存受影响文件的备份并核验结果。上海时区只作为主机的系统时区，月度账单计划独立保存的 IANA 时区保持原值。
+
+名称先验证为 ASCII，再统一为小写；交互输入会整理首尾空白，显式 `--hostname` 参数严格拒绝首尾空白和非 ASCII 字符。
+
+```sh
+# 省略 --hostname 时交互输入新主机名，也可以明确指定目标名称。
+sh /root/reality-site.sh hostname
+sh /root/reality-site.sh hostname --hostname vps-example
+# 上海时区是固定动作，无需再输入时区名称。
+sh /root/reality-site.sh timezone-shanghai
+```
+
 菜单 `9` 要求 S-UI 实际内置核心为 sing-box `1.14.0` 或更新的稳定版本；脚本使用同版本检查器校验新增规则片段与规则集，不自动升级 S-UI。
 
 HTTP-01 申请及自动续期都需要持续放行公网 **TCP 80**，申请成功后也不能关闭；启用 AAAA 记录时，IPv6 的 TCP 80 同样必须可达。Nginx 保留 `/.well-known/acme-challenge/` 验证路径，普通请求按站点配置跳转或拒绝。脚本不执行防火墙关端口操作。
@@ -38,6 +50,8 @@ HTTP-01 申请及自动续期都需要持续放行公网 **TCP 80**，申请成�
 DNS 配置中的 `nameserver 127.0.0.53` 或 `nameserver 127.0.0.1` 是本地解析器地址，不等于目标域名的 A 记录。主动连接 `127.0.0.1` 的本机 HTTP 自检用于检查 Nginx 验证路径，与域名解析不同；公网 DNS 查询或本机自检成功，都不能代替 CA 的实际公网 HTTP-01 验证。
 
 Nginx 部署支持普通 HTTPS 443 迁移复用、空／未知 SNI 拒绝和新站 HTTP Host 校验。REALITY 入站仍需在 S-UI 中设置本机监听与握手目标；端口识别保留现有 SSH、FRP、EasyTier 等服务，不自动关闭未知监听。完整操作、端口复用和各项验证范围见 [部署教程](script/reality-site-src/README.zh-CN.md)。
+
+创建 VLESS 遇到 `0.0.0.0:443: bind: address already in use`，按 [第 4 节：监听与订阅端口设置](script/reality-site-src/README.zh-CN.md#4-默认端口与面板衔接) 核对占用；Nginx 使用公网 TCP 443，VLESS 使用本机 1443，订阅通过“客户端 → 多域名”公布公网 443。
 
 ## 单独安装 OpenList Lite
 

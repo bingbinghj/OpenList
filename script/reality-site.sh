@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# 精简 OpenList / acme.sh / Nginx / S-UI 路由与自然月账单 / Debian 官方内核维护；MIT 许可证。
+# 精简 OpenList / acme.sh / Nginx / S-UI 路由与自然月账单 / Debian 内核及基础设置；MIT 许可证。
 # Python 引擎维护在 manager.py 中，generate.py 将其完整嵌入此启动模板。
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -Eeuo pipefail
 if [[ "${1:-}" == --version ]]; then
-    printf '%s\n' '1.4.0'
+    printf '%s\n' '1.5.0'
     exit 0
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。无参数进入持续菜单，输入 0 退出。动作：site/acme/nginx/status/ports/sui-route/sui-panel-off/sui-panel-on；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。无参数进入持续菜单，输入 0 退出。动作：site/acme/nginx/status/ports/sui-route/sui-panel-off/sui-panel-on；系统设置：hostname（可用 --hostname）/timezone-shanghai；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
         exit 0
     fi
 else
@@ -20,6 +20,14 @@ else
         kernel-check|kernel-upgrade|kernel-cleanup)
             # 内核检查不偷偷安装网站依赖；Debian 的 Python 3 必须已存在。
             command -v python3 >/dev/null || { echo '内核维护需要已安装的 Debian python3，请先核查原生依赖。' >&2; exit 1; }
+            ;;
+        hostname|timezone-shanghai)
+            # 独立基础设置只需要 Python 引擎，不因修改主机名/时区安装网站依赖。
+            if ! command -v python3 >/dev/null; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update
+                apt-get install -y --no-install-recommends python3
+            fi
             ;;
         *)
             if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v openssl >/dev/null || ! command -v ss >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
@@ -85,7 +93,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 # 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = '#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n"""S-UI 自然月账单重置助手（仅使用 Python 标准库）。\n\n本文件独立于安装器：安装器负责交互、systemd 和用户授权，本文件负责日期、\n官方 API 和持久化账本。它不调用 resetTraffic（该接口会重置全部用户），也\n不改订阅名称、额度、UUID、密码或面板的 subShowInfo 设置。\n\n官方 API 没有幂等键或比较后写入接口。因此不能保证网络故障下的 exactly-once。\n本助手在每次清零请求前先持久化 intent；出现超时、断线或崩溃时只回读核实，\n没有足够证据时停止该用户的自动写入，避免为了重试而再次清掉新周期流量。\n\n完整读取后保存也没有服务端 CAS：请勿与本任务同时手工编辑同一用户。助手\n保留读取时的无关字段，不能保证覆盖期间另一管理员刚提交的变更不会被覆盖。\n"""\n\nfrom __future__ import annotations\n\nimport argparse\nimport base64\nimport calendar\nimport copy\nimport hashlib\nimport http.client\nimport ipaddress\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport ssl\nimport stat\nimport subprocess\nimport sys\nimport tempfile\nimport time\nfrom dataclasses import dataclass\nfrom datetime import datetime, timezone\nfrom urllib.parse import urlencode, urlsplit\nfrom zoneinfo import ZoneInfo, ZoneInfoNotFoundError\n\ntry:\n    import fcntl\nexcept ImportError:  # Windows 只用于运行纯函数单元测试；正式执行仅支持 Linux。\n    fcntl = None\n\n\nVERSION = "1.0.0"\nSCHEMA = 1\nDEFAULT_CONFIG = "/etc/reality-site/s-ui-monthly.json"\nDEFAULT_TOKEN = "/etc/reality-site/s-ui-monthly.token"\nDEFAULT_STATE = "/var/lib/reality-site/s-ui-monthly-state.json"\nDEFAULT_LOCK = "/run/lock/reality-site-s-ui-monthly.lock"\nUTC = timezone.utc\nMAX_RESPONSE = 8 * 1024 * 1024\nMAX_COUNTER = (1 << 63) - 1\n\n# 按 id 查询才包含这些完整字段；无 id 的列表虽然也可能返回同名零值，\n# 但 config/links/inbounds 会缺失，绝不能把列表回写为完整用户。\nCLIENT_FIELDS = frozenset((\n    "id", "enable", "name", "config", "inbounds", "links", "volume", "expiry",\n    "up", "down", "desc", "group", "remark", "createdAt", "onlineAt",\n    "delayStart", "autoReset", "resetDays", "nextReset", "totalUp", "totalDown",\n))\nMANAGED_FIELDS = frozenset((\n    "enable", "expiry", "up", "down", "totalUp", "totalDown", "onlineAt",\n    "autoReset", "delayStart",\n))\nJSON_FIELDS = ("config", "inbounds", "links")\nLINK_TYPES = frozenset(("socks", "http", "mixed", "shadowsocks", "naive", "hysteria",\n                        "hysteria2", "anytls", "tuic", "vless", "trojan", "vmess"))\n\n\nclass MonthlyError(RuntimeError):\n    """可安全显示的错误；不包含 API 正文、Token 或完整用户配置。"""\n\n\nclass APIError(MonthlyError):\n    pass\n\n\ndef _integer(value, name, low=0, high=MAX_COUNTER):\n    # bool 是 int 的子类，必须显式排除，防止把 true 当作用户 ID 或时间戳。\n    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:\n        raise MonthlyError(f"{name} 必须是 {low}～{high} 之间的整数。")\n    return value\n\n\ndef _clock(value):\n    if not isinstance(value, str) or not re.fullmatch(r"\\d{2}:\\d{2}(?::\\d{2})?", value):\n        raise MonthlyError("账单时刻必须填写 HH:MM 或 HH:MM:SS。")\n    try:\n        return datetime.strptime(value, "%H:%M:%S" if len(value) == 8 else "%H:%M").time()\n    except ValueError:\n        raise MonthlyError("账单时刻超出有效范围。") from None\n\n\ndef _month(year, month, offset):\n    number = year * 12 + month - 1 + offset\n    shifted_year, shifted_month = divmod(number, 12)\n    if not 1 <= shifted_year <= 9999:\n        raise MonthlyError("账单日期超出 datetime 支持的年份范围。")\n    return shifted_year, shifted_month + 1\n\n\n@dataclass(frozen=True)\nclass Schedule:\n    """保留原始日号，而不是从上次的月底日期继续加 30 天或一个月。"""\n\n    first: datetime\n    day: int\n    clock: object\n    zone: ZoneInfo\n\n    def at(self, year, month):\n        day = min(self.day, calendar.monthrange(year, month)[1])\n        wall = datetime(year, month, day, self.clock.hour, self.clock.minute, self.clock.second)\n        local = wall.replace(tzinfo=self.zone, fold=0)\n        # ZoneInfo 不会主动报错：例如夏令时跳时中的 02:30 会被直接附上旧偏移。\n        # 用 UTC 往返检查拒绝不存在的本地时刻；重复时刻固定选 fold=0（首次）。\n        returned = local.astimezone(UTC).astimezone(self.zone)\n        if returned.replace(tzinfo=None) != wall:\n            raise MonthlyError("账单时刻落在夏令时不存在的时间中，请改用其他时刻或 UTC。")\n        return local\n\n    def next_after(self, boundary):\n        return self.at(*_month(boundary.year, boundary.month, 1))\n\n    def due(self, now):\n        if not isinstance(now, datetime) or now.tzinfo is None:\n            raise MonthlyError("now 必须是带时区的 datetime。")\n        instant = now.astimezone(UTC)\n        if instant < self.first.astimezone(UTC):\n            return None\n        local = instant.astimezone(self.zone)\n        candidate = self.at(local.year, local.month)\n        if candidate.astimezone(UTC) > instant:\n            candidate = self.at(*_month(local.year, local.month, -1))\n        # 停机跨过数个月时只处理最近边界一次，不连续清零每个错过的月份。\n        return candidate if candidate.astimezone(UTC) >= self.first.astimezone(UTC) else None\n\n\ndef schedule_from_config(config):\n    try:\n        zone = ZoneInfo(config["timezone"])\n    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):\n        raise MonthlyError("请填写有效的 IANA 时区，例如 Asia/Shanghai；系统需安装 tzdata。") from None\n    day = _integer(config.get("anchor_day"), "anchor_day", 1, 31)\n    clock = _clock(config.get("anchor_time"))\n    text = config.get("first_reset")\n    if not isinstance(text, str) or not re.fullmatch(\n            r"\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})?", text):\n        raise MonthlyError("首次重置日期必须填写 YYYY-MM-DDTHH:MM:SS（可带时区偏移）。")\n    try:\n        entered = datetime.fromisoformat(text)\n    except ValueError:\n        raise MonthlyError("首次重置日期无效。") from None\n    local = entered.replace(tzinfo=zone) if entered.tzinfo is None else entered.astimezone(zone)\n    schedule = Schedule(local, day, clock, zone)\n    expected = schedule.at(local.year, local.month)\n    if (local.replace(tzinfo=None) != expected.replace(tzinfo=None) or\n            local.astimezone(UTC) != expected.astimezone(UTC)):\n        raise MonthlyError("首次重置日期必须与原始账单日号、时刻和时区一致；短月采用月底。")\n    schedule = Schedule(expected, day, clock, zone)\n    # 在交互阶段就发现近期夏令时缺口，不等定时器到期后才报错。\n    for offset in range(1, 25):\n        schedule.at(*_month(local.year, local.month, offset))\n    return schedule\n\n\ndef _absolute(value, name):\n    if (not isinstance(value, str) or not value.startswith("/") or "\\x00" in value or\n            any(piece in (".", "..") for piece in value.split("/"))):\n        raise MonthlyError(f"{name} 必须是没有 . 或 .. 的 Linux 绝对路径。")\n    return value\n\n\ndef validate_endpoint(endpoint):\n    if not isinstance(endpoint, dict) or not {"scheme", "host", "port", "path", "connect"} <= endpoint.keys():\n        raise MonthlyError("endpoint 需要 scheme、host、port、path、connect 五个字段。")\n    result = copy.deepcopy(endpoint)\n    if result["scheme"] not in ("http", "https"):\n        raise MonthlyError("API 地址只支持 http 和 https。")\n    host = result["host"]\n    if (not isinstance(host, str) or not host or len(host) > 253 or\n            any(ord(c) < 33 or ord(c) > 126 for c in host) or any(c in host for c in "/\\\\?#@")):\n        raise MonthlyError("API Host 必须是有效域名或没有方括号的 IP。")\n    try:\n        result["host"] = str(ipaddress.ip_address(host))\n    except ValueError:\n        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host):\n            raise MonthlyError("API Host 格式无效。") from None\n        if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-")\n               for label in host.split(".")):\n            raise MonthlyError("API Host 的域名标签无效。")\n        result["host"] = host.lower()\n    result["port"] = _integer(result["port"], "API 端口", 1, 65535)\n    path = result["path"]\n    if (not isinstance(path, str) or not path.startswith("/") or not path.endswith("/") or\n            any(ord(c) < 33 or ord(c) > 126 for c in path) or any(c in path for c in "\\\\?#")):\n        raise MonthlyError("API 面板路径需要保留两端斜杠，且不能包含空格、查询或片段。")\n    try:\n        connect = ipaddress.ip_address(result["connect"])\n    except (ValueError, TypeError):\n        raise MonthlyError("API 实际连接地址必须是本机 IP，不能用 DNS 主机名。") from None\n    if connect.is_unspecified or connect.is_multicast or "%" in str(connect):\n        raise MonthlyError("API 实际连接地址不能是通配、组播或带 scope 的地址。")\n    result["connect"] = str(connect)\n    if result.get("ca_file"):\n        result["ca_file"] = _absolute(result["ca_file"], "CA 文件")\n    if result.get("insecure"):\n        raise MonthlyError("无人值守月度任务不支持关闭 HTTPS 证书验证。")\n    return result\n\n\ndef validate_config(config):\n    """返回新字典，不修改调用者的输入；配置只记录令牌文件路径。"""\n    if not isinstance(config, dict):\n        raise MonthlyError("月度配置必须是 JSON 对象。")\n    result = copy.deepcopy(config)\n    if any(key in result for key in ("token", "api_token", "password")):\n        raise MonthlyError("不要把 API 令牌写入 JSON；请使用独立的 root 0600 令牌文件。")\n    if result.get("schema", SCHEMA) != SCHEMA:\n        raise MonthlyError("月度配置版本不兼容。")\n    result["schema"] = SCHEMA\n    result["endpoint"] = validate_endpoint(result.get("endpoint"))\n    service = result.get("service", "s-ui.service")\n    if not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9_@][A-Za-z0-9_.:@-]*\\.service", service):\n        raise MonthlyError("service 需要填写单个完整 systemd 服务名。")\n    result["service"] = service\n    ids = result.get("client_ids")\n    if not isinstance(ids, list) or not ids or len(ids) > 1000:\n        raise MonthlyError("client_ids 需要包含 1～1000 个明确选中的用户 ID。")\n    checked = [_integer(value, "用户 ID", 1, (1 << 32) - 1) for value in ids]\n    if len(set(checked)) != len(checked):\n        raise MonthlyError("client_ids 不能重复。")\n    result["client_ids"] = sorted(checked)\n    if not isinstance(result.get("reenable_disabled", False), bool):\n        raise MonthlyError("reenable_disabled 必须是 true 或 false。")\n    result["reenable_disabled"] = result.get("reenable_disabled", False)\n    for name, fallback in (("token_file", DEFAULT_TOKEN), ("state_file", DEFAULT_STATE),\n                           ("lock_file", DEFAULT_LOCK)):\n        result[name] = _absolute(result.get(name, fallback), name)\n    if len({result[name] for name in ("token_file", "state_file", "lock_file")}) != 3:\n        raise MonthlyError("令牌、状态和锁文件必须分别使用不同路径。")\n    schedule = schedule_from_config(result)\n    result["anchor_time"] = schedule.clock.strftime("%H:%M:%S")\n    result["first_reset"] = schedule.first.replace(tzinfo=None).isoformat(timespec="seconds")\n    return result\n\n\ndef _canonical(value):\n    # RawMessage 在不同版本可能是 JSON 值或 JSON 字符串；比较语义，忽略排版。\n    if isinstance(value, str):\n        try:\n            return json.loads(value)\n        except ValueError:\n            return value\n    return value\n\n\ndef _fingerprint(value):\n    serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)\n    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()\n\n\ndef _plan_hash(config):\n    # 状态不能无提示地移交给另一个服务/面板，或沿用在不同账单周期上。\n    keys = ("service", "endpoint", "first_reset", "anchor_day", "anchor_time", "timezone",\n            "client_ids", "reenable_disabled")\n    return _fingerprint({key: config[key] for key in keys})\n\n\ndef validate_client(client, expected_id):\n    if not isinstance(client, dict) or not CLIENT_FIELDS <= client.keys():\n        raise MonthlyError("按 ID 读取的完整用户字段不齐全；已停止回写。")\n    if _integer(client["id"], "响应用户 ID", 1, (1 << 32) - 1) != expected_id:\n        raise MonthlyError("API 返回的用户 ID 与请求不一致。")\n    for key in ("enable", "autoReset", "delayStart"):\n        if not isinstance(client[key], bool):\n            raise MonthlyError(f"用户 {expected_id} 的 {key} 字段类型不兼容。")\n    for key in ("up", "down", "totalUp", "totalDown", "volume", "expiry", "createdAt",\n                "onlineAt", "resetDays", "nextReset"):\n        _integer(client[key], f"用户 {expected_id} 的 {key}")\n    for key in ("name", "desc", "group", "remark"):\n        if not isinstance(client[key], str) or (key == "name" and not client[key].strip()):\n            raise MonthlyError(f"用户 {expected_id} 的 {key} 字段类型不兼容。")\n    if not isinstance(_canonical(client["config"]), dict):\n        raise MonthlyError("完整用户缺少协议 config；禁止用精简列表回写。")\n    if not all(isinstance(_canonical(client[key]), list) for key in ("inbounds", "links")):\n        raise MonthlyError("完整用户缺少 inbounds/links；已停止回写。")\n    if any(client["total" + key.capitalize()] + client[key] > MAX_COUNTER for key in ("up", "down")):\n        raise MonthlyError("用户累计计数即将超出服务端整数范围，请先人工核查。")\n    return copy.deepcopy(client)\n\n\ndef _get_client(api, client_id):\n    clients = api.clients(client_id)\n    if not isinstance(clients, list) or len(clients) != 1:\n        raise MonthlyError(f"无法唯一读取用户 {client_id}；用户可能已删除。")\n    return validate_client(clients[0], client_id)\n\n\ndef _static_hash(client):\n    kept = {key: (_canonical(value) if key in JSON_FIELDS else value)\n            for key, value in client.items() if key not in MANAGED_FIELDS}\n    return _fingerprint(kept)\n\n\ndef _check_global(api):\n    settings = api.settings()\n    if not isinstance(settings, dict) or not isinstance(settings.get("globalReset"), str):\n        raise MonthlyError("settings 未提供可核实的 globalReset 字段，当前版本不兼容。")\n    value = settings["globalReset"].strip()\n    if value not in ("", "off"):\n        # 不在此处关闭全局任务：那会影响未选中的用户，须交由交互安装器确认。\n        raise MonthlyError("S-UI 已配置重置全部流量的 globalReset；请先明确处理全局任务与本计划的冲突。")\n\n\ndef _host_key(value):\n    if not isinstance(value, str) or not value:\n        raise MonthlyError("节点链接缺少可核实的服务器 Host。")\n    value = value.strip().strip("[]")\n    try:\n        return str(ipaddress.ip_address(value))\n    except ValueError:\n        return value.lower().rstrip(".")\n\n\ndef _link_host(uri):\n    """只解析现有 URI 的服务器，不输出 UUID/密码；不自行重新生成节点。"""\n    if not isinstance(uri, str):\n        raise MonthlyError("现有 local 链接的 URI 字段不兼容。")\n    try:\n        parsed = urlsplit(uri)\n        if parsed.scheme == "vmess":\n            encoded = uri.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0]\n            decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_").decode("utf-8")\n            return _host_key(json.loads(decoded)["add"])\n        if parsed.scheme == "ss" and "@" not in parsed.netloc:\n            # SIP002 通常将 userinfo 编码；旧格式可能把 userinfo@host:port 全部编码。\n            encoded = uri.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0].rstrip("/")\n            decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_").decode("utf-8")\n            parsed = urlsplit("ss://" + decoded)\n        return _host_key(parsed.hostname)\n    except (ValueError, KeyError, TypeError, UnicodeError):\n        raise MonthlyError("不能解析现有 local 链接的服务器；为避免重建错误，已停止月度写入。") from None\n\n\ndef _check_link_rebuild(config, api, before):\n    """任何写入都可能让官方 editbulk 重建 local links，必须在 POST 前核实 Host。\n\n    空 Addrs 时官方 LinkGenerator 使用 HTTP 请求 Host。API 可以连接 loopback，\n    但 Host 必须与该入站现有 local URI 的服务器一致；有显式 Addrs 时使用\n    入站自己的 server，不依赖面板 Host。无法核实的情形直接停止，不在写后\n    才发现节点已变成 127.0.0.1。即使不选择重新启用，原生到期/流量 Job 也\n    可能在 GET→POST 间修改 DB.enable，因此所有提交都执行这个保守前检。\n    """\n    ids = _canonical(before["inbounds"])\n    ids = [_integer(value, "入站 ID", 1, (1 << 32) - 1) for value in ids]\n    if not ids:\n        return  # 没有入站并集时，官方 editbulk 不调用链接重建函数。\n    if not callable(getattr(api, "inbounds", None)):\n        raise MonthlyError("月度写入需要按 ID 核实完整入站 Addrs；API 适配器缺少 inbounds(id)。")\n    links = _canonical(before["links"])\n    for inbound_id in ids:\n        found = api.inbounds(inbound_id)\n        if (not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict) or\n                found[0].get("id") != inbound_id or "addrs" not in found[0]):\n            raise MonthlyError("无法唯一读取完整入站及 Addrs，已停止月度写入。")\n        inbound = found[0]\n        if inbound.get("type") not in LINK_TYPES:\n            continue\n        addrs = _canonical(inbound["addrs"])\n        if addrs is None:\n            addrs = []  # 官方 json.Unmarshal(null) 得到空切片，随后回退到请求 Host。\n        if not isinstance(addrs, list):\n            raise MonthlyError("入站 Addrs 格式不兼容，已停止月度写入。")\n        tagged = [item for item in links if isinstance(item, dict) and item.get("type") == "local" and\n                  item.get("remark") == inbound.get("tag")]\n        if not tagged:\n            raise MonthlyError("入站没有可核实的现有 local 链接，已停止月度写入。")\n        current_hosts = {_link_host(item.get("uri")) for item in tagged}\n        if addrs:\n            if any(not isinstance(item, dict) or not isinstance(item.get("server"), str) or not item["server"]\n                   for item in addrs):\n                raise MonthlyError("入站显式 Addrs 缺少服务器，已停止月度写入。")\n            if current_hosts != {_host_key(item["server"]) for item in addrs}:\n                raise MonthlyError("入站显式 Addrs 与现有 local 节点服务器不同；已在清零前停止，请先核实入站与订阅。")\n            continue\n        if current_hosts != {_host_key(config["endpoint"]["host"])}:\n            raise MonthlyError("空 Addrs 入站的现有节点服务器与 API Host 不同；请保留原公网 Host 或设置显式 Addrs，再启用月度恢复。")\n\n\ndef preflight_selected(config, api):\n    """只读核实所选用户、全局冲突及任何提交所需的 Host/Addrs。\n\n    不要求首次边界仍在未来，适用于重复配置和已核实的同服务 endpoint 重绑定。\n    返回完整对象仅供安装器内存使用，不能把这些含 UUID/密码的对象写入日志。\n    """\n    checked = validate_config(config)\n    _check_global(api)\n    selected = [_get_client(api, client_id) for client_id in checked["client_ids"]]\n    for before in selected:\n        _check_link_rebuild(checked, api, before)\n    return selected\n\n\ndef prepare_selected(config, api, now=None):\n    """只关闭所选用户的原生开关；不提前清零、延期或修改额度。\n\n    官方 v1.6.10 的保存逻辑：up/down 同时为零表示清零，任一个非零则从\n    数据库保留当前计数。使用 up=1/down=0 哨兵，避免“读取时为零、提交前\n    已产生新流量”的竞争条件。此约定只在已核对的完整 API 模型上使用。\n    """\n    config = validate_config(config)\n    schedule = schedule_from_config(config)\n    current = now or datetime.now(UTC)\n    if not isinstance(current, datetime) or current.tzinfo is None:\n        raise MonthlyError("now 必须带时区。")\n    if schedule.first.astimezone(UTC) <= current.astimezone(UTC):\n        raise MonthlyError("交互配置的首次重置时间需要晚于当前时间；不能在安装时追溯清零。")\n    # 先核实全部所选 ID，避免后面的用户不存在时已经改变前面的开关。\n    selected = preflight_selected(config, api)\n    result = {"selected": [], "changed": [], "first_reset": schedule.first.isoformat(),\n              "next_expiry": schedule.next_after(schedule.first).isoformat()}\n    for before in selected:\n        client_id = before["id"]\n        if before["autoReset"] or before["delayStart"]:\n            desired = copy.deepcopy(before)\n            desired.update(autoReset=False, delayStart=False, up=1, down=0)\n            api.save_client(desired)\n            after = _get_client(api, client_id)\n            if (after["autoReset"] or after["delayStart"] or after["expiry"] != before["expiry"] or\n                    after["enable"] != before["enable"] or _static_hash(after) != _static_hash(before) or\n                    after["totalUp"] != before["totalUp"] or after["totalDown"] != before["totalDown"] or\n                    after["up"] < before["up"] or after["down"] < before["down"]):\n                raise MonthlyError(f"用户 {client_id} 的原生开关修改未通过完整复核；请人工核查。")\n            result["changed"].append(client_id)\n        else:\n            after = before\n        result["selected"].append({"id": client_id, "name": after["name"],\n                                   "current_expiry": after["expiry"], "volume": after["volume"],\n                                   "enable": after["enable"], "autoReset": after["autoReset"],\n                                   "delayStart": after["delayStart"]})\n    return result\n\n\ndef initial_state(config):\n    config = validate_config(config)\n    return {"schema": SCHEMA, "owner": "reality-site-monthly", "plan_hash": _plan_hash(config),\n            "clients": {}}\n\n\ndef rebind_endpoint(config, state, new_endpoint):\n    """传输变化时保留完成/未决账本，仅重绑定 endpoint 与计划指纹。\n\n    安装器必须先核实新旧地址属于同一个已运行的 systemd 服务及数据库，并持有\n    与 helper 相同的月度锁，再同步原子保存配置和状态。本函数不联网、不改\n    用户、不清空账本；若两文件之间断电，指纹不匹配会阻止任务写 API。\n    """\n    checked = validate_config(config)\n    _state_check(checked, state)\n    updated = copy.deepcopy(checked)\n    updated["endpoint"] = validate_endpoint(new_endpoint)\n    updated = validate_config(updated)\n    state["plan_hash"] = _plan_hash(updated)\n    return updated\n\n\ndef _state_check(config, state):\n    if not isinstance(state, dict):\n        raise MonthlyError("月度状态必须是 JSON 对象。")\n    if not state:\n        state.update(initial_state(config))\n    if (state.get("schema") != SCHEMA or state.get("owner") != "reality-site-monthly" or\n            state.get("plan_hash") != _plan_hash(config) or not isinstance(state.get("clients"), dict)):\n        raise MonthlyError("状态属于其他服务或账单计划；请在交互安装器中核实后重新建立计划。")\n    for key, entry in state["clients"].items():\n        if (key not in {str(value) for value in config["client_ids"]} or not isinstance(entry, dict) or\n                entry.get("status") not in ("complete", "pending", "uncertain", "committed_unconfirmed") or\n                not isinstance(entry.get("before"), dict) or\n                not isinstance(entry.get("static_hash"), str) or\n                not re.fullmatch(r"[a-f0-9]{64}", entry["static_hash"])):\n            raise MonthlyError("月度账本格式损坏；禁止清空账本后自动重试清零。")\n        _integer(entry.get("due_epoch"), "账本 due_epoch")\n        _integer(entry.get("target_expiry"), "账本 target_expiry")\n        if not isinstance(entry.get("period"), str) or not isinstance(entry.get("expected_enable"), bool):\n            raise MonthlyError("月度账本字段不兼容。")\n        for field in ("expiry", "up", "down", "totalUp", "totalDown"):\n            _integer(entry["before"].get(field), "账本 " + field)\n        if not isinstance(entry["before"].get("enable"), bool):\n            raise MonthlyError("月度账本 enable 字段不兼容。")\n\n\ndef _persist(state, callback):\n    if callback is not None:\n        # 回调必须同步原子写入并 fsync。失败直接上抛，禁止继续发送写 API。\n        callback(copy.deepcopy(state))\n\n\ndef _intent(before, due, target, config):\n    return {"status": "pending", "period": due.isoformat(), "due_epoch": int(due.timestamp()),\n            "target_expiry": int(target.timestamp()), "expected_enable":\n                True if config["reenable_disabled"] else before["enable"],\n            "static_hash": _static_hash(before),\n            "before": {key: before[key] for key in\n                       ("expiry", "up", "down", "totalUp", "totalDown", "enable")}}\n\n\ndef _observed_commit(client, intent, acknowledged=False):\n    before = intent["before"]\n    if (client["expiry"] != intent["target_expiry"] or client["autoReset"] or client["delayStart"] or\n            client["enable"] != intent["expected_enable"] or _static_hash(client) != intent["static_hash"]):\n        return False\n    # 实时统计会在重置后很快再产生非零 up/down，不能要求回读永远等于 0。\n    # 累计计数至少包含重置前已观测的流量，才有清零曾执行的证据。\n    if any(client["total" + key.capitalize()] < before["total" + key.capitalize()] + before[key]\n           for key in ("up", "down")):\n        return False\n    observable = (before["expiry"] != intent["target_expiry"] or\n                  before["enable"] != intent["expected_enable"] or before["up"] > 0 or before["down"] > 0)\n    # 请求已获确认且原本没有流量、回读也没有流量：期望结果已满足。\n    # 无响应且所有字段原本就匹配时无法判定，必须保守停下，不能盲目重发。\n    return observable or (acknowledged and client["up"] == 0 and client["down"] == 0)\n\n\ndef run_due(config, api, state, now=None, persist=None):\n    """执行最近到期的月度边界，只操作指定用户。\n\n    state 原地更新；返回值包括同一 state。纯函数测试可不提供 persist；\n    正式调用必须提供持久化回调，或直接使用本文件的 CLI（已带锁和 fsync）。\n    API 应实现 settings()、clients(id)、save_client(完整对象) 三个方法。\n    """\n    config = validate_config(config)\n    _state_check(config, state)\n    schedule = schedule_from_config(config)\n    due = schedule.due(now or datetime.now(UTC))\n    result = {"due": due.isoformat() if due else None, "changed": [], "verified": [],\n              "skipped": [], "errors": [], "state": state}\n    if due is None:\n        return result\n    _check_global(api)\n    target = schedule.next_after(due)\n    entries = state["clients"]\n    for client_id in config["client_ids"]:\n        key = str(client_id)\n        previous = entries.get(key)\n        if previous and previous.get("status") in ("pending", "uncertain", "committed_unconfirmed"):\n            try:\n                current = _get_client(api, client_id)\n                observed = _observed_commit(current, previous, previous.get("acknowledged", False))\n            except (MonthlyError, OSError, ValueError, TypeError, KeyError):\n                observed = False\n            if observed and previous.get("acknowledged") is True:\n                # 已持久化 API 成功确认，先前只是回读失败；现在复核通过即可完成。\n                previous.update(status="complete", observed=True)\n                result["verified"].append(client_id)\n                _persist(state, persist)\n                if previous["due_epoch"] >= int(due.timestamp()):\n                    result["skipped"].append(client_id)\n                    continue\n                # 上次已确认的请求属于更早月份；继续处理当前最近周期一次。\n            elif observed:\n                # 崩溃可能发生在收到成功响应、尚未记账时。只能证明数据库已写入，\n                # 无法证明核心已应用，因此仍留待管理员核查，不自动再清零。\n                previous.update(status="committed_unconfirmed", observed=True)\n                result["verified"].append(client_id)\n                _persist(state, persist)\n                result["errors"].append({"id": client_id, "code": "manual_review",\n                                         "message": "先前清零请求仅确认数据库提交；已阻止重复清零，请核查核心。"})\n                continue\n            else:\n                previous.update(status="uncertain", observed=False)\n                _persist(state, persist)\n                result["errors"].append({"id": client_id, "code": "manual_review",\n                                         "message": "先前清零请求结果未完全确认；仅回读，已阻止重复清零，请核查数据库与核心。"})\n                continue\n        if previous and previous.get("status") == "complete":\n            if previous.get("due_epoch", -1) >= int(due.timestamp()):\n                result["skipped"].append(client_id)\n                continue\n        elif previous:\n            result["errors"].append({"id": client_id, "code": "invalid_journal",\n                                     "message": "用户账本状态无效；已停止自动写入。"})\n            continue\n        try:\n            before = _get_client(api, client_id)\n            if before["autoReset"] or before["delayStart"]:\n                raise MonthlyError("原生 autoReset/delayStart 已重新开启，请先处理冲突。")\n            if before["expiry"] > int(target.timestamp()):\n                raise MonthlyError("已有到期时间晚于目标下月边界；已阻止缩短到期时间及清零，请核实计划。")\n            _check_link_rebuild(config, api, before)\n        except (MonthlyError, OSError, ValueError, TypeError) as error:\n            result["errors"].append({"id": client_id, "code": "preflight",\n                                     "message": str(error) if isinstance(error, MonthlyError) else "读取完整用户失败；尚未发送清零请求。"})\n            continue\n        intent = _intent(before, due, target, config)\n        entries[key] = intent\n        _persist(state, persist)  # 必须位于 POST 前；崩溃恢复才知道有一个未决请求。\n        desired = copy.deepcopy(before)\n        desired.update(up=0, down=0, expiry=int(target.timestamp()), autoReset=False,\n                       delayStart=False, enable=intent["expected_enable"])\n        acknowledged = False\n        try:\n            api.save_client(desired)\n            acknowledged = True\n        except Exception:\n            # 失败响应也可能发生在数据库提交之后。不要把它当作可安全重试的证据。\n            pass\n        intent["acknowledged"] = acknowledged\n        try:\n            after = _get_client(api, client_id)\n            observed = _observed_commit(after, intent, acknowledged)\n        except (MonthlyError, OSError, ValueError, TypeError):\n            observed = False\n        if observed and acknowledged:\n            intent.update(status="complete", observed=True)\n            result["changed"].append(client_id)\n            result["verified"].append(client_id)\n        else:\n            intent.update(status="committed_unconfirmed" if observed else "uncertain", observed=observed)\n            result["errors"].append({"id": client_id, "code": "manual_review",\n                                     "message": "清零请求结果未完全确认；已记账并停止该用户的重复写入，请核查数据库与核心。"})\n            if observed:\n                result["verified"].append(client_id)\n        _persist(state, persist)\n    return result\n\n\ndef acknowledge_client(config, state, api, client_id):\n    """管理员已核查核心后，解除一个已观察到提交的未决账本；本函数不清零。"""\n    config = validate_config(config)\n    _state_check(config, state)\n    if client_id not in config["client_ids"]:\n        raise MonthlyError("该用户未在当前月度计划中。")\n    entry = state["clients"].get(str(client_id))\n    if not entry or entry.get("status") not in ("pending", "uncertain", "committed_unconfirmed"):\n        raise MonthlyError("该用户没有待确认的请求。")\n    if not _observed_commit(_get_client(api, client_id), entry, acknowledged=True):\n        raise MonthlyError("未观察到原请求完整提交；不能把它标记为完成。请先人工处理，不要直接再次清零。")\n    entry.update(status="complete", observed=True, acknowledged=True, manually_confirmed=True)\n    return state\n\n\ndef _local_connect(address):\n    ip = ipaddress.ip_address(address)\n    if ip.is_loopback:\n        return\n    try:\n        command = subprocess.run(["ip", "-j", "address", "show"], check=True, capture_output=True,\n                                 text=True, timeout=5)\n        local = {str(ipaddress.ip_address(item["local"])) for link in json.loads(command.stdout)\n                 for item in link.get("addr_info", []) if "local" in item}\n    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):\n        raise MonthlyError("无法核实 API 实际连接 IP 是否属于本机；需要 iproute2。") from None\n    if str(ip) not in local:\n        raise MonthlyError("月度 API 只能连接 loopback 或已核实属于本机的地址，不能发送令牌到远端。")\n\n\nclass API:\n    """连接本机 IP，同时保留原 Host、TLS SNI 和完整面板路径。"""\n\n    def __init__(self, endpoint, token, *, ca_file=None):\n        self.endpoint = validate_endpoint(endpoint)\n        _local_connect(self.endpoint["connect"])\n        if not isinstance(token, str) or not token or len(token) > 4096 or any(not 33 <= ord(c) <= 126 for c in token):\n            raise MonthlyError("API 令牌为空或包含不允许的字符。")\n        self._token = token\n        self._ca_file = ca_file or endpoint.get("ca_file")\n\n    def request(self, name, form=None):\n        endpoint = self.endpoint\n        host = "[" + endpoint["host"] + "]" if ":" in endpoint["host"] else endpoint["host"]\n        connection = http.client.HTTPConnection(endpoint["connect"], endpoint["port"], timeout=15)\n        try:\n            connection.connect()\n            if endpoint["scheme"] == "https":\n                context = ssl.create_default_context(cafile=self._ca_file)\n                connection.sock = context.wrap_socket(connection.sock, server_hostname=endpoint["host"])\n            headers = {"Host": host + ":" + str(endpoint["port"]), "Token": self._token}\n            body = None\n            if form is not None:\n                body = urlencode(form).encode("utf-8")\n                headers["Content-Type"] = "application/x-www-form-urlencoded"\n            connection.request("POST" if form is not None else "GET",\n                               endpoint["path"] + "apiv2/" + name, body, headers)\n            response = connection.getresponse()\n            raw = response.read(MAX_RESPONSE + 1)\n            if response.status != 200 or len(raw) > MAX_RESPONSE:\n                raise APIError("S-UI API 状态码或响应长度异常；请核实地址、路径与令牌。")\n            payload = json.loads(raw)\n            if not isinstance(payload, dict) or payload.get("success") is not True:\n                raise APIError("S-UI API 未确认成功；未输出正文或令牌。")\n            return payload.get("obj")\n        except (OSError, ValueError, http.client.HTTPException):\n            raise APIError("S-UI API 请求、TLS 校验或 JSON 解析失败；未输出正文或令牌。") from None\n        finally:\n            connection.close()\n\n    def settings(self):\n        settings = self.request("settings")\n        if not isinstance(settings, dict) or not all(isinstance(k, str) and isinstance(v, str)\n                                                   for k, v in settings.items()):\n            raise APIError("S-UI settings 响应格式不兼容。")\n        return settings\n\n    def clients(self, client_id=None):\n        name = "clients"\n        if client_id is not None:\n            name += "?id=" + str(_integer(client_id, "用户 ID", 1, (1 << 32) - 1))\n        result = self.request(name)\n        if not isinstance(result, dict) or not isinstance(result.get("clients"), list):\n            raise APIError("S-UI clients 响应格式不兼容。")\n        return result["clients"]\n\n    def inbounds(self, inbound_id):\n        name = "inbounds?id=" + str(_integer(inbound_id, "入站 ID", 1, (1 << 32) - 1))\n        result = self.request(name)\n        if not isinstance(result, dict) or not isinstance(result.get("inbounds"), list):\n            raise APIError("S-UI inbounds 响应格式不兼容。")\n        return result["inbounds"]\n\n    def save_client(self, client):\n        # edit 无条件重建 local links，空 Addrs 会使用请求 Host 改写 server。\n        # 单元素 editbulk 在 enable/inbounds 不变时从数据库保留 Config/Links；\n        # 原生 Job 可能并发改变 enable，所以任何提交都须执行 _check_link_rebuild 前检。\n        self.request("save", {"object": "clients", "action": "editbulk",\n                              "data": json.dumps([client], ensure_ascii=False, allow_nan=False)})\n\n\ndef require_linux_root():\n    if sys.platform != "linux" or not hasattr(os, "geteuid") or os.geteuid() != 0 or fcntl is None:\n        raise MonthlyError("正式运行需要 Linux root；Windows 仅用于运行纯函数测试。")\n\n\ndef _check_ancestors(path):\n    for parent in reversed(path.parents):\n        if parent.is_symlink():\n            raise MonthlyError("私有文件路径不能经过符号链接。")\n        if not parent.is_dir():\n            raise MonthlyError("私有文件的父目录不存在；请先用安装器创建目录。")\n\n\ndef _check_private_fd(fd):\n    metadata = os.fstat(fd)\n    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or\n            stat.S_IMODE(metadata.st_mode) & 0o077 or metadata.st_nlink != 1):\n        raise MonthlyError("私有文件需要是 root 所有、0600 或更严格的单链接普通文件。")\n\n\ndef read_private(path, limit=MAX_RESPONSE):\n    require_linux_root()\n    path = Path(path)\n    _check_ancestors(path)\n    try:\n        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n    except OSError:\n        raise MonthlyError("无法安全读取私有文件；请核实路径、所有者和权限。") from None\n    try:\n        _check_private_fd(fd)\n        with os.fdopen(fd, "rb", closefd=False) as handle:\n            result = handle.read(limit + 1)\n        if len(result) > limit:\n            raise MonthlyError("私有文件超过允许长度。")\n        return result.decode("utf-8")\n    except UnicodeError:\n        raise MonthlyError("私有文件必须使用 UTF-8 编码。") from None\n    finally:\n        os.close(fd)\n\n\ndef write_private_json(path, value):\n    """原子替换、fsync 文件与目录；权限不依赖调用者当前 umask。"""\n    require_linux_root()\n    path = Path(path)\n    _check_ancestors(path)\n    parent = path.parent.stat()\n    if parent.st_uid != 0 or stat.S_IMODE(parent.st_mode) & 0o022:\n        raise MonthlyError("状态目录需要 root 所有，且不能允许其他用户写入。")\n    if path.is_symlink():\n        raise MonthlyError("禁止替换符号链接状态文件。")\n    if path.exists():\n        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n        try:\n            _check_private_fd(fd)\n        finally:\n            os.close(fd)\n    data = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n").encode("utf-8")\n    fd, temporary = tempfile.mkstemp(prefix=".s-ui-monthly-", dir=path.parent)\n    try:\n        os.fchmod(fd, 0o600)\n        with os.fdopen(fd, "wb") as handle:\n            handle.write(data)\n            handle.flush()\n            os.fsync(handle.fileno())\n        os.replace(temporary, path)\n        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)\n        try:\n            os.fsync(directory)\n        finally:\n            os.close(directory)\n    finally:\n        if os.path.exists(temporary):\n            os.unlink(temporary)\n\n\ndef _load_state(config):\n    path = Path(config["state_file"])\n    if not path.exists() and not path.is_symlink():\n        # 安装器会显式建立新计划账本。已运行计划若丢失账本，自动重建会让同一\n        # 周期再清零，因此 CLI 只能失败；纯函数 initial_state 仅用于明确新建。\n        raise MonthlyError("月度账本缺失；已停止全部 API 操作，请核查备份，不能自动重建后重试清零。")\n    try:\n        state = json.loads(read_private(path, 1024 * 1024))\n    except ValueError:\n        raise MonthlyError("月度状态 JSON 损坏；禁止清空账本后自动重试清零。") from None\n    if not isinstance(state, dict) or not state:\n        # _state_check 为纯函数测试允许 {} 明确新建，但正式 CLI 不得用这个捷径：\n        # 被误截断成 {} 的旧账本与明确新计划无法区分，必须保守停止。\n        raise MonthlyError("月度账本为空或不完整；已停止全部 API 操作，不能自动重建后重试清零。")\n    _state_check(config, state)\n    return state\n\n\ndef _acquire_lock(fd, seconds):\n    """默认非阻塞；定时器可明确选择最多 60 秒的有界等待，不轮询 API。"""\n    seconds = _integer(seconds, "--wait-lock", 0, 60)\n    deadline = time.monotonic() + seconds\n    while True:\n        try:\n            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n            return True\n        except BlockingIOError:\n            if seconds == 0:\n                return False\n            remaining = deadline - time.monotonic()\n            if remaining <= 0:\n                raise MonthlyError("等待月度锁超时；本次未发送任何 API 请求，请在安装器释放锁后重新补查。")\n            time.sleep(min(0.1, remaining))\n            if time.monotonic() >= deadline:\n                raise MonthlyError("等待月度锁超时；本次未发送任何 API 请求，请在安装器释放锁后重新补查。")\n\n\ndef main(argv=None):\n    parser = argparse.ArgumentParser(description="S-UI 自然月账单重置；仅操作配置中的用户。")\n    parser.add_argument("--config", default=DEFAULT_CONFIG)\n    parser.add_argument("--status", action="store_true", help="只显示日期与安全摘要，不调用 API")\n    parser.add_argument("--wait-lock", type=int, default=0,\n                        help="定时器专用锁等待秒数，0 默认非阻塞，范围 0～60；不轮询 API")\n    parser.add_argument("--acknowledge-client", type=int, help="人工核查后确认一个已观察到提交的用户")\n    parser.add_argument("--confirm-core-applied", action="store_true", help="确认已人工检查数据库及核心")\n    args = parser.parse_args(argv)\n    lock = None\n    try:\n        _integer(args.wait_lock, "--wait-lock", 0, 60)\n        require_linux_root()\n        config = validate_config(json.loads(read_private(args.config, 1024 * 1024)))\n        original_lock_file = config["lock_file"]\n        lock_path = Path(config["lock_file"])\n        _check_ancestors(lock_path)\n        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)\n        _check_private_fd(lock)\n        if not _acquire_lock(lock, args.wait_lock):\n            print("已有月度任务运行，本次未发送任何请求。")\n            return 0\n        # 等待期间安装器可能已原子替换 endpoint、Token 路径和计划。拿到锁后\n        # 重新读取全部配置，避免请求旧面板；锁路径变化则不能继续沿用旧锁。\n        config = validate_config(json.loads(read_private(args.config, 1024 * 1024)))\n        if config["lock_file"] != original_lock_file:\n            raise MonthlyError("等待期间月度锁路径已改变；未发送 API 请求，请使用新配置重新运行。")\n        state = _load_state(config)\n        schedule = schedule_from_config(config)\n        due = schedule.due(datetime.now(UTC))\n        if args.status:\n            print(json.dumps({"service": config["service"], "first_reset": schedule.first.isoformat(),\n                              "anchor_day": schedule.day, "timezone": config["timezone"],\n                              "due": due.isoformat() if due else None,\n                              "clients": {key: {field: entry.get(field) for field in\n                                               ("status", "period", "target_expiry", "observed")}\n                                          for key, entry in state["clients"].items()}},\n                             ensure_ascii=False, indent=2))\n            return 0\n        if args.acknowledge_client is not None and not args.confirm_core_applied:\n            raise MonthlyError("确认未决请求需要同时指定 --confirm-core-applied，表示已人工核查核心。")\n        if args.confirm_core_applied and args.acknowledge_client is None:\n            raise MonthlyError("--confirm-core-applied 需要同时指定 --acknowledge-client ID。")\n        token = read_private(config["token_file"], 8192).strip()\n        api = API(config["endpoint"], token)\n        if args.acknowledge_client is not None:\n            acknowledge_client(config, state, api, args.acknowledge_client)\n            write_private_json(config["state_file"], state)\n            print(f"已记录用户 {args.acknowledge_client} 的人工核查结果；没有再次清零。")\n            return 0\n        result = run_due(config, api, state, persist=lambda value: write_private_json(config["state_file"], value))\n        print(json.dumps({key: result[key] for key in ("due", "changed", "verified", "skipped", "errors")},\n                         ensure_ascii=False))\n        return 1 if result["errors"] else 0\n    except (MonthlyError, OSError, ValueError) as error:\n        # 标准库/网络原始异常可能含路径、请求正文；仅 MonthlyError 可直接显示。\n        message = str(error) if isinstance(error, MonthlyError) else "配置或私有文件操作失败；未输出令牌或 API 正文。"\n        print("错误：" + message, file=sys.stderr)\n        return 1\n    finally:\n        if lock is not None:\n            os.close(lock)\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n'
@@ -464,6 +472,179 @@ class Snapshot:
                 write(path, Path(entry["backup"]).read_bytes(), entry["mode"])
                 if hasattr(os, "chown"):
                     os.chown(path, entry["uid"], entry["gid"])
+
+
+def system_hostname(value):
+    """按 Linux/systemd 的 64 字节限制验证静态主机名，不套用 DNS 的 253 字节上限。"""
+    # 先检查原始输入，不能让 Unicode 大小写折叠把非 ASCII 字符变成合法名称。
+    # 交互 ask 已整理首尾空白；命令行显式参数则严格按用户提供的名称验证。
+    if not isinstance(value, str) or not value.isascii():
+        raise ValueError("主机名只能使用 ASCII 字母、数字、横杠和点。")
+    value = value.lower()
+    labels = value.split(".")
+    if (not value or len(value) > 64 or not value.isascii() or
+            any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in labels)):
+        raise ValueError("主机名需为 1–64 个 ASCII 字符；各段使用字母、数字或横杠，不能以横杠开头或结尾。")
+    return value
+
+
+def hostname_hosts(content, name):
+    """只补新名称的回环映射；保留旧主机名、业务域名、注释和 IPv6 原生条目。"""
+    name = system_hostname(name)
+    found = False
+    for line in content.splitlines():
+        words = line.partition("#")[0].split()
+        if len(words) < 2 or name not in [word.lower() for word in words[1:]]:
+            continue
+        try:
+            address = ipaddress.ip_address(words[0])
+        except ValueError as error:
+            raise ValueError("新主机名已有无法识别的 hosts 映射，请先核对：" + name) from error
+        if not address.is_loopback:
+            raise ValueError("新主机名已有非回环 hosts 映射，保留原映射并停止修改：" + name)
+        found = True
+    if found:
+        return content
+    separator = "" if not content or content.endswith("\n") else "\n"
+    return content + separator + "127.0.1.1\t" + name + "\n"
+
+
+class SystemSettingsManager:
+    """使用 Debian 原生命令管理主机名和时区，不读取站点域名或 S-UI 账单状态。"""
+    SHANGHAI = "Asia/Shanghai"
+
+    def __init__(self, paths=None, runner=run, resolver=None):
+        self.paths = paths or Paths()
+        self.run = runner
+        self.resolve = resolver or socket.getaddrinfo
+
+    def hostnames(self):
+        # 显式读取两种名称，恢复时分别还原；不修改用户设置的 pretty 名称。
+        return {kind: self.run(["hostnamectl", "--" + kind], quiet=True).stdout.strip()
+                for kind in ("static", "transient")}
+
+    def hostname(self, value=None):
+        previous = self.hostnames()
+        if value is None:
+            say("当前静态主机名：" + (previous["static"] or "未设置"))
+            while True:
+                # 不把当前名称作为 ask 默认值；空输入应真正保留全部原状态，
+                # 不能意外把 transient 固化为 static 或归一化旧名称的大小写。
+                entered = ask("新主机名（回车保留，输入 0 取消）")
+                if entered in ("", "0"):
+                    say("已保留当前主机名。" if entered == "" else "已取消主机名修改。")
+                    return False
+                try:
+                    value = system_hostname(entered)
+                    break
+                except ValueError as error:
+                    say(str(error))
+        value = system_hostname(value)
+        hosts = self.paths.at("/etc/hosts")
+        static = self.paths.at("/etc/hostname")
+        for path in (hosts, static):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise RuntimeError("主机名配置需为普通文件，请先核对：" + str(path))
+        # 按原始字节解码，追加新映射时保留旧文件的 LF/CRLF 换行和注释。
+        original = hosts.read_bytes().decode("utf-8") if hosts.exists() else ""
+        candidate = hostname_hosts(original, value)
+        if previous == {"static": value, "transient": value} and candidate == original:
+            say("主机名已是 " + value + "，本机映射已存在。")
+            return True
+        # 输入主机名期间可能经过较长时间，应用前再次核对，避免覆盖同期更名。
+        if self.hostnames() != previous:
+            raise RuntimeError("输入期间主机名已被其他程序修改，请重新选择本项。")
+        snapshot = Snapshot(self.paths, "hostname")
+        snapshot.capture(static)
+        snapshot.capture(hosts)
+        attempted = False
+        try:
+            if candidate != original:
+                mode = stat.S_IMODE(hosts.stat().st_mode) if hosts.exists() else 0o644
+                snapshot.replace(hosts, candidate, mode)
+            attempted = True
+            self.run(["hostnamectl", "--static", "--transient", "set-hostname", value], quiet=True)
+            if self.hostnames() != {"static": value, "transient": value}:
+                raise RuntimeError("主机名修改后的原生状态核验失败。")
+            if not static.is_file() or static.read_text("utf-8").strip() != value:
+                raise RuntimeError("/etc/hostname 未持久保存新名称。")
+            # getent hosts 会优先单独查询 IPv6，可能绕过 hosts 中的 IPv4
+            # 回环映射而返回公网 AAAA。使用 AF_UNSPEC 的 NSS 联合查询；
+            # 不带 AI_ADDRCONFIG，以兼容仅启用 IPv6 回环地址的最小环境。
+            records = self.resolve(value, None, family=socket.AF_UNSPEC,
+                                   type=socket.SOCK_STREAM, flags=0)
+            addresses = [record[4][0] for record in records]
+            if not addresses or not all(ipaddress.ip_address(a).is_loopback for a in addresses):
+                raise RuntimeError("新主机名的本机解析未返回回环地址，请核对 NSS 配置。")
+        except (Exception, KeyboardInterrupt) as error:
+            failures = []
+            if attempted:
+                for kind in ("static", "transient"):
+                    try:
+                        self.run(["hostnamectl", "--" + kind, "set-hostname", previous[kind]], quiet=True)
+                    except Exception as restore_error:
+                        failures.append(str(restore_error))
+            try:
+                snapshot.restore()
+            except Exception as restore_error:
+                failures.append(str(restore_error))
+            if failures:
+                raise RuntimeError("主机名修改失败且恢复未完成；备份：" + str(snapshot.folder) +
+                                   "\n" + "\n".join(failures)) from error
+            raise
+        say("主机名已修改为：" + value + "；备份：" + str(snapshot.folder))
+        say("现有 SSH 会话继续使用；命令提示符中的新名称通常在重新登录后显示。")
+        return True
+
+    def timezone_shanghai(self):
+        zone = self.paths.at("/usr/share/zoneinfo/" + self.SHANGHAI)
+        if not zone.is_file():
+            # 最小化 Debian 镜像可能没有 tzdata，仅在缺失时安装原生时区数据库。
+            self.run(["apt-get", "update"], timeout=600)
+            self.run(["apt-get", "install", "-y", "--no-install-recommends", "tzdata"], timeout=600)
+        if not zone.is_file():
+            raise RuntimeError("tzdata 未提供 Asia/Shanghai，尚未修改时区。")
+        previous = self.run(["timedatectl", "show", "--property=Timezone", "--value"], quiet=True).stdout.strip()
+        if not previous:
+            raise RuntimeError("无法读取当前系统时区，尚未修改配置。")
+        localtime = self.paths.at("/etc/localtime")
+        timezone = self.paths.at("/etc/timezone")
+        if timezone.is_symlink() or (timezone.exists() and not timezone.is_file()):
+            raise RuntimeError("/etc/timezone 类型异常，请先核对。")
+        snapshot = Snapshot(self.paths, "timezone-shanghai")
+        snapshot.capture(localtime)
+        snapshot.capture(timezone)
+        try:
+            # set-timezone 不设系统时钟、不切换 NTP/RTC 模式。若原系统
+            # LocalRTC=yes，systemd 会按原模式同步 RTC，这是原生命令行为。
+            self.run(["timedatectl", "set-timezone", self.SHANGHAI], quiet=True)
+            # 兼容仍保留 /etc/timezone 的 Debian；新系统未创建该文件时保持缺省。
+            if timezone.exists():
+                snapshot.replace(timezone, self.SHANGHAI + "\n", stat.S_IMODE(timezone.stat().st_mode))
+            current = self.run(["timedatectl", "show", "--property=Timezone", "--value"], quiet=True).stdout.strip()
+            if current != self.SHANGHAI or not localtime.is_file() or localtime.read_bytes() != zone.read_bytes():
+                raise RuntimeError("上海时区的原生状态或 /etc/localtime 核验失败。")
+        except (Exception, KeyboardInterrupt) as error:
+            failures = []
+            try:
+                self.run(["timedatectl", "set-timezone", previous], quiet=True)
+            except Exception as restore_error:
+                failures.append(str(restore_error))
+            try:
+                snapshot.restore()
+            except Exception as restore_error:
+                failures.append(str(restore_error))
+            if failures:
+                raise RuntimeError("时区修改失败且恢复未完成；备份：" + str(snapshot.folder) +
+                                   "\n" + "\n".join(failures)) from error
+            raise
+        # 显式 TZ 只用于展示已核验的目标时区，避免调用环境的 TZ 覆盖显示。
+        display = self.run(["date", "+%Y-%m-%d %H:%M:%S %Z %z"], quiet=True,
+                           env_overrides={"TZ": self.SHANGHAI}).stdout.strip()
+        say("时区已设置为 Asia/Shanghai（UTC+8）；当前时间：" + display)
+        say("备份：" + str(snapshot.folder))
+        return True
 
 
 @dataclass
@@ -3296,13 +3477,15 @@ def require_system():
 
 
 def parser():
-    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 路由与自然月管理")
+    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + S-UI 管理 + 系统主机名与上海时区")
     result.add_argument("action", nargs="?", default="menu", choices=[
-        "menu", "site", "acme", "nginx", "status", "ports", "kernel-check", "kernel-upgrade", "kernel-cleanup",
+        "menu", "site", "acme", "nginx", "status", "ports", "hostname", "timezone-shanghai",
+        "kernel-check", "kernel-upgrade", "kernel-cleanup",
         "sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
         "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
+    result.add_argument("--hostname", type=system_hostname, help="新静态/瞬态主机名；仅用于 hostname 动作，未提供时交互输入")
     result.add_argument("--site-port", type=port, help="OpenList 回环端口，默认 5244")
     result.add_argument("--reality-port", type=port, help="REALITY 回环端口，默认 1443")
     result.add_argument("--tls-port", type=port, help="Nginx 本机 TLS 端口，默认 8443")
@@ -3358,6 +3541,8 @@ def install_sui_route_guard(deployment, settings, args):
 
 def execute_action(args, *, interactive=False):
     """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
+    if getattr(args, "hostname", None) is not None and args.action != "hostname":
+        raise ValueError("--hostname 只用于 hostname 动作。")
     sui_actions = ("sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
                    "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge")
     sui_keys = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure",
@@ -3389,6 +3574,15 @@ def execute_action(args, *, interactive=False):
         return 0
     if args.apply or args.kernel_package:
         raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
+    if args.action in ("hostname", "timezone-shanghai"):
+        # 基础系统设置直接走原生命令，不要求输入网站域名或加载站点/S-UI 状态。
+        manager = SystemSettingsManager()
+        if args.action == "hostname":
+            manager.hostname(getattr(args, "hostname", None))
+        else:
+            manager.timezone_shanghai()
+        say("本项操作已结束。")
+        return 0
     deployment = Deployment()
     settings = deployment.settings(args, interactive=True) if interactive and args.action == "acme" else deployment.settings(args)
     if args.action in ("site", "acme", "nginx"):
@@ -3439,6 +3633,8 @@ def menu_arguments(base, action):
         keys.extend(sui)
     if action in ("kernel-check", "kernel-upgrade"):
         keys.append("kernel_package")
+    if action == "hostname":
+        keys.append("hostname")
     if action == "sui-monthly-setup":
         keys.extend(("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day",
                      "sui_reenable", "sui_new_plan"))
@@ -3498,9 +3694,10 @@ def main():
         return execute_action(base)
     choices = {"1": "site", "2": "acme", "3": "nginx", "5": "status",
                "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup",
-               "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports"}
+               "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports",
+               "14": "hostname", "15": "timezone-shanghai"}
     while True:
-        say("\n精简 OpenList / ACME / Nginx / S-UI / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n13. 自动识别在用端口与内部端口暴露\n0. 退出\n")
+        say("\n精简 OpenList / ACME / Nginx / S-UI / Debian 内核与基础设置\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n12. S-UI 自然月账单、流量重置与到期延期\n13. 自动识别在用端口与内部端口暴露\n14. 交互修改主机名\n15. 一键设置上海时区（Asia/Shanghai，UTC+8）\n0. 退出\n")
         try:
             selected = ask("请选择")
         except KeyboardInterrupt:
