@@ -665,13 +665,18 @@ class NativeListenerTests(unittest.TestCase):
             with self.subTest(v6only=v6only), listener:
                 try:
                     listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+                    # 先确认创建阶段的选项确实设置成功；Linux 在绑定具体
+                    # IPv6 地址后可能将 v6only 改成 1，不能把请求值当成
+                    # bind/listen 后的内核状态，否则 ::1 烟测会错误失败。
+                    self.assertEqual(listener.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), v6only)
                     listener.bind(("::1", 0))
                     listener.listen(1)
                 except OSError as error:
                     if error.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.ENETUNREACH):
                         self.skipTest("当前 Linux 未启用 IPv6 回环")
                     raise
-                self.assertEqual(listener.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), v6only)
+                actual_v6only = listener.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)
+                self.assertIn(actual_v6only, (0, 1))
                 number = listener.getsockname()[1]
                 records = self.records(6, number)
                 self.assertTrue(records, "ss -6 必须返回 ::1 监听和当前 PID")
@@ -679,7 +684,7 @@ class NativeListenerTests(unittest.TestCase):
                     self.assertEqual(str(record["address"]), "::1")
                     # 现代内核明确返回时必须与 getsockopt 一致；旧内核
                     # 不返回字段时保留 None，不能推断它是双栈或仅 IPv6。
-                    self.assertIn(record["v6only"], (None, v6only))
+                    self.assertIn(record["v6only"], (None, actual_v6only))
                 self.check("::1", number)
                 with self.assertRaises(RuntimeError):
                     self.check("127.0.0.1", number)
