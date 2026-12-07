@@ -40,6 +40,11 @@ jobs:
           go vet ./...
           python3 -m unittest discover -s install -p 'test_*.py' -v
           bash -n ../install.sh ../script/v4.sh
+      - name: Validate independent deployment script
+        run: |
+          python3 -m unittest discover -s script/reality-site-src -p 'test_*.py'
+          python3 script/reality-site-src/generate.py --check
+          bash -n script/reality-site.sh
       - name: Package Linux releases
         run: python3 lite/tools/package.py --output lite/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

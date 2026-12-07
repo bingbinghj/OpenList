@@ -32,6 +32,17 @@ ssh -L 5244:127.0.0.1:5244 root@服务器地址
 
 然后在本机打开 `http://127.0.0.1:5244`。本次安装器只部署精简站点，HTTPS 和对外接入可后续另行配置。
 
+## 独立部署伪装站与 HTTPS
+
+`script/reality-site.sh` 提供精简站点、acme.sh 证书和 Nginx SNI 入口的独立部署菜单。使用 root 运行：
+
+```sh
+curl -fL --retry 3 https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/reality-site.sh -o /root/reality-site.sh
+sh /root/reality-site.sh
+```
+
+菜单 `1–4` 处理部署，`5` 查看状态；`6` 检查 Debian 官方内核候选，`7` 升级，`8` 清理旧内核。升级和清理先展示具体计划再确认，保留当前、最新及回退内核。单文件可独立运行，详细步骤和公开维护源码见 [部署教程](script/reality-site-src/README.zh-CN.md)。
+
 ## 登录与账号资料
 
 1. 访问站点根路径 `/`，未登录时会由服务器跳转到 `/@login`；使用安装时生成的账号和密码登录。

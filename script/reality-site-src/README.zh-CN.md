@@ -1,0 +1,392 @@
+# Debian：精简 OpenList、acme.sh 和 Nginx 一键部署
+
+交付文件是单个 `reality-site.sh`，在 Debian 上用 `sh` 执行，入口自动切换到 Bash。脚本安装必要依赖，提供中文菜单，也支持参数运行。精简 OpenList 使用 `bingbinghj/OpenList` 的 Lite 发行包，仅保留页面和登录等功能。
+
+脚本负责伪装站、证书和 Nginx。s-ui、代理入站和面板证书引用由已有面板管理，不会把这些功能加进 OpenList 程序。
+
+版本 `1.1.0` 增加独立的 Debian 官方内核维护菜单。网站的一键安装 `all` 不执行内核升级、清理或 TCP 调优；内核动作由操作者单独选择。OpenList 程序本身不包含内核维护功能。
+
+## 1. 准备域名和服务器
+
+推荐 Debian 12 或 Debian 13，使用 systemd，以 root 运行。
+
+1. 准备一个域名，例如 `files.example.com`。
+2. 将 A 记录指向服务器公网 IPv4。如果设置 AAAA，也必须指向这台服务器可用的公网 IPv6。
+3. 域名使用直接 DNS 解析，不开启 CDN 代理。
+4. 确认公网 TCP 80 能到达服务器。HTTP-01 申请和后续续期都需要它；已有 Nginx 的 HTTP 网站可保留。
+5. TCP 443 用于网站和 VLESS+REALITY。UDP 443 可给已有的 TUIC 使用，两者是不同的端口占用。
+
+如果 TCP 80 或 TCP 443 已被 Nginx 以外的程序占用，先按第 5 节安排复用。脚本不会停止占用它们的其他服务，也不会清空防火墙。
+
+## 2. 下载并运行 `.sh`
+
+在服务器上执行：
+
+```bash
+curl -fL --retry 3 \
+  https://raw.githubusercontent.com/bingbinghj/OpenList/main/script/reality-site.sh \
+  -o /root/reality-site.sh
+sh /root/reality-site.sh
+```
+
+菜单如下：
+
+```text
+1. 一键安装伪装站
+2. 安装 acme.sh、申请并安装证书
+3. 一键配置 Nginx
+4. 按顺序全部执行
+5. 查看状态
+6. 检查 Debian 官方内核候选
+7. 升级 Debian 官方内核（预演后确认）
+8. 清理旧内核（预演后确认）
+0. 退出
+```
+
+首次部署输入 `4`，然后输入域名、ACME 账户邮箱。如果没有额外的 TLS 服务需要复用，SNI 映射提示直接回车。
+
+也可直接传入参数，替换下面的域名和邮箱：
+
+```bash
+sh /root/reality-site.sh all \
+  --domain files.example.com \
+  --email you@example.com
+```
+
+交付文件可使用 Debian 的 `sh reality-site.sh` 运行，入口自动切换到 Bash；也可直接使用 `bash reality-site.sh`。
+
+部署期间可能需要下载软件包。Python 3 用于安全读取已有 Nginx 配置并保存备份，它由脚本安装；不需要另外下载或手动运行 `.py` 文件，也没有常驻 Python 进程。
+
+## 3. 三个动作分别运行
+
+### 安装精简 OpenList
+
+```bash
+sh /root/reality-site.sh site
+```
+
+使用已有精简版安装器进行下载、校验和 systemd 配置。站点使用独立用户运行，仅监听 `127.0.0.1:5244`。首次安装输出初始化账号和随机密码，请保存。
+
+安装后可管理站点：
+
+```bash
+ol-lite status
+ol-lite passwd
+ol-lite restart
+```
+
+### 安装 acme.sh，申请并安装证书
+
+```bash
+sh /root/reality-site.sh acme \
+  --domain files.example.com \
+  --email you@example.com
+```
+
+脚本先配置 Nginx 的 HTTP-01 验证路径，然后安装官方 acme.sh，使用 Let's Encrypt 申请 ECC P-256 证书，并通过 `--install-cert` 安装到：
+
+```text
+证书：/etc/ssl/reality-site/fullchain.pem
+私钥：/etc/ssl/reality-site/privkey.pem
+```
+
+私钥权限为 `0600`，证书目录仅 root 可访问。面板和 TUIC 可以直接使用这两个文件路径。
+
+续期使用 acme.sh 自己安装的 cron 任务。脚本不创建另一套续期定时任务。证书安装时保存 Nginx 重载命令，续期后检查配置并重载正在运行的 Nginx。
+
+如果证书申请失败，保留 HTTP 验证入口。修正 DNS、错误 AAAA 或公网 TCP 80 后，重新执行本动作即可。再次申请时不会强制重签尚未到续期时间的证书。
+
+### 配置完整 Nginx 入口
+
+安装站点和证书后执行：
+
+```bash
+sh /root/reality-site.sh nginx --domain files.example.com
+```
+
+完成后访问：
+
+```text
+https://files.example.com/
+```
+
+Nginx 按 TLS SNI 分流 TCP 443。自己的域名优先连接本机 REALITY；REALITY 未启动时自动提供 OpenList 网站。
+
+## 4. 默认端口与面板衔接
+
+| 入口或服务 | 默认监听 | 用途 |
+| --- | --- | --- |
+| Nginx HTTP | 公网 TCP 80，IPv4/IPv6 | HTTP-01 验证，其余请求跳转 HTTPS |
+| Nginx stream | 公网 TCP 443，IPv4/IPv6 | 按 SNI 分流 TLS 连接 |
+| 精简 OpenList | `127.0.0.1:5244` TCP | 网站后端 |
+| VLESS+REALITY | `127.0.0.1:1443` TCP | 在 s-ui 中创建，脚本不创建代理入站 |
+| Nginx 网站 TLS | `127.0.0.1:8443` TCP | REALITY 握手目标和网站 TLS 后端 |
+| 迁移后的原 Nginx HTTPS | `127.0.0.1:9443` TCP | 仅存在需要迁移的原网站时使用 |
+| TUIC | 公网 UDP 443 | 在 s-ui 中创建，Nginx 不接管此端口 |
+
+在 s-ui 的 VLESS+REALITY 入站中填入：
+
+```text
+监听地址：127.0.0.1
+监听端口：1443
+TLS / REALITY 的服务器名称：files.example.com
+REALITY 握手服务器：127.0.0.1
+REALITY 握手服务器端口：8443
+```
+
+UUID、REALITY 私钥、公钥及 Short ID 继续由面板生成和管理。客户端仍连接服务器公网地址的 **TCP 443**，SNI 填 `files.example.com`。
+
+脚本还保存供参考的入站字段片段：
+
+```text
+/var/lib/reality-site/sing-box-inbound.patch.json
+```
+
+这个片段不包含完整入站或用户信息，不应直接覆盖整个 sing-box 配置。
+
+IPv4 和 IPv6 的 VLESS 客户端可使用不同服务器地址连接同一个 Nginx TCP 443 入口，不需要创建两个占用同一回环端口的 REALITY 服务。TUIC 需要由面板创建可用的 UDP 监听和订阅模板；本脚本不会修改面板订阅。
+
+若内部端口已占用，首次部署时可指定：
+
+```bash
+sh /root/reality-site.sh all \
+  --domain files.example.com --email you@example.com \
+  --site-port 5245 --reality-port 1444 --tls-port 8444 --legacy-port 9444
+```
+
+端口不能彼此重复，也不能与 80、443 相同。已有 OpenList 的账号和端口不会被强制替换；后续应沿用已有参数。改变 REALITY 端口时，需要在面板中同步修改。
+
+## 5. 已有业务占用 443：端口复用
+
+### 原来就是 Nginx 的普通 HTTPS 网站
+
+例如现有 `app.example.com` 在 Nginx 的 TCP 443 上提供网站，新增 `files.example.com` 提供 OpenList。
+
+执行 `nginx` 或 `all` 时，脚本解析现有配置，将可安全迁移的 HTTPS 虚拟主机改为 `127.0.0.1:9443`，保留原证书、应用配置和 HTTP 80 入口。再由统一的 TCP 443 SNI 入口转发：
+
+```text
+files.example.com → 本机 REALITY 1443 → 本机网站 TLS 8443
+app.example.com   → 原 Nginx HTTPS 网站 9443
+未知或空 SNI       → 拒绝 TLS 握手
+```
+
+现有非 443 的 Nginx stream 服务继续保留。重复执行不会再创建第二个 `stream {}`。
+
+新站点域名应与原业务域名不同。正则或动态 `server_name`、共享 include 中的 `listen 443`、非 TLS 的 TCP 443、PROXY protocol 等特殊监听，以及已经占用 TCP 443 的 stream 入口，需要先手工整理；脚本会说明原因并停止该次自动迁移。
+
+### TCP 443 被另一个 TLS 程序使用
+
+例如 Caddy 或其他标准 TLS 服务。先把它的 TLS 监听改到空闲的本机端口，例如 `127.0.0.1:9555`，保留它自己的证书和应用配置。
+
+随后添加 SNI 映射：
+
+```bash
+sh /root/reality-site.sh all \
+  --domain files.example.com --email you@example.com \
+  --sni-backend app.example.com=127.0.0.1:9555
+```
+
+多个服务可重复指定：
+
+```bash
+reality-site nginx \
+  --sni-backend app.example.com=127.0.0.1:9555 \
+  --sni-backend other.example.com=127.0.0.1:9666
+```
+
+也支持 `[::1]:端口` 后端。只接受回环地址，避免意外转发到公网或形成回环。
+
+需要移除映射时执行：
+
+```bash
+reality-site nginx --remove-sni-backend app.example.com
+```
+
+映射只处理客户端先发送标准 TLS ClientHello、且包含相应 SNI 的连接。无 TLS SNI 的 SSH、FRP 或 EasyTier 连接应保留原端口，或使用另一个 IP。它们不能同时满足“同一 IP 的 TCP 443 按 SNI 复用”与“拒绝空 SNI”。
+
+### 已有 UDP 443 服务
+
+脚本不会把 UDP 443 当作 TCP 443 冲突，也不会迁移或停止它。已有 TUIC、其他 UDP 或 QUIC 服务可继续使用 UDP 443；两个 UDP 服务之间仍须自己安排监听地址或端口。
+
+## 6. 访问限制和业务兼容
+
+- 新网站拒绝空 SNI 和未知 SNI。
+- 新网站的 HTTPS 请求必须使用正确的 HTTP Host，错误或缺失 Host 返回 `421`。
+- 新网站隐藏 Nginx 版本，内部站点及 TLS 端口仅绑定回环。
+- 原业务的配置和证书保留；脚本不额外改变原业务的 Host 策略。
+- 脚本不重置 iptables/nftables/UFW，不自动关闭 SSH、FRP、EasyTier 或其他已有监听。
+
+自己的有效域名仍然可以被别人填作 REALITY 的握手目标。公开可访问的网站和合法 SNI 无法仅靠 Nginx 完全阻止这种用法；上述设置针对未知 SNI、错误 Host 和内部端口暴露。
+
+## 7. 管理、备份和排查
+
+安装后再次运行菜单：
+
+```bash
+reality-site
+```
+
+查看状态和日志：
+
+```bash
+reality-site status
+nginx -t
+journalctl -u nginx -u openlist-lite --no-pager -n 80
+ss -lntup
+```
+
+主要文件：
+
+```text
+/etc/nginx/reality-site/http.conf
+/etc/nginx/reality-site/stream.conf
+/var/lib/reality-site/state.json
+/var/lib/reality-site/backups/
+/usr/local/lib/reality-site/reload-nginx.sh
+```
+
+`stream.conf` 是包含在 `stream {}` **内部**的配置，不要再套一个外层 `stream {}` 或把它放进 HTTP 的 `conf.d`。
+
+Nginx 写入前保存受影响文件的备份。配置检查或启动失败时恢复本次修改；无关文件不会随之删除。保留历史备份，终端会输出备份位置。
+
+申请成功后，Nginx 重载由 acme.sh 保存的 hook 处理。面板或其他服务直接引用证书时，是否需要重新加载证书取决于该服务本身；脚本只重载 Nginx。
+
+## 8. 验证范围
+
+16 项单元测试和 42 项 Debian 13 隔离检查通过。测试覆盖配置解析、输入校验、双栈监听迁移、已有 stream、SNI 映射、冲突保护和文件恢复。隔离检查使用独立网络命名空间，运行真实 Nginx 1.26.3、公开 OpenList Lite 二进制、官方 acme.sh 安装及证书安装流程，并验证原业务复用、REALITY 和 TUIC 的 IPv4/IPv6 连接。测试机原有 s-ui、SSH、监听和 nftables 规则保持不变。
+
+测试中 systemd 由隔离的进程管理替代，公网 CA 的证书签发用短期自签证书替代。**没有使用用户的真实域名向公网 CA 申请证书**。实际签发仍取决于域名解析和公网 TCP 80 可达性。
+
+## 9. Debian 官方内核升级与旧内核清理
+
+以下动作只适用于 Debian，要求 root、systemd、原生 `python3`、`apt-get`、`apt-cache`、`dpkg`、`apt-mark`、有效 CA 证书及 `/usr/share/keyrings/debian-archive-keyring.gpg`。Ubuntu 的网站功能仍可使用，内核维护会明确停止。LXC、Docker 等共享宿主内核的容器不执行此功能。
+
+这组动作不修改 BBR、队列规则、TCP/UDP 缓冲区、Swap 或防火墙，也不自动重启。内核维护不能替代网络测量，也不能视为已证明能修复线路问题；TCP 调优应另行依据有效的带宽、RTT 和资源测量。
+
+### 9.1 查询当前 Debian 发行版的官方候选
+
+运行：
+
+```bash
+sh /root/reality-site.sh kernel-check
+```
+
+脚本显示正在运行的内核、当前拥塞控制和默认 qdisc，然后独立查询当前 Debian `VERSION_CODENAME` 的官方内核元包。默认按运行内核后缀选择相应风格，例如 `linux-image-amd64` 或 `linux-image-cloud-amd64`。原来已经安装对应 headers 元包，或存在 DKMS 时，一并维护对应 headers 元包。
+
+**即使内核已经支持 BBR，甚至当前已经启用 BBR，只要官方内核包有更高候选，仍会列出更新计划。** 同时检查元包及其直接指向的版本化 image/headers：元包版本未变但同 ABI 内核包有新补丁时，也能列出更新。检查依据是官方 apt 包版本，不使用“内核版本达到 4.9/5.4 就提前返回”的判断。没有更高候选时保持当前包版本，不降级。
+
+查询使用专属临时 apt 索引和缓存，来源仅为：
+
+```text
+https://deb.debian.org/debian            当前发行版 main
+https://deb.debian.org/debian            当前发行版-updates main
+https://security.debian.org/debian-security 当前发行版-security main
+```
+
+显式使用 Debian 官方归档签名钥匙，要求有效签名及有效期，任一官方索引更新失败就停止。不改写 `/etc/apt/sources.list`、`sources.list.d` 或原有 pin，不读取其中的第三方候选，也不加入 backports、testing 或外部内核。临时索引和下载缓存在动作结束时清理；真实安装仍保留系统正常的 apt/dpkg 日志。
+
+无法自动识别风格时，可明确指定官方元包：
+
+```bash
+sh /root/reality-site.sh kernel-check \
+  --kernel-package linux-image-cloud-amd64
+```
+
+只有被当前发行版官方索引证明存在的候选才能进入计划。改变内核风格应先核查 VPS 的引导方式和驱动需求。
+
+### 9.2 安装官方更新
+
+先运行默认预演：
+
+```bash
+sh /root/reality-site.sh kernel-upgrade
+```
+
+核对元包、全部必要依赖的旧版本、新版本和架构。此命令只查询与模拟；不会因存在候选就自行安装。它不会执行全系统 `upgrade`、`dist-upgrade` 或第三方内核安装。
+
+确认需要安装后运行：
+
+```bash
+sh /root/reality-site.sh kernel-upgrade --apply
+```
+
+脚本重新生成完整计划，显示具体包列表，并要求输入：
+
+```text
+UPGRADE
+```
+
+输入其他内容取消。菜单选项 `7` 等同于这一流程。被 `apt-mark hold` 锁定的内核元包保持锁定，不绕过锁定；升级模拟若要求删除软件包、混入其他发行版、降级或安装其他架构就停止。
+
+安装会让 Debian 原生包脚本生成 initramfs、更新引导器。下载、解包和配置输出直接显示在终端；不会用短时超时强制杀死正在配置内核的 apt。`needrestart` 使用仅列出模式，不自动重启业务。
+
+为锁定版本而明确传入 apt 的 image/headers 会恢复原有 auto/manual 标记；新增的版本化依赖保持 auto，新元包保持 manual。不会把本来手工安装的旧内核改成自动安装，也不顺带清理其他依赖。
+
+安装后逐个核验计划包的版本，检查新 image 的镜像、非空 initramfs、modules 索引及可见 GRUB/BLS 启动条目。找不到启动材料或条目会报告“包已安装但启动核验未通过”，保留已有内核，不声称升级已可安全启动。VPS 使用提供商外部引导器时，需要按提供商实际方式检查。
+
+本地材料检查不能替代真实启动验证。安排维护时间手动重启，重新连接后执行：
+
+```bash
+uname -r
+uname -v
+dpkg-query -W 'linux-image-*' 'linux-headers-*'
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+systemctl --failed
+```
+
+同时检查 SSH、代理、FRP、EasyTier 等实际业务。新 ABI 内核安装完成但尚未重启时，`uname -r` 保持旧值属于正常情况；同 ABI 补丁重启后也可能保持相同 release 字符串，应结合 `uname -v` 的构建信息及 dpkg 包版本核验。只有真实启动和业务检查完成后，再考虑清理。
+
+### 9.3 预演并精确清理旧内核
+
+运行：
+
+```bash
+sh /root/reality-site.sh kernel-cleanup
+```
+
+脚本先读取完整 dpkg 状态和启动材料，输出保留原因，然后执行 `apt-get --simulate purge`。保护规则为：
+
+1. 保留当前正在运行的内核；
+2. 每个已安装、可识别的内核风格保留最新具备可验证启动材料的版本；
+3. 每个风格至少保留一个较旧的回退版本；当前版本若更旧，额外保留；
+4. 保留所有内核元包、共享 `*-common` headers、`linux-kbuild-*`、其他系统包；
+5. 对缺少启动材料/引导条目、无法识别风格或被 hold 的 image/headers 保守保留。
+
+“可验证启动材料”指本机 image、initramfs、modules 索引和 GRUB/BLS 条目，不能保证该版本已经实际重启测试通过。某个风格缺少可验证的旧回退版本时，该风格暂停自动清理。当前运行内核没有匹配的已安装 image 包、dpkg 状态不完整时，整次清理停止。
+
+候选只包括符合上述条件的旧 `linux-image-具体版本` 及同一完整版本/风格的 `linux-headers-具体版本`。不会用名称模糊匹配来 purge，不手工删除 `/boot` 或 `/lib/modules`，不执行全局 `autoremove`。模拟如果多删除一个服务包、元包或依赖，或者要求安装/配置其他包，整次停止。
+
+核对预演后运行：
+
+```bash
+sh /root/reality-site.sh kernel-cleanup --apply
+```
+
+重新查看本次具体删除包列表，然后输入：
+
+```text
+PURGE
+```
+
+菜单选项 `8` 同样先显示具体包列表，再要求此确认。没有跳过这一步的 `--yes` 参数；缺少可用终端时不会执行删除。
+
+确认后重新核验包状态和启动保护集合，并添加本次专属 APT `Pre-Install-Pkgs` Version 3 守卫。守卫在 apt 最终事务中检查完整操作、名称、架构和版本：如果模拟与实际执行之间发生变化，或者实际事务出现计划外安装/删除，就在交给 dpkg 前拒绝执行。系统原有 APT 钩子和 Debian 引导器钩子继续保留。
+
+### 9.4 维护源码与验证范围
+
+维护源为 `manager.py` 和 `launcher.sh.in`。同步单文件发布脚本：
+
+```bash
+cd script/reality-site-src
+python3 -B generate.py
+python3 -B generate.py --check
+python3 -B -m unittest -v test_manager test_kernel
+```
+
+生成器只输出父目录的 `../reality-site.sh`（即仓库中的 `script/reality-site.sh`），采用 UTF-8/LF 并嵌入完整维护引擎；部署时只需下载这个单文件，无需下载维护源码目录。
+
+新增内核功能有 31 项本地 mock/解析测试，通过项覆盖已启用 BBR 仍升级新候选、元包不变但同 ABI 包补丁更新、候选不升高、官方源隔离、依赖来源核验、auto/manual 保留、hold、容器、完整包列表确认、回退保护、共享包保留、额外删除拒绝、确认间状态变化及实际 APT 事务信息守卫。加上原有 16 项配置测试，共 47 项。**内核测试没有在 VPS 上安装或 purge 真实内核，没有验证实际重启；前述 42 项 Debian 13 隔离检查属于网站部署验证，不包括新增内核功能。**
+
+单文件脚本另通过 Bash `-n` 语法检查和 `--version` 验证；`generate.py --check` 确认父目录发布脚本与维护源码一致。所有维护源和生成产物均经过 UTF-8 检查，没有替换字符。
+
+实现参考 Debian 官方文档：`apt-get(8)` 的模拟、`--no-remove`、认证和自动删除选项；`apt.conf(5)` 的 `Pre-Install-Pkgs` Version 3 协议；Debian kernel handbook 的原生 image/initramfs/引导器钩子。参考加速脚本只作只读对照，没有执行其代码或复制其固定 sysctl 参数。

@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
-# OpenList Lite + acme.sh + Nginx deployment tool; MIT license.
-# The embedded Python source is maintained separately for review and tests.
+# 精简 OpenList / acme.sh / Nginx / Debian 官方内核维护；MIT 许可证。
+# Python 引擎维护在 manager.py 中，generate.py 将其完整嵌入此启动模板。
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -Eeuo pipefail
 if [[ "${1:-}" == --version ]]; then
-    printf '%s\n' '1.0.0'
+    printf '%s\n' '1.1.0'
     exit 0
 fi
-if [[ "${1:-}" == --help || "${1:-}" == -h || "${1:-}" == --version ]]; then
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
         exit 0
     fi
 else
     [[ "$(uname -s)" == Linux && "$EUID" == 0 ]] || { echo '请在 Linux 服务器上以 root 执行。' >&2; exit 1; }
     [[ -f /proc/1/comm && "$(cat /proc/1/comm)" == systemd ]] || { echo '需要 systemd。' >&2; exit 1; }
     command -v apt-get >/dev/null || { echo '当前脚本支持 Debian/Ubuntu。' >&2; exit 1; }
-    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v openssl >/dev/null || ! command -v ss >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update
-        apt-get install -y --no-install-recommends python3 curl openssl ca-certificates iproute2
-    fi
+    case "${1:-}" in
+        kernel-check|kernel-upgrade|kernel-cleanup)
+            # 内核检查不偷偷安装网站依赖；Debian 的 Python 3 必须已存在。
+            command -v python3 >/dev/null || { echo '内核维护需要已安装的 Debian python3，请先核查原生依赖。' >&2; exit 1; }
+            ;;
+        *)
+            if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v openssl >/dev/null || ! command -v ss >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update
+                apt-get install -y --no-install-recommends python3 curl openssl ca-certificates iproute2
+            fi
+            ;;
+    esac
 fi
+# 仅使用本次 mktemp 创建的确切文件；退出时删除该临时引擎，不清理系统日志。
 reality_site_engine=$(mktemp /tmp/reality-site-engine.XXXXXX.py)
 trap 'rm -f -- "$reality_site_engine"' EXIT
 cat > "$reality_site_engine" <<'REALITY_SITE_PYTHON_EOF'
@@ -30,8 +39,10 @@ cat > "$reality_site_engine" <<'REALITY_SITE_PYTHON_EOF'
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import datetime
+from functools import cmp_to_key
 import glob
 import hashlib
 import http.client
@@ -52,7 +63,7 @@ import tempfile
 import time
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MARKER = "# Managed by reality-site-setup"
 INCLUDE_HTTP = "# reality-site-setup HTTP include"
 INCLUDE_STREAM = "# reality-site-setup stream include"
@@ -64,15 +75,17 @@ def say(message):
     print(message, flush=True)
 
 
-def run(args, *, check=True, quiet=False, timeout=180, cwd=None):
+def run(args, *, check=True, quiet=False, timeout=180, cwd=None, env_overrides=None, live=False):
     command = [str(arg) for arg in args]
     env = dict(os.environ, LC_ALL="C", DEBIAN_FRONTEND="noninteractive")
-    result = subprocess.run(command, capture_output=True, text=True, errors="replace",
+    if env_overrides:
+        env.update(env_overrides)
+    result = subprocess.run(command, capture_output=not live, text=True, errors="replace",
                             timeout=timeout, cwd=cwd, env=env)
     if check and result.returncode:
         raise RuntimeError("执行失败：" + shlex.join(command) + "\n" +
-                           result.stderr.strip() + "\n" + result.stdout.strip())
-    if not quiet and result.stdout.strip():
+                           (result.stderr or "").strip() + "\n" + (result.stdout or "").strip())
+    if not quiet and (result.stdout or "").strip():
         say(result.stdout.strip())
     return result
 
@@ -1081,6 +1094,586 @@ class Deployment:
             self.run(["openssl", "x509", "-in", self.paths.cert, "-noout", "-subject", "-issuer", "-dates"], check=False)
 
 
+@dataclass(frozen=True)
+class DebianPackage:
+    """dpkg 的完整安装记录；不把 rc（只剩配置）当作可启动内核。"""
+    name: str
+    version: str
+    architecture: str
+    status: str
+
+
+def parse_dpkg_packages(text):
+    """固定使用制表符和机器字段，避免解析 dpkg -l 的截断名称或本地化描述。"""
+    packages = {}
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4:
+            raise ValueError("无法解析 dpkg 安装清单，已停止内核操作。")
+        name, version, architecture, status = fields
+        if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name):
+            raise ValueError("dpkg 返回了非法软件包名称。")
+        if status in ("ii ", "hi "):
+            if not re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*", version):
+                raise ValueError("dpkg 返回了非法软件包版本。")
+            key = (name, architecture)
+            if key in packages:
+                raise ValueError("dpkg 返回了重复的软件包记录。")
+            packages[key] = DebianPackage(name, version, architecture, status)
+        elif status[:2] not in ("rc", "un", "pn"):
+            # 半安装、待配置和其他不完整状态不能作为安全删除的前提。
+            raise RuntimeError("软件包处于不完整状态：" + name + " " + status)
+    return packages
+
+
+def parse_apt_policy(text):
+    """提取候选版本及每个版本的索引来源；/var/lib/dpkg/status 不算下载源。"""
+    installed = candidate = None
+    versions = {}
+    current = None
+    for line in text.splitlines():
+        clean = line.strip()
+        if clean.startswith("Installed:"):
+            installed = clean.split(":", 1)[1].strip()
+        elif clean.startswith("Candidate:"):
+            candidate = clean.split(":", 1)[1].strip()
+        else:
+            match = re.fullmatch(r"(?:\*\*\*\s+)?(\S+)\s+(-?\d+)", clean)
+            if match:
+                current = match.group(1)
+                versions.setdefault(current, [])
+            elif current and re.match(r"^-?\d+\s+\S+", clean):
+                source = clean.split(None, 1)[1]
+                if source != "/var/lib/dpkg/status":
+                    versions[current].append(source)
+    if candidate in (None, "(none)"):
+        raise RuntimeError("官方仓库没有可用候选版本。")
+    return {"installed": None if installed in (None, "(none)") else installed,
+            "candidate": candidate, "sources": versions}
+
+
+def validate_official_candidate(policy, version, codename, architecture):
+    """源列表已隔离，仍逐个检查计划安装版本，防止来源解析错误或发行版混入。"""
+    sources = policy["sources"].get(version, [])
+    if not sources:
+        raise RuntimeError("无法证明计划版本来自当前 Debian 官方索引：" + version)
+    allowed = {
+        ("https://deb.debian.org/debian", codename + "/main"),
+        ("https://deb.debian.org/debian", codename + "-updates/main"),
+        ("https://security.debian.org/debian-security", codename + "-security/main"),
+    }
+    for source in sources:
+        fields = source.split()
+        if (len(fields) != 4 or fields[3] != "Packages" or
+                (fields[0].rstrip("/"), fields[1]) not in allowed or
+                fields[2] != architecture):
+            raise RuntimeError("计划版本含非当前发行版的官方源：" + source)
+
+
+def parse_apt_simulation(text):
+    """只解析 apt 模拟产生的具体 dpkg 操作；汇总中的 autoremove 提示不执行。"""
+    installs, removals, configurations = {}, {}, {}
+    package_name = r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?"
+    for line in text.splitlines():
+        if re.match(r"^(Inst|Conf|Remv|Purg)\b", line):
+            match = re.match(r"^(Inst|Conf|Remv|Purg)\s+(" + package_name + r")(?:\s|$)", line)
+            if not match:
+                raise ValueError("无法解析 apt 模拟操作：" + line)
+            action, name = match.groups()
+            if action in ("Remv", "Purg"):
+                old = re.search(r"\[([^\]\s]+)\]", line)
+                if name in removals:
+                    raise ValueError("apt 模拟清单含重复删除。")
+                removals[name] = old.group(1) if old else None
+            else:
+                new = re.search(r"\((\S+)", line)
+                if not new:
+                    raise ValueError("apt 模拟清单缺少计划版本。")
+                target = installs if action == "Inst" else configurations
+                if name in target:
+                    raise ValueError("apt 模拟清单含重复安装/配置。")
+                target[name] = new.group(1)
+    return {"installs": installs, "removals": removals, "configurations": configurations}
+
+
+def validate_apt_transaction(text, expected):
+    """执行前的 APT Version 3 守卫；apt 持有事务锁后才会调用此检查。
+
+    模拟会关闭锁，因此不能仅凭较早的模拟结果就无条件 apt purge -y。
+    守卫检查 apt 实际交给 dpkg 的整个操作清单：名字、架构、旧版本、
+    新版本都必须与操作者已审阅的计划一致。它只添加安全检查，不清除
+    系统原有 APT 钩子，也不替代 Debian 的 initramfs/引导器原生钩子。
+    """
+    lines = text.splitlines()
+    if not lines or lines[0] != "VERSION 3":
+        raise RuntimeError("APT 未提供 Version 3 事务信息，拒绝执行。")
+    try:
+        separator = lines.index("", 1)
+    except ValueError as error:
+        raise RuntimeError("APT 事务信息缺少配置结束标记。") from error
+    seen_install, seen_remove = set(), set()
+    for line in lines[separator + 1:]:
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) != 9:
+            raise RuntimeError("APT 事务信息字段数量异常。")
+        name, old, old_arch, old_multi, direction, new, new_arch, new_multi, action = fields
+        if direction not in ("<", ">", "="):
+            raise RuntimeError("APT 事务包含异常版本方向：" + name)
+        if action == "**REMOVE**":
+            record = expected["removals"].get(name)
+            if (record is None or [old, old_arch] != record or new != "-" or new_arch != "-" or
+                    direction != ">"):
+                raise RuntimeError("APT 事务包含计划外删除或版本改变：" + name)
+            if name in seen_remove:
+                raise RuntimeError("APT 事务包含重复删除：" + name)
+            seen_remove.add(name)
+        elif action == "**CONFIGURE**":
+            record = expected["installs"].get(name)
+            if direction == ">" or record is None or [new, new_arch] != record["new"]:
+                raise RuntimeError("APT 事务包含计划外配置：" + name)
+        else:
+            record = expected["installs"].get(name)
+            if (direction == ">" or not action.endswith(".deb") or record is None or
+                    [old, old_arch] != record["old"] or [new, new_arch] != record["new"]):
+                raise RuntimeError("APT 事务包含计划外安装或版本改变：" + name)
+            if name in seen_install:
+                raise RuntimeError("APT 事务包含重复安装：" + name)
+            seen_install.add(name)
+    if seen_install != set(expected["installs"]) or seen_remove != set(expected["removals"]):
+        raise RuntimeError("APT 实际事务与已确认的完整计划不一致。")
+
+
+def kernel_release(package):
+    """版本化 image 才是清理对象；linux-image-amd64 等元包永远不匹配。"""
+    match = re.fullmatch(r"linux-image-(\d[A-Za-z0-9.+~\-]*?)(?:-unsigned)?", package)
+    return match.group(1) if match else None
+
+
+def kernel_flavor(release, architecture):
+    # 按最长后缀匹配，支持 Debian 12 的 6.1.0-XX 命名和 Debian 13 的新 ABI 命名。
+    flavors = {
+        "amd64": ("cloud-amd64", "rt-amd64", "amd64"),
+        "arm64": ("cloud-arm64", "rt-arm64", "arm64"),
+        "i386": ("686-pae", "686"),
+        "armhf": ("armmp-lpae", "armmp"),
+        "ppc64el": ("powerpc64le",),
+        "s390x": ("s390x",),
+        "riscv64": ("riscv64",),
+    }
+    for flavor in flavors.get(architecture, ()):
+        if release.endswith("-" + flavor):
+            return flavor
+    raise RuntimeError("无法自动识别当前 Debian 内核风格，请用 --kernel-package 指定官方 image 元包。")
+
+
+def kernel_meta_dependencies(text):
+    """读取元包的直接版本化内核依赖；复杂替代依赖交给操作者明确核查。
+
+    元包候选未变化也可能有同 ABI 的 image/headers 补丁，必须独立检查
+    这些包的官方候选。通用依赖仍交给 apt 求解，不主动更新无关包。
+    """
+    fields, active = {}, None
+    for line in text.splitlines():
+        if line[:1].isspace() and active:
+            fields[active] += " " + line.strip()
+        elif ":" in line:
+            active, value = line.split(":", 1)
+            fields[active] = value.strip()
+        else:
+            active = None
+    output = set()
+    for field in ("Depends", "Pre-Depends"):
+        for group in fields.get(field, "").split(","):
+            if re.search(r"\blinux-(?:image|headers)-\d", group):
+                if "|" in group:
+                    raise RuntimeError("内核元包含替代内核依赖，停止自动选择。")
+                match = re.match(r"\s*(linux-(?:image|headers)-\d[A-Za-z0-9.+~\-]*)"
+                                 r"(?:\s*\([^()]+\))?\s*$", group)
+                if not match:
+                    raise RuntimeError("无法唯一解析内核元包的版本化依赖。")
+                output.add(match.group(1))
+    if not output:
+        raise RuntimeError("官方候选不是可识别的内核元包，未找到版本化内核依赖。")
+    return sorted(output)
+
+
+class KernelManager:
+    """独立内核维护动作，不加载 BBR、不写 sysctl、不改变 Swap，不自动重启。"""
+    DPKG_FORMAT = "${Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\n"
+    SAFETY_OPTIONS = [
+        "-o", "APT::Get::AutomaticRemove=false",
+        "-o", "APT::Get::AllowUnauthenticated=false",
+        "-o", "Acquire::AllowInsecureRepositories=false",
+        "-o", "Acquire::AllowDowngradeToInsecureRepositories=false",
+        "-o", "APT::Get::allow-Downgrades=false",
+        "-o", "APT::Get::allow-Change-Held-Packages=false",
+        "-o", "APT::Get::allow-Remove-Essential=false",
+    ]
+
+    def __init__(self, paths=None, runner=run, confirmer=ask):
+        self.paths = paths or Paths()
+        self.run = runner
+        self.confirm = confirmer
+
+    def environment(self):
+        values = {}
+        for line in self.paths.at("/etc/os-release").read_text("utf-8").splitlines():
+            if "=" in line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                # 使用 shlex 解引号，不执行 os-release 中的 shell 表达式。
+                parsed = shlex.split(value)
+                values[key] = parsed[0] if len(parsed) == 1 else ""
+        codename = values.get("VERSION_CODENAME", "")
+        if values.get("ID") != "debian" or not re.fullmatch(r"[a-z]+", codename):
+            raise RuntimeError("内核维护仅支持带 VERSION_CODENAME 的 Debian 官方发行版。")
+        container = self.run(["systemd-detect-virt", "--container"], check=False, quiet=True)
+        if container.returncode == 0 and container.stdout.strip() not in ("", "none"):
+            raise RuntimeError("容器共享宿主内核，已停止内核维护。")
+        architecture = self.run(["dpkg", "--print-architecture"], quiet=True).stdout.strip()
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", architecture):
+            raise RuntimeError("无法识别 dpkg 系统架构。")
+        current = self.run(["uname", "-r"], quiet=True).stdout.strip()
+        if not re.fullmatch(r"\d[A-Za-z0-9.+~\-]*", current):
+            raise RuntimeError("无法识别当前运行内核。")
+        audit = self.run(["dpkg", "--audit"], quiet=True)
+        if audit.stdout.strip() or audit.stderr.strip():
+            raise RuntimeError("dpkg 状态不完整，请先检查原生包管理状态：\n" + audit.stdout + audit.stderr)
+        packages = parse_dpkg_packages(self.run(["dpkg-query", "-W", "-f=" + self.DPKG_FORMAT],
+                                               quiet=True).stdout)
+        held = set(self.run(["apt-mark", "showhold"], quiet=True).stdout.split())
+        automatic = set(self.run(["apt-mark", "showauto"], quiet=True).stdout.split())
+        return {"codename": codename, "architecture": architecture,
+                "current": current, "packages": packages, "held": held, "automatic": automatic}
+
+    def compare(self, left, right):
+        """让 dpkg 处理 epoch、~、ABI 等 Debian 版本语义，不能用字符串排序。"""
+        if left == right:
+            return 0
+        result = self.run(["dpkg", "--compare-versions", left, "lt", right], check=False, quiet=True)
+        if result.returncode not in (0, 1):
+            raise RuntimeError("dpkg 无法比较内核版本。")
+        return -1 if result.returncode == 0 else 1
+
+    def image_evidence(self, release, current):
+        """验证本地启动材料与可见引导条目；真实启动成功仍需操作者重启验证。"""
+        boot = self.paths.at("/boot")
+        images = [boot / ("vmlinuz-" + release), boot / ("vmlinux-" + release)]
+        image_ok = any(p.is_file() and p.stat().st_size > 0 for p in images)
+        initrd = boot / ("initrd.img-" + release)
+        modules = self.paths.at("/lib/modules") / release
+        modules_ok = modules.is_dir() and any((modules / name).is_file()
+                                              for name in ("modules.dep", "modules.dep.bin"))
+        if not (image_ok and initrd.is_file() and initrd.stat().st_size > 0 and modules_ok):
+            return False, "内核镜像、initramfs 或 modules 索引不完整"
+        if release == current:
+            return True, "正在运行且本地启动材料完整"
+        grub = boot / "grub/grub.cfg"
+        entries = ([grub] if grub.is_file() else []) + list((boot / "loader/entries").glob("*.conf"))
+        pattern = r"(?:vmlinuz-|vmlinux-)" + re.escape(release) + r"(?![A-Za-z0-9.+~\-])"
+        if any(re.search(pattern, entry.read_text("utf-8", errors="replace")) for entry in entries):
+            return True, "启动材料完整且有可见 GRUB/BLS 条目"
+        return False, "未找到可验证的 GRUB/BLS 启动条目"
+
+    @contextmanager
+    def official_apt(self, environment):
+        """只在临时目录下载官方索引和包，不改写系统的源、pin、缓存或索引。
+
+        显式使用 Debian archive keyring 校验官方发行版/updates/security。
+        不加入 backports、testing、第三方内核；每次查询都刷新独立索引。
+        元包与其必要依赖仍安装进真实 dpkg 数据库，保留正常 apt/dpkg 日志。
+        """
+        keyring = self.paths.at("/usr/share/keyrings/debian-archive-keyring.gpg")
+        if not keyring.is_file():
+            raise RuntimeError("缺少 Debian 官方 archive keyring，请先用系统包管理器核查。")
+        with tempfile.TemporaryDirectory(prefix="reality-site-kernel-apt-") as folder:
+            root = Path(folder)
+            root.chmod(0o755)  # 让 apt 的 _apt 下载用户可穿过目录，仍由 root 控制写入。
+            lists, cache = root / "lists", root / "cache"
+            for path in (lists, cache):
+                path.mkdir(mode=0o755)
+            source, preferences = root / "sources.list", root / "preferences"
+            codename, architecture = environment["codename"], environment["architecture"]
+            write(preferences, "")
+            qualifier = "[arch=" + architecture + " signed-by=" + str(keyring) + "]"
+            write(source, "\n".join([
+                f"deb {qualifier} https://deb.debian.org/debian {codename} main",
+                f"deb {qualifier} https://deb.debian.org/debian {codename}-updates main",
+                f"deb {qualifier} https://security.debian.org/debian-security {codename}-security main",
+            ]) + "\n")
+            options = [*self.SAFETY_OPTIONS,
+                "-o", "Dir::Etc::sourcelist=" + str(source),
+                "-o", "Dir::Etc::sourceparts=-",
+                "-o", "Dir::Etc::preferences=" + str(preferences),
+                "-o", "Dir::Etc::preferencesparts=-",
+                "-o", "Dir::State::lists=" + str(lists),
+                "-o", "Dir::Cache=" + str(cache),
+                "-o", "APT::Default-Release=",
+                "-o", "Acquire::Languages=none",
+                "-o", "Acquire::Check-Valid-Until=true",
+                "-o", "APT::Update::Error-Mode=any"]
+            self.run(["apt-get", *options, "update"], quiet=True, timeout=600)
+            yield options
+
+    def metapackages(self, environment, requested=None):
+        native = environment["architecture"]
+        flavor = kernel_flavor(environment["current"], native) if not requested else None
+        image = requested or "linux-image-" + flavor
+        if not re.fullmatch(r"linux-image-[a-z][a-z0-9-]*", image):
+            raise ValueError("--kernel-package 必须是官方 image 元包，例如 linux-image-amd64。")
+        names = [image]
+        headers = image.replace("linux-image-", "linux-headers-", 1)
+        packages = environment["packages"]
+        # 原来有 headers 元包，或存在 DKMS 时一并维护对应 headers，避免丢掉构建入口。
+        if (headers, native) in packages or ("dkms", "all") in packages or ("dkms", native) in packages:
+            names.append(headers)
+        if any(name in environment["held"] or name + ":" + native in environment["held"] for name in names):
+            raise RuntimeError("内核元包已被 apt-mark hold；保留该策略，停止升级。")
+        return names
+
+    def policy(self, options, name):
+        result = self.run(["apt-cache", *options, "policy", name], quiet=True)
+        return parse_apt_policy(result.stdout)
+
+    def package_architecture(self, options, name, version):
+        text = self.run(["apt-cache", *options, "show", name + "=" + version], quiet=True).stdout
+        architectures = set(re.findall(r"^Architecture:\s*(\S+)$", text, re.M))
+        if len(architectures) != 1:
+            raise RuntimeError("无法唯一确定计划安装包的架构：" + name)
+        return architectures.pop()
+
+    def upgrade_plan(self, environment, options, requested=None):
+        pins, candidates = [], {}
+        metas = self.metapackages(environment, requested)
+        for name in metas:
+            policy = self.policy(options, name)
+            version = policy["candidate"]
+            validate_official_candidate(policy, version, environment["codename"], environment["architecture"])
+            candidates[name] = policy
+            comparison = self.compare(policy["installed"], version) if policy["installed"] else -1
+            if comparison < 0:
+                pins.append(name + "=" + version)
+            if comparison <= 0:
+                metadata = self.run(["apt-cache", *options, "show", name + "=" + version], quiet=True).stdout
+                for dependency in kernel_meta_dependencies(metadata):
+                    child = self.policy(options, dependency)
+                    candidates[dependency] = child
+                    candidate = child["candidate"]
+                    validate_official_candidate(child, candidate, environment["codename"], environment["architecture"])
+                    if child["installed"] is None or self.compare(child["installed"], candidate) < 0:
+                        if dependency in environment["held"] or \
+                                dependency + ":" + environment["architecture"] in environment["held"]:
+                            raise RuntimeError("版本化内核包已被 hold，停止升级：" + dependency)
+                        pin = dependency + "=" + candidate
+                        if pin not in pins:
+                            pins.append(pin)
+        # 这里没有根据 uname 主版本或 BBR 是否启用提前返回：官方候选检查永远独立。
+        if not pins:
+            return {"pins": [], "candidates": candidates, "installs": {},
+                    "removals": {}, "configurations": {}, "restore_auto": [],
+                    "transaction": {"installs": {}, "removals": {}}}
+        simulation = self.run(["apt-get", *options, "--simulate", "--no-remove",
+                               "--no-install-recommends", "install", *pins], quiet=True)
+        plan = parse_apt_simulation(simulation.stdout)
+        if plan["removals"]:
+            raise RuntimeError("内核升级模拟要求删除软件包，已停止。")
+        transaction = {"installs": {}, "removals": {}}
+        for name, version in plan["installs"].items():
+            bare = name.split(":", 1)[0]
+            policy = self.policy(options, name)
+            validate_official_candidate(policy, version, environment["codename"], environment["architecture"])
+            architecture = self.package_architecture(options, name, version)
+            if architecture not in ("all", environment["architecture"]):
+                raise RuntimeError("升级模拟包含非本机架构软件包：" + name)
+            old = environment["packages"].get((bare, architecture))
+            if old and self.compare(old.version, version) > 0:
+                raise RuntimeError("升级模拟包含降级软件包：" + name)
+            if bare in transaction["installs"]:
+                raise RuntimeError("升级模拟包含同名不同架构，停止自动维护。")
+            transaction["installs"][bare] = {"old": [old.version, old.architecture] if old else ["-", "-"],
+                                               "new": [version, architecture]}
+        if (not plan["installs"] or
+                any(pin.split("=", 1)[0] not in transaction["installs"] for pin in pins) or
+                any(name not in plan["installs"] for name in plan["configurations"])):
+            raise RuntimeError("升级模拟缺少计划内核包操作或包含无关的待配置包。")
+        # apt install 明确列出的包会变为 manual。恢复原来为 auto 的包，以及
+        # 新增的版本化依赖；新元包保持 manual，原有 manual 内核也保持 manual。
+        explicit = {pin.split("=", 1)[0] for pin in pins}
+        restore_auto = [name for name in explicit if name in environment["automatic"] or
+                        name + ":" + environment["architecture"] in environment["automatic"] or
+                        (name not in metas and not any(record.name == name
+                         for record in environment["packages"].values()))]
+        return dict(plan, pins=pins, candidates=candidates, transaction=transaction,
+                    restore_auto=sorted(restore_auto))
+
+    @contextmanager
+    def transaction_guard(self, expected):
+        """临时守卫由 root 写入；最终 apt 事务匹配失败时在调用 dpkg 之前退出。"""
+        with tempfile.TemporaryDirectory(prefix="reality-site-kernel-guard-") as folder:
+            root = Path(folder)
+            manifest, guard, source = root / "plan.json", root / "guard.py", root / "manager.py"
+            save_json(manifest, expected)
+            write(source, Path(__file__).read_text("utf-8"), 0o600)
+            write(guard, """#!/usr/bin/env python3
+import json, sys
+from manager import validate_apt_transaction
+try:
+    with open(sys.argv[1], encoding="utf-8") as file:
+        validate_apt_transaction(sys.stdin.read(), json.load(file))
+except Exception as error:
+    print("内核事务守卫拒绝执行：" + str(error), file=sys.stderr)
+    sys.exit(1)
+""", 0o755)
+            command = shlex.join([str(guard), str(manifest)])
+            # apt 2.6 根据命令的第一个空格前缀查询 Tools::Options。
+            # 使用本次专属 guard 路径，避免改变系统其他 Python 钩子的协议。
+            option_key = command.split(" ", 1)[0]
+            config = root / "guard.conf"
+            write(config, "DPkg {\n  Pre-Install-Pkgs { " + nginx_quote(command) + "; };\n" +
+                  "  Tools { Options { " + nginx_quote(option_key) +
+                  ' { Version "3"; InfoFD "0"; }; }; };\n};\n', 0o600)
+            yield ["-c", str(config)]
+
+    def print_environment(self, environment):
+        say("Debian " + environment["codename"] + " / " + environment["architecture"] +
+            "；当前运行内核：" + environment["current"])
+        for key in ("net.ipv4.tcp_congestion_control", "net.core.default_qdisc"):
+            result = self.run(["sysctl", "-n", key], check=False, quiet=True)
+            say(key + " = " + (result.stdout.strip() if result.returncode == 0 else "读取失败"))
+
+    def upgrade(self, *, apply=False, requested=None, check_only=False):
+        environment = self.environment()
+        self.print_environment(environment)
+        say("正在查询当前发行版的 Debian 官方内核候选……")
+        with self.official_apt(environment) as options:
+            plan = self.upgrade_plan(environment, options, requested)
+            for name, policy in plan["candidates"].items():
+                say(name + "：已安装 " + str(policy["installed"] or "无") + "；官方候选 " + policy["candidate"])
+            if not plan["pins"]:
+                say("当前发行版的官方元包没有更高候选版本，保留现状。")
+                return False
+            say("计划安装/升级的全部软件包（含元包必要依赖）：")
+            for name, record in sorted(plan["transaction"]["installs"].items()):
+                say("  " + name + ": " + record["old"][0] + " → " + record["new"][0] +
+                    " [" + record["new"][1] + "]")
+            if check_only or not apply:
+                say("已完成查询与模拟。实际安装请运行 kernel-upgrade --apply。")
+                return False
+            if self.confirm("确认以上完整计划后输入 UPGRADE，其他输入取消") != "UPGRADE":
+                say("已取消内核升级。")
+                return False
+            # 确认后再次获取 dpkg 状态；若别的包管理进程改变了状态，重新审阅而非追赶执行。
+            if self.environment() != environment:
+                raise RuntimeError("确认期间系统包状态已改变，请重新运行并审阅升级计划。")
+            with self.transaction_guard(plan["transaction"]) as guard:
+                self.run(["apt-get", *guard, *options, "--no-remove", "--no-install-recommends",
+                          "-y", "install", *plan["pins"]], timeout=None, live=True,
+                         env_overrides={"NEEDRESTART_MODE": "l"})
+            if plan["restore_auto"]:
+                self.run(["apt-mark", "auto", *plan["restore_auto"]], quiet=True)
+        after = self.environment()
+        for name, record in plan["transaction"]["installs"].items():
+            installed = after["packages"].get((name, record["new"][1]))
+            if installed is None or installed.version != record["new"][0]:
+                raise RuntimeError("内核事务后包版本核验失败：" + name)
+            release = kernel_release(name)
+            if release:
+                ready, reason = self.image_evidence(release, after["current"])
+                if not ready:
+                    raise RuntimeError("内核包已安装，但启动核验未通过：" + release + "；" + reason +
+                                       "。保留现有内核，请先检查引导器。")
+        say("官方内核包安装及本地启动材料核验完成；当前仍运行 " + after["current"] + "。")
+        say("请在合适的维护时间手动重启，再核验 uname -r 和业务。")
+        return True
+
+    def cleanup_plan(self, environment):
+        packages, native, current = environment["packages"], environment["architecture"], environment["current"]
+        images = [record for record in packages.values() if kernel_release(record.name)
+                  and record.architecture == native]
+        releases = {kernel_release(record.name) for record in images}
+        if current not in releases:
+            raise RuntimeError("当前运行内核没有匹配的已安装 Debian image 包，停止自动清理。")
+        evidence = {release: self.image_evidence(release, current) for release in releases}
+        protected = {current: {"当前运行内核"}}
+        ready_by_flavor = {}
+        for release in releases:
+            if not evidence[release][0]:
+                protected.setdefault(release, set()).add(evidence[release][1] + "，保守保留")
+                continue
+            try:
+                flavor = kernel_flavor(release, native)
+            except RuntimeError:
+                protected.setdefault(release, set()).add("内核风格无法识别，保守保留")
+                continue
+            ready_by_flavor.setdefault(flavor, []).append(release)
+        # 每个已经安装的风格都保留最新和至少一个旧回退；当前运行版本另外保护。
+        # 只有一个可验证版本的风格不能自动清理，避免人为制造“没有回退”的状态。
+        for flavor, candidates in ready_by_flavor.items():
+            ordered = sorted(candidates, key=cmp_to_key(self.compare), reverse=True)
+            for index, release in enumerate(ordered[:2]):
+                protected.setdefault(release, set()).add("最新可验证启动内核" if index == 0 else "旧回退内核")
+            if len(ordered) < 2:
+                for release in releases:
+                    if release.endswith("-" + flavor):
+                        protected.setdefault(release, set()).add("该风格缺少可验证旧回退，暂停清理")
+        for record in images:
+            release = kernel_release(record.name)
+            associated = (record.name, "linux-headers-" + release)
+            if any(name in environment["held"] or name + ":" + native in environment["held"]
+                   for name in associated):
+                protected.setdefault(release, set()).add("对应 image/headers 已被 hold")
+        removals = {}
+        for record in packages.values():
+            release = kernel_release(record.name)
+            if release is None and record.name.startswith("linux-headers-"):
+                release = record.name[len("linux-headers-"):]
+            if record.architecture == native and release in releases and release not in protected:
+                removals[record.name] = [record.version, record.architecture]
+        return {"protected": protected, "removals": removals}
+
+    def cleanup(self, *, apply=False):
+        environment = self.environment()
+        self.print_environment(environment)
+        plan = self.cleanup_plan(environment)
+        say("保留的内核及原因（所有内核元包、共享 headers/kbuild 同样保留）：")
+        for release, reasons in sorted(plan["protected"].items()):
+            say("  " + release + "：" + "；".join(sorted(reasons)))
+        names = sorted(plan["removals"])
+        if not names:
+            say("没有满足保护条件的旧内核软件包可删除。")
+            return False
+        simulation = self.run(["apt-get", *self.SAFETY_OPTIONS, "--simulate", "purge", *names], quiet=True)
+        actual = parse_apt_simulation(simulation.stdout)
+        if (actual["installs"] or actual["configurations"] or
+                set(actual["removals"]) != set(names) or
+                any(actual["removals"][name] != plan["removals"][name][0] for name in names)):
+            raise RuntimeError("apt purge 模拟包含计划外删除/安装/配置或版本变化，已停止。")
+        say("apt 模拟将精确 purge 以下旧内核软件包：")
+        for name in names:
+            say("  " + name + " " + plan["removals"][name][0] + " [" + plan["removals"][name][1] + "]")
+        if not apply:
+            say("这是预演。实际删除请运行 kernel-cleanup --apply，并审阅后确认。")
+            return False
+        if self.confirm("确认以上完整包列表后输入 PURGE，其他输入取消") != "PURGE":
+            say("已取消旧内核清理。")
+            return False
+        refreshed = self.environment()
+        if refreshed != environment or self.cleanup_plan(refreshed) != plan:
+            raise RuntimeError("确认期间系统包或启动材料已改变，请重新运行并审阅清理计划。")
+        with self.transaction_guard({"installs": {}, "removals": plan["removals"]}) as guard:
+            self.run(["apt-get", *guard, *self.SAFETY_OPTIONS, "-y", "purge", *names], timeout=None, live=True,
+                     env_overrides={"NEEDRESTART_MODE": "l"})
+        after = self.environment()
+        if any((name, native) in after["packages"] for name, (_, native) in plan["removals"].items()):
+            raise RuntimeError("清理后仍存在计划删除的软件包，请核查 apt/dpkg 输出。")
+        for release in plan["protected"]:
+            if not any(kernel_release(record.name) == release for record in after["packages"].values()):
+                raise RuntimeError("清理后保护内核的软件包核验失败：" + release)
+        say("已完成精确旧内核清理；当前、最新、旧回退和元包保留。")
+        return True
+
+
 def fetch(url, destination):
     request = urllib.request.Request(url, headers={"User-Agent": "Reality-Site-Setup/" + VERSION})
     with urllib.request.urlopen(request, timeout=60) as response, Path(destination).open("wb") as output:
@@ -1106,7 +1699,8 @@ def require_system():
 
 def parser():
     result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx 一键配置")
-    result.add_argument("action", nargs="?", default="menu", choices=["menu", "site", "acme", "nginx", "all", "status"])
+    result.add_argument("action", nargs="?", default="menu", choices=[
+        "menu", "site", "acme", "nginx", "all", "status", "kernel-check", "kernel-upgrade", "kernel-cleanup"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--site-port", type=port, help="OpenList 回环端口，默认 5244")
@@ -1115,6 +1709,8 @@ def parser():
     result.add_argument("--legacy-port", type=port, help="原有 Nginx HTTPS 复用后端，默认 9443")
     result.add_argument("--sni-backend", action="append", help="其他 TLS 服务映射，例如 app.example.com=127.0.0.1:9444，可重复")
     result.add_argument("--remove-sni-backend", action="append", help="移除一条手工 SNI 映射，填写域名，可重复")
+    result.add_argument("--apply", action="store_true", help="实际执行内核升级/清理；先显示完整计划并要求确认")
+    result.add_argument("--kernel-package", help="官方 image 元包，例如 linux-image-amd64；仅用于内核检查/升级")
     result.add_argument("--version", action="version", version=VERSION)
     return result
 
@@ -1124,14 +1720,30 @@ def main():
     require_system()
     interactive = args.action == "menu"
     if interactive:
-        say("\n精简 OpenList / ACME / Nginx\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n0. 退出\n")
+        say("\n精简 OpenList / ACME / Nginx / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n0. 退出\n")
         selected = ask("请选择", "4")
         if selected == "0":
             return 0
-        choices = {"1": "site", "2": "acme", "3": "nginx", "4": "all", "5": "status"}
+        choices = {"1": "site", "2": "acme", "3": "nginx", "4": "all", "5": "status",
+                   "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup"}
         if selected not in choices:
             raise ValueError("无效菜单选项。")
         args.action = choices[selected]
+        if args.action in ("kernel-upgrade", "kernel-cleanup"):
+            args.apply = True
+    if args.action in ("kernel-check", "kernel-upgrade", "kernel-cleanup"):
+        if args.action == "kernel-check" and args.apply:
+            raise ValueError("kernel-check 只查询与模拟，不接受 --apply。")
+        if args.action == "kernel-cleanup" and args.kernel_package:
+            raise ValueError("--kernel-package 只用于内核检查/升级。")
+        manager = KernelManager()
+        if args.action == "kernel-cleanup":
+            manager.cleanup(apply=args.apply)
+        else:
+            manager.upgrade(apply=args.apply, requested=args.kernel_package, check_only=args.action == "kernel-check")
+        return 0
+    if args.apply or args.kernel_package:
+        raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
     deployment = Deployment()
     settings = deployment.settings(args)
     if interactive and args.action in ("nginx", "all"):
