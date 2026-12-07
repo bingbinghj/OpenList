@@ -201,12 +201,156 @@ def _contains_reference(value, tag):
     return value == tag
 
 
+def _inbound_scope(rule):
+    value = rule.get("inbound")
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, list) or not values:
+        return None
+    try:
+        return tuple(sorted(set(valid_tag(item) for item in values)))
+    except ValueError:
+        return None
+
+
+def _one_rule_set(rule, tag):
+    value = rule.get("rule_set")
+    return value == tag or value == [tag]
+
+
+def _guard_role(rule, role, *, scope=None, probe_markers=()):
+    """检查已明确定位的五条规则，不扫描符合薄形状的后续替代候选。
+
+    普通 route.rules 没有所有权 tag。保留中国 rule-set tag、共同入站
+    范围和检测标记限制允许的参数编辑；这些形状本身不能证明所有权。
+    调用者只允许唯一完整旧块，或原开头连续五条且身份约束固定的块。
+    不能过滤掉修改后的真正自有规则，再删除后面碰巧合格的外来规则。
+    """
+    current_scope = _inbound_scope(rule)
+    if current_scope is None or (scope is not None and current_scope != scope):
+        return False
+    keys = set(rule)
+    if role == "probe":
+        if keys != {"inbound", "domain", "port", "action", "outbound"} or rule.get("action") != "route":
+            return False
+        names = rule["domain"]
+        names = [names] if isinstance(names, str) else names
+        ports = rule["port"]
+        ports = [ports] if isinstance(ports, int) and not isinstance(ports, bool) else ports
+        if (not isinstance(names, list) or not names or not isinstance(ports, list) or not ports or
+                any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535 for value in ports)):
+            return False
+        try:
+            names = [valid_probe_domain(name) for name in names]
+            valid_tag(rule["outbound"])
+        except ValueError:
+            return False
+        return bool(set(names).intersection(probe_markers) and set(ports).intersection((80, 443)))
+    if role == "sniff":
+        return (rule.get("action") == "sniff" and {"inbound", "action"} <= keys and
+                keys <= {"inbound", "action", "sniffer", "timeout"})
+    if role == "resolve":
+        return (rule.get("action") == "resolve" and {"inbound", "action"} <= keys and
+                keys <= {"inbound", "action", "server", "strategy", "disable_cache",
+                         "disable_optimistic_cache", "rewrite_ttl", "client_subnet", "timeout"})
+    tag = DOMAIN_TAG if role == "cn-domain" else IP_TAG if role == "cn-ip" else None
+    return bool(tag and rule.get("action") == "reject" and _one_rule_set(rule, tag) and
+                {"inbound", "rule_set", "action"} <= keys and
+                keys <= {"inbound", "rule_set", "action", "method", "no_drop"})
+
+
+def live_managed_block(config, previous):
+    """只从明确的边界恢复自有区域，保留所有其他规则及其相对顺序。
+
+    完整旧五规则的唯一连续块允许位于任意位置，前后可以有外来规则。
+    没有完全相等的旧块时，只接受原开头连续五条的参数编辑，并固定
+    历史入站范围、角色顺序、检测标记及保留 tag 的独占引用。普通规则
+    没有所有权标识，不能扫描后面的薄候选来替换一个已被编辑的旧项。
+    外来穿插、同时移位/编辑、额外 matcher 或身份约束变化均保留并停止。
+    """
+    if (not isinstance(previous, dict) or previous.get("owner") != OWNER or
+            previous.get("schema") != SCHEMA or not isinstance(previous.get("managed"), dict)):
+        raise RuntimeError("路由回执格式或所有权异常。")
+    managed = previous["managed"]
+    if any(not isinstance(managed.get(key), list) for key in ("rules", "rule_sets", "dns_servers")):
+        raise RuntimeError("路由回执缺少完整托管块。")
+    expected = managed["rules"]
+    roles = ("probe", "sniff", "cn-domain", "resolve", "cn-ip")
+    if len(expected) != 5 or not all(isinstance(rule, dict) for rule in expected):
+        raise RuntimeError("回执不是本脚本的五条 guard 规则，不能据此恢复所有权。")
+    old_markers = expected[0].get("domain", [])
+    old_markers = [old_markers] if isinstance(old_markers, str) else old_markers
+    if not isinstance(old_markers, list):
+        raise RuntimeError("回执的检测域名形状异常，不能恢复规则所有权。")
+    try:
+        markers = set(PROBE_DOMAINS).union(valid_probe_domain(value) for value in old_markers)
+    except ValueError as error:
+        raise RuntimeError("回执的检测域名无效，不能恢复规则所有权。") from error
+    expected_scope = _inbound_scope(expected[0])
+    if (expected_scope is None or not all(isinstance(rule, dict) and
+            _guard_role(rule, role, scope=expected_scope, probe_markers=markers)
+            for rule, role in zip(expected, roles))):
+        raise RuntimeError("回执不是本脚本的五条 guard 规则，不能据此恢复所有权。")
+    # 旧回执必须记载我们原本创建的两个固定tag；首次运行遇到同名规则
+    # 仍拒绝接管，不能通过碰巧相同的配置建立所有权。
+    leased = managed["rule_sets"]
+    if (len(leased) != 2 or not all(isinstance(item, dict) and isinstance(item.get("tag"), str) for item in leased) or
+            {item["tag"] for item in leased} != set(RULE_URLS) or
+            not all(isinstance(item, dict) and item.get("type") == "remote" and
+                    item.get("url") == RULE_URLS.get(item.get("tag")) for item in leased)):
+        raise RuntimeError("回执缺少本脚本原有的两个中国 rule-set tag，不能接管当前规则集。")
+    if managed["dns_servers"] not in ([], [{"type": "local", "tag": DNS_TAG}]):
+        raise RuntimeError("回执的 DNS 所有权记录不是本脚本创建的 local server，不能据此删除当前解析器。")
+    route, dns = _section(config, "route"), _section(config, "dns")
+    rules, sets, servers = _array(route, "rules"), _array(route, "rule_set"), _array(dns, "servers")
+    set_indices = []
+    for tag in RULE_URLS:
+        indices = [index for index, item in enumerate(sets) if tag in _tags(item)]
+        if len(indices) != 1:
+            raise RuntimeError(f"保留的 rule-set tag {tag} 当前找到 {len(indices)} 项（可能已改名或重复），不能唯一确认自有区域。")
+        if _tags(sets[indices[0]]) != [tag]:
+            raise RuntimeError("保留的 rule-set tag " + tag + " 合并了其他 tag，不能删除其外来别名。")
+        set_indices.extend(indices)
+    # 扫描完整的五条旧规则只产生线性数量的起点，不扫描每个动作后配对
+    # 猜测身份。只有整个内容未变的连续块才有可迁移的历史依据。
+    starts = [index for index in range(max(0, len(rules) - len(expected) + 1))
+              if rules[index:index + len(expected)] == expected]
+    if len(starts) > 1:
+        raise RuntimeError(f"完整旧 guard 连续块当前找到 {len(starts)} 处，存在归属歧义，未选择或删除任何副本。")
+    if starts:
+        indices = tuple(range(starts[0], starts[0] + len(expected)))
+    else:
+        if len(rules) < len(expected):
+            raise RuntimeError("找不到完整旧 guard 连续块，当前规则不足五条，无法证明自有区域，未删除任何规则。")
+        # 参数编辑只检查原开头固定的五条。若原项增加 matcher、移位或
+        # 换了身份范围，不能再从后面的同 action 规则中挑一个替代项。
+        for index, role in enumerate(roles):
+            if not _guard_role(rules[index], role, scope=expected_scope, probe_markers=markers):
+                raise RuntimeError(
+                    f"找不到完整旧 guard 连续块，原开头第 {index + 1} 条 {role} 身份约束不符"
+                    "（额外/未知匹配字段、入站范围不一致、角色/检测标记变化或外来规则穿插）；"
+                    "存在归属歧义，未扫描后续替代候选，未删除任何规则。")
+        for position, tag in ((2, DOMAIN_TAG), (4, IP_TAG)):
+            references = [index for index, rule in enumerate(rules) if _contains_reference(rule, tag)]
+            if references != [position]:
+                raise RuntimeError(
+                    f"参数编辑模式下保留的 {tag} 当前有 {len(references)} 处 guard 引用，"
+                    "存在归属歧义；不能接管原开头的外来块或借用 tag 的其他规则。")
+        indices = tuple(range(len(expected)))
+    # DNS项仍仅凭完整相等证明所有权；不把管理员改造的解析器强制改回local。
+    _remove_owned_items(servers, managed["dns_servers"], label="DNS server")
+    return {"rules": [copy.deepcopy(rules[index]) for index in indices],
+            "rule_indices": indices, "rule_sets": [copy.deepcopy(sets[index]) for index in set_indices],
+            "rule_set_indices": set_indices, "dns_servers": copy.deepcopy(managed["dns_servers"])}
+
+
 def build_plan(config, inbound_tags, probe_outbound, core_version, *, previous=None,
                probe_domains=PROBE_DOMAINS, initial_paths=None):
     """纯函数：保留完整 base JSON、原规则及顺序，只在前面加入托管块。
 
     route.rules 没有 tag/comment 字段，因此不能添加假的识别字段。
-    回执保存精确规则前缀，重复运行仅替换那个未被编辑的前缀。
+    回执记录历史所有权；完整旧五规则可唯一定位迁移，原开头的连续
+    五条允许固定身份约束内的参数编辑；不能证明的穿插或同时移位/编辑
+    保留并停止，不扫描外来薄候选作为旧项的替代品。
     """
     parse_version(core_version)
     if not isinstance(config, dict):
@@ -228,17 +372,11 @@ def build_plan(config, inbound_tags, probe_outbound, core_version, *, previous=N
     old_rules, rule_sets, dns_servers = (_array(route, "rules"), _array(route, "rule_set"),
                                          _array(dns, "servers"))
     if previous is not None:
-        if (not isinstance(previous, dict) or previous.get("owner") != OWNER or
-                previous.get("schema") != SCHEMA or not isinstance(previous.get("managed"), dict)):
-            raise RuntimeError("路由回执格式或所有权异常。")
-        managed = previous["managed"]
-        if any(not isinstance(managed.get(key), list) for key in ("rules", "rule_sets", "dns_servers")):
-            raise RuntimeError("路由回执缺少完整托管块。")
-        prefix = managed["rules"]
-        if not prefix or old_rules[:len(prefix)] != prefix:
-            raise RuntimeError("此前托管规则前缀已被编辑或移动，未扫描删除其他路由。")
-        old_rules = old_rules[len(prefix):]
-        rule_sets = _remove_owned_items(rule_sets, managed["rule_sets"], label="规则集")
+        managed = live_managed_block(result, previous)
+        indices = set(managed["rule_indices"])
+        old_rules = [rule for index, rule in enumerate(old_rules) if index not in indices]
+        set_indices = set(managed["rule_set_indices"])
+        rule_sets = [item for index, item in enumerate(rule_sets) if index not in set_indices]
         dns_servers = _remove_owned_items(dns_servers, managed["dns_servers"], label="DNS server")
         residual = copy.deepcopy(result)
         residual["route"] = dict(route, rules=old_rules, rule_set=rule_sets)
@@ -741,6 +879,37 @@ class RouteGuard:
         self.say("请用客户端分别验证一个中国域名、中国 IPv4/IPv6 与检测域名；真实访问结果尚未自动测验。")
         return receipt
 
+    def refresh_active(self, previous, plan, endpoint, service, api, snapshot, inventory, hashes):
+        """完全no-op也同步同实例元数据；历史备份与未决审计字段保留。
+
+        不发save、不强制核心重建。先再读实际配置、对象清单与运行状态，
+        然后核对私有回执仍是本次读取的active版本，避免覆盖另一个intent。
+        """
+        if not previous or previous.get("status") != "active":
+            raise RuntimeError("无变更元数据同步仅适用于同实例的 active 回执，不能改写未决 intent。")
+        latest, current_inventory, current_core = load_snapshot(api), load_inventory(api), core_status(api)
+        if (latest.config != snapshot.config or latest.stamp != snapshot.stamp or
+                current_inventory != inventory or not current_core["running"] or current_core["maintenance"] or
+                current_core["core_version"] != plan["parameters"]["core_version"]):
+            raise RuntimeError("无变更复核时 S-UI 配置、对象或核心状态已改变，未同步旧元数据。")
+        receipt = self.existing()
+        if (receipt != previous or receipt.get("status") != "active" or receipt.get("service") != service.unit or
+                receipt.get("db_folder") != str(service.db_folder)):
+            raise RuntimeError("路由回执已改变或属于另一实例，未覆盖新回执或未决 intent。")
+        updated = copy.deepcopy(receipt)
+        parameters = copy.deepcopy(updated.get("parameters", {}))
+        managed = copy.deepcopy(updated.get("managed", {}))
+        if not isinstance(parameters, dict) or not isinstance(managed, dict):
+            raise RuntimeError("active 回执的参数或托管元数据格式异常。")
+        parameters.update(copy.deepcopy(plan["parameters"]))
+        managed.update(copy.deepcopy(plan["managed"]))
+        updated.update(endpoint=asdict(endpoint), binary=str(service.binary), parameters=parameters,
+                       managed=managed, seed_sha256=copy.deepcopy(hashes), target_hash=fingerprint(latest.config),
+                       observed_core=current_core, verified_at=self.clock().isoformat())
+        private_json(self.receipt_path, updated)
+        self.say("现有配置与计划完全相同，已同步当前入口、核心版本和核验元数据；无需保存或重建核心。")
+        return updated
+
     def backup_config(self, receipt, name):
         folder = Path(receipt["backup"])
         _safe_parents(folder)
@@ -828,7 +997,21 @@ class RouteGuard:
             initial = core_status(api)
             if not initial["running"] or initial["maintenance"]:
                 raise RuntimeError("核心未运行或处于维护模式；尚未写入配置。")
-            tags, outbound, domains = self.selection(args, inventory, previous)
+            preferences = previous
+            if previous:
+                # 交互默认值来自当前可证明的块；回执只提供历史所有权，
+                # 不让旧出站tag或旧检测域名覆盖管理员已经修改的实际值。
+                current = live_managed_block(snapshot.config, previous)
+                probe = current["rules"][0]
+                preferences = copy.deepcopy(previous)
+                values = copy.deepcopy(preferences.get("parameters", {}))
+                if not isinstance(values, dict):
+                    raise RuntimeError("active 回执参数格式异常，未生成更新候选。")
+                values.update(probe_outbound=probe["outbound"], probe_domains=probe["domain"])
+                if isinstance(values["probe_domains"], str):
+                    values["probe_domains"] = [values["probe_domains"]]
+                preferences["parameters"] = values
+            tags, outbound, domains = self.selection(args, inventory, preferences)
             folder = self.folder()
             private_json(folder / "base-before.json", snapshot.config)
             private_json(folder / "receipt-before.json", previous or {})
@@ -859,8 +1042,7 @@ class RouteGuard:
                 self.syntax_check(binary, checked_plan, seeds, folder)
             self.show_plan(plan, folder, snapshot.stamp)
             if plan["config"] == snapshot.config:
-                self.say("现有托管配置与计划完全相同，无需重新保存或重建核心。")
-                return previous
+                return self.refresh_active(previous, plan, endpoint, service, api, snapshot, inventory, hashes)
             # 一键菜单仍展示具体可审核的候选文件；环境/参数已授权的读取与
             # 备份都完成之后才要求 APPLY，不在此前打断成一串确认问题。
             answer = self.host.ask("确认保存以上路由配置，输入 APPLY（其他输入返回菜单）")
@@ -881,6 +1063,11 @@ class RouteGuard:
                        "before_hash": fingerprint(snapshot.config), "target_hash": fingerprint(plan["config"]),
                        "baseline": baseline, "parameters": plan["parameters"], "managed": plan["managed"],
                        "seed_sha256": hashes, "created_at": self.clock().isoformat()}
+            # 共享锁约束本脚本的合作进程，不能假定外部程序也持有它。候选
+            # 展示和确认期间若回执被换成另一个未决 intent，必须保留那个
+            # 原操作，不能只复核 API 配置后覆盖回执并提交第二次保存。
+            if self.existing() != previous:
+                raise RuntimeError("路由回执已被并发修改，未覆盖新回执或未决 intent，也未提交旧计划。")
             private_json(self.receipt_path, receipt)  # durable intent 必须早于 POST。
             self.say("正在原生保存 base config，并等待核心重新启动的可观察证据…")
             response_unknown = False

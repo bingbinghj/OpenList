@@ -49,7 +49,7 @@ jobs:
         working-directory: script/reality-site-src
         # 仅在临时测试目录验证 root 权限、原子写入、锁和安装接线；API/systemd 使用模拟器。
         # 真实 systemd-analyze 只解析自然月日历，不启动实际服务或接触面板。
-        run: sudo python3 -B -m unittest -v test_monthly.PrivateFileTests test_monthly_setup
+        run: sudo python3 -B -m unittest -v test_monthly.PrivateFileTests test_monthly_setup test_monthly_live_state
       - name: Validate S-UI routing private files and recovery as Linux root
         working-directory: script/reality-site-src
         # 路由安装与恢复只使用临时夹具及模拟 S-UI API/checker，不访问 VPS 或真实面板。

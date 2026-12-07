@@ -34,17 +34,22 @@ class MenuFlowTests(unittest.TestCase):
         self.deployments = []
         self.loaded_settings = []
         self.audit_scopes = []
+        self.monthly_status_arguments = []
         self.status_effect = None
         self.settings_effect = None
         self.original_deployment = m.Deployment
         self.stack.enter_context(patch.object(m, "Deployment", side_effect=self.deployment))
         kernel = SimpleNamespace(upgrade=self.kernel_upgrade, cleanup=self.kernel_cleanup)
         self.stack.enter_context(patch.object(m, "KernelManager", return_value=kernel))
-        monthly = SimpleNamespace(status=lambda: self.events.append("monthly-status"),
+        monthly = SimpleNamespace(status=self.monthly_status,
             setup=lambda settings, args: self.events.append("monthly-setup"),
             stop=lambda: self.events.append("monthly-stop"),
             acknowledge=lambda args: self.events.append("monthly-acknowledge"))
         self.stack.enter_context(patch.object(m, "SuiMonthlyManager", return_value=monthly))
+
+    def monthly_status(self, args=None):
+        self.monthly_status_arguments.append(args)
+        self.events.append("monthly-status")
 
     @staticmethod
     def unexpected_system_call(args, **kwargs):
@@ -188,11 +193,21 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["monthly-status", "status"])
         self.assertEqual(ask.call_count, 5)
+        self.assertEqual(len(self.monthly_status_arguments), 1)
+        self.assertEqual(self.monthly_status_arguments[0].action, "sui-monthly-status")
 
     def test_direct_monthly_menu_can_repeat_then_finish_with_zero(self):
-        result, _ = self.invoke(["2", "2", "0"], ["sui-monthly-menu"])
+        address = "https://panel.example.com:12095/private-panel/"
+        result, _ = self.invoke(["2", "2", "0"], ["sui-monthly-menu", "--sui-service",
+                                                  "custom-sui.service", "--sui-url", address])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["monthly-status", "monthly-status"])
+        self.assertEqual(len(self.monthly_status_arguments), 2)
+        for args in self.monthly_status_arguments:
+            self.assertEqual(args.action, "sui-monthly-status")
+            self.assertEqual(args.sui_service, "custom-sui.service")
+            self.assertEqual(args.sui_url, address)
+        self.assertIsNot(self.monthly_status_arguments[0], self.monthly_status_arguments[1])
 
     def test_action_failure_finishes_finally_before_next_action(self):
         calls = [0]

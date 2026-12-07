@@ -95,7 +95,7 @@ class RoutePlanTests(unittest.TestCase):
         self.assertEqual(modified["config"]["dns"]["servers"], first["config"]["dns"]["servers"])
         self.assertEqual(modified["managed"]["rules"][0]["inbound"], ["tuic-v4"])
 
-    def test_modified_or_moved_managed_prefix_is_a_conflict(self):
+    def test_modified_or_moved_managed_block_uses_live_rules_and_preserves_foreign_rules(self):
         first = plan()
         receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
         for change in ("edit", "move"):
@@ -104,8 +104,279 @@ class RoutePlanTests(unittest.TestCase):
                 config["route"]["rules"][0]["port"] = [443]
             else:
                 config["route"]["rules"].insert(0, {"action": "sniff"})
-            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "前缀"):
+            frozen = copy.deepcopy(config)
+            with self.subTest(change=change):
+                updated = plan(config, receipt)
+                self.assertEqual(updated["managed"]["rules"], first["managed"]["rules"])
+                foreign = [{"action": "sniff"}] if change == "move" else []
+                self.assertEqual(updated["config"]["route"]["rules"][5:], foreign + original()["route"]["rules"])
+                self.assertEqual(config, frozen, "恢复所有权不能原地删改当前配置")
+
+    def test_interleaved_foreign_rules_cannot_be_auto_assembled_into_an_owned_block(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        foreign = [{"domain_suffix": ["example.net"], "action": "route", "outbound": "other"},
+                   {"inbound": ["unrelated"], "action": "sniff"},
+                   {"inbound": ["vless-v4", "tuic-v6"], "rule_set": ["foreign"],
+                    "port": [8080], "action": "reject"}]
+        config["route"]["rules"] = [foreign[0], *config["route"]["rules"][:2], foreign[1],
+                                     config["route"]["rules"][2], foreign[2], *config["route"]["rules"][3:]]
+        external_set = {"tag": "foreign", "type": "inline", "rules": [{"domain_suffix": ["example.net"]}]}
+        config["route"]["rule_set"].insert(1, external_set)
+        frozen = copy.deepcopy(config)
+        with self.assertRaisesRegex(RuntimeError, "外来规则穿插.*归属歧义"):
+            plan(config, receipt)
+        self.assertEqual(config, frozen, "不自动拼接穿插的自有块，全部外来规则/规则集必须保持原样")
+
+    def test_exact_moved_contiguous_block_preserves_all_outer_rules_and_foreign_sets(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        foreign = [{"inbound": ["vless-v4", "tuic-v6"], "domain": ["www.google.com"],
+                    "port": [443], "action": "route", "outbound": "foreign-direct"},
+                   {"inbound": ["unrelated"], "action": "sniff"},
+                   {"inbound": ["vless-v4", "tuic-v6"], "rule_set": [guard.DOMAIN_TAG],
+                    "port": [8080], "action": "reject"}]
+        # 旧连续五块完整不变时能定位整个块，不会把前后的通用动作、
+        # 甚至借用 CN tag 的外来规则混入剥离索引。
+        config["route"]["rules"] = [*original()["route"]["rules"], *foreign[:2],
+                                     *first["managed"]["rules"], foreign[2]]
+        external_set = {"tag": "foreign", "type": "inline", "rules": [{"domain_suffix": ["example.net"]}]}
+        config["route"]["rule_set"].insert(1, external_set)
+        frozen = copy.deepcopy(config)
+        updated = plan(config, receipt)
+        self.assertEqual(updated["config"]["route"]["rules"][5:], original()["route"]["rules"] + foreign)
+        self.assertEqual(updated["config"]["route"]["rule_set"][0], external_set)
+        self.assertEqual(config, frozen)
+
+    def test_live_outbound_tag_sniff_resolve_and_reserved_set_fields_can_be_updated(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        config["route"]["rules"][0]["outbound"] = "renamed-direct"
+        config["route"]["rules"][1].update(sniffer=["tls"], timeout="1s")
+        config["route"]["rules"][3].update(strategy="prefer_ipv6", timeout="2s")
+        config["route"]["rule_set"][0] = {"type": "inline", "tag": guard.DOMAIN_TAG, "rules": [{"domain_suffix": ["cn"]}]}
+        config["route"]["rule_set"][1].update(url="https://example.net/current-cn.srs", update_interval="6h")
+        updated = plan(config, receipt)
+        self.assertEqual(updated, first)
+
+    def test_duplicate_roles_inside_guard_stop_without_guessing_which_rule_to_delete(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for index in (1, 2, 3):
+            config = copy.deepcopy(first["config"])
+            config["route"]["rules"].insert(index, copy.deepcopy(config["route"]["rules"][index]))
+            frozen = copy.deepcopy(config)
+            with self.subTest(role=index), self.assertRaisesRegex(RuntimeError, "归属歧义"):
                 plan(config, receipt)
+            self.assertEqual(config, frozen)
+
+    def test_two_exact_complete_old_blocks_are_ambiguous_and_neither_is_deleted(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        config["route"]["rules"].extend(copy.deepcopy(first["managed"]["rules"]))
+        frozen = copy.deepcopy(config)
+        with self.assertRaisesRegex(RuntimeError, "完整旧 guard 连续块当前找到 2.*归属歧义"):
+            plan(config, receipt)
+        self.assertEqual(config, frozen)
+
+    def test_reserved_set_rename_or_alias_does_not_transfer_ownership(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for value, message in (("renamed-cn", "可能已改名或重复"),
+                               ([guard.DOMAIN_TAG, "foreign-alias"], "不能删除其外来别名")):
+            config = copy.deepcopy(first["config"])
+            config["route"]["rule_set"][0]["tag"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, message):
+                plan(config, receipt)
+
+    def test_mixed_inbound_scope_or_unknown_guard_matchers_are_ambiguous(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for change, message in (("scope", "入站范围不一致"), ("matcher", "未知匹配字段")):
+            config = copy.deepcopy(first["config"])
+            if change == "scope":
+                config["route"]["rules"][4]["inbound"] = ["vless-v4"]
+            else:
+                config["route"]["rules"][2]["domain_suffix"] = ["example.cn"]
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, message):
+                plan(config, receipt)
+
+    def test_legal_extra_matchers_cannot_hide_an_owned_rule_behind_a_foreign_role(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        # matcher 都是合法 sing-box 字段；不符合生成器的薄形状，不代表
+        # 原规则已经失去历史所有权。不能过滤掉它后误删另一条薄外来规则。
+        cases = ((0, {"network": "tcp"}), (1, {"network": "tcp"}),
+                 (2, {"domain_suffix": ["example.cn"]}), (3, {"network": "tcp"}),
+                 (4, {"ip_cidr": ["192.0.2.0/24"]}))
+        for index, matcher in cases:
+            config = copy.deepcopy(first["config"])
+            rules = config["route"]["rules"]
+            rules[index].update(matcher)
+            foreign = copy.deepcopy(first["managed"]["rules"][index])
+            if index == 0:
+                foreign.update(domain=["www.google.com"], port=[443], outbound="foreign-direct")
+            elif index == 1:
+                foreign.update(sniffer=["tls"], timeout="9s")
+            elif index == 3:
+                foreign.update(strategy="prefer_ipv4", timeout="9s")
+            else:
+                foreign.update(method="drop", no_drop=False)
+            rules.insert(index + 1, foreign)
+            frozen_config, frozen_receipt = copy.deepcopy(config), copy.deepcopy(receipt)
+            with self.subTest(role=index), self.assertRaisesRegex(RuntimeError, "归属歧义"):
+                plan(config, receipt)
+            self.assertEqual(config, frozen_config)
+            self.assertEqual(receipt, frozen_receipt)
+
+    def test_inbound_scope_edit_cannot_hide_an_owned_rule_behind_foreign_old_scope(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for index in (0, 1, 3):
+            for scope in (["vless-v4"], ["renamed-inbound"]):
+                config = copy.deepcopy(first["config"])
+                rules = config["route"]["rules"]
+                rules[index]["inbound"] = scope
+                foreign = copy.deepcopy(first["managed"]["rules"][index])
+                if index == 0:
+                    foreign.update(domain=["www.google.com"], port=[443], outbound="foreign-direct")
+                rules.insert(index + 1, foreign)
+                frozen = copy.deepcopy(config)
+                with self.subTest(role=index, scope=scope), self.assertRaisesRegex(RuntimeError, "归属歧义"):
+                    plan(config, receipt)
+                self.assertEqual(config, frozen)
+
+    def test_probe_marker_replacement_cannot_hide_the_owned_probe(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        rules = config["route"]["rules"]
+        rules[0]["domain"] = ["new-custom-probe.example.org"]
+        foreign = {"inbound": ["vless-v4", "tuic-v6"], "domain": ["www.google.com"],
+                   "port": [443], "action": "route", "outbound": "existing-direct"}
+        rules.insert(1, foreign)
+        frozen = copy.deepcopy(config)
+        with self.assertRaisesRegex(RuntimeError, "probe.*检测标记.*归属歧义"):
+            plan(config, receipt)
+        self.assertEqual(config, frozen)
+
+    def test_unpaired_shadows_near_guard_are_not_hidden_by_one_valid_pair(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for role in ("probe", "sniff"):
+            config = copy.deepcopy(first["config"])
+            rules = config["route"]["rules"]
+            if role == "probe":
+                # 原 probe 移到 sniff 之后；插入外来 probe 后仍只有一组
+                # 有序 probe/sniff，但不能因此把外来 probe 当成自有项。
+                owned = rules.pop(0)
+                rules.insert(1, owned)
+                rules.insert(0, copy.deepcopy(first["managed"]["rules"][0]))
+            else:
+                owned = rules.pop(1)
+                rules.insert(0, owned)
+                foreign = copy.deepcopy(first["managed"]["rules"][1])
+                foreign.update(sniffer=["tls"], timeout="9s")
+                rules.insert(2, foreign)
+            frozen = copy.deepcopy(config)
+            with self.subTest(role=role), self.assertRaisesRegex(RuntimeError, "归属歧义"):
+                plan(config, receipt)
+            self.assertEqual(config, frozen)
+
+    def test_foreign_reserved_cn_reference_is_ambiguous_in_parameter_edit_mode(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for role, tag in ((2, guard.DOMAIN_TAG), (4, guard.IP_TAG)):
+            for action in ("reject", "route"):
+                config = copy.deepcopy(first["config"])
+                config["route"]["rules"][0]["port"] = [443]  # 原前缀参数有编辑，旧完整块已不存在。
+                foreign = {"inbound": ["unrelated"], "rule_set": [tag],
+                           "port": [8080], "action": action}
+                if action == "route":
+                    foreign["outbound"] = "foreign-direct"
+                config["route"]["rules"].insert(5, foreign)
+                frozen = copy.deepcopy(config)
+                with self.subTest(tag=tag, action=action), self.assertRaisesRegex(RuntimeError, "参数编辑模式.*2.*归属歧义"):
+                    plan(config, receipt)
+                self.assertEqual(config, frozen)
+
+    def test_scope_and_parameters_changed_together_cannot_transfer_role_ownership(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        for role in ("sniff", "probe"):
+            config = copy.deepcopy(first["config"])
+            rules = config["route"]["rules"]
+            if role == "sniff":
+                rules[1].update(inbound=["renamed-only"], sniffer=["tls"], timeout="1s")
+                foreign = {"inbound": ["vless-v4", "tuic-v6"], "action": "sniff",
+                           "sniffer": ["tls"], "timeout": "9s"}
+                rules.insert(2, foreign)
+            else:
+                rules[0].pop("inbound")
+                rules[0]["outbound"] = "renamed-direct"
+                foreign = {"inbound": ["vless-v4", "tuic-v6"], "domain": ["www.google.com"],
+                           "port": [443], "action": "route", "outbound": "existing-direct"}
+                rules.insert(1, foreign)
+            frozen = copy.deepcopy(config)
+            with self.subTest(role=role), self.assertRaisesRegex(RuntimeError, "身份约束不符.*归属歧义"):
+                plan(config, receipt)
+            self.assertEqual(config, frozen)
+
+    def test_edited_block_cannot_be_moved_and_then_reassembled_from_later_candidates(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        config["route"]["rules"][0]["port"] = [443]
+        config["route"]["rules"].insert(0, {"action": "sniff"})
+        frozen = copy.deepcopy(config)
+        with self.assertRaisesRegex(RuntimeError, "原开头第 1 条.*归属歧义"):
+            plan(config, receipt)
+        self.assertEqual(config, frozen)
+
+    def test_new_compatible_prefix_cannot_claim_an_edited_old_guard_moved_after_it(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        old = copy.deepcopy(first["managed"]["rules"])
+        old[1].update(sniffer=["tls"], timeout="1s")
+        foreign = copy.deepcopy(first["managed"]["rules"])
+        foreign[0].update(outbound="foreign-direct", port=[443])
+        config["route"]["rules"] = foreign + old + original()["route"]["rules"]
+        frozen = copy.deepcopy(config)
+        with self.assertRaisesRegex(RuntimeError, "参数编辑模式.*2.*归属歧义"):
+            plan(config, receipt)
+        self.assertEqual(config, frozen, "兼容前缀也不能接管后方旧块的 CN tag 所有权")
+
+    def test_unrelated_generic_scoped_rules_after_guard_are_kept(self):
+        first = plan()
+        receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": first["managed"]}
+        config = copy.deepcopy(first["config"])
+        unrelated = [copy.deepcopy(first["managed"]["rules"][0]),
+                     copy.deepcopy(first["managed"]["rules"][1]),
+                     copy.deepcopy(first["managed"]["rules"][3])]
+        unrelated[2].pop("server", None)
+        config["route"]["rules"].extend(unrelated)
+        updated = plan(config, receipt)
+        self.assertEqual(updated["config"]["route"]["rules"][5:], original()["route"]["rules"] + unrelated)
+
+    def test_corrupt_receipt_cannot_claim_current_foreign_rules(self):
+        first = plan()
+        for change in ("rules", "domain", "lease", "dns"):
+            receipt = {"owner": guard.OWNER, "schema": guard.SCHEMA, "managed": copy.deepcopy(first["managed"])}
+            if change == "rules":
+                receipt["managed"]["rules"].pop()
+            elif change == "domain":
+                receipt["managed"]["rules"][0]["domain"] = [{"not": "a-domain"}]
+            elif change == "lease":
+                receipt["managed"]["rule_sets"][0]["tag"] = [guard.DOMAIN_TAG]
+            else:
+                receipt["managed"]["dns_servers"] = [{"type": "local", "tag": "foreign-dns"}]
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                plan(first["config"], receipt)
 
     def test_nonowned_rule_set_and_dns_names_are_never_taken_over(self):
         config = original()
@@ -174,6 +445,7 @@ class FakeAPI:
     def __init__(self, clock):
         self.clock = clock
         self.config = original()
+        self.version = "1.14.7"
         self.inventory = {"inbounds": [
             {"id": 1, "type": "vless", "tag": "vless-v4", "enable": True},
             {"id": 2, "type": "tuic", "tag": "tuic-v6", "enable": True},
@@ -202,7 +474,7 @@ class FakeAPI:
             return {name: copy.deepcopy(self.inventory[name])}
         if name == "status?r=sys,sbd":
             uptime = max(0, int(self.clock.elapsed - self.start_monotonic)) if self.running else 0
-            return {"sys": {"coreVersion": "1.14.7"}, "sbd": {"running": self.running,
+            return {"sys": {"coreVersion": self.version}, "sbd": {"running": self.running,
                     "maintenance": self.maintenance, "stats": {"Uptime": uptime}}}
         if name == "save":
             self.saves.append(copy.deepcopy(form))
@@ -587,6 +859,116 @@ class InstallationTests(unittest.TestCase):
         repeated = self.install()
         self.assertEqual(repeated["target_hash"], first["target_hash"])
         self.assertEqual(len(self.api.saves), 1)
+
+    def test_noop_refreshes_live_endpoint_core_and_verification_preserving_history_and_opaque_fields(self):
+        first = self.install()
+        first["pending_journal"] = {"opaque_audit": ["retain", {"id": 7}]}
+        first["parameters"]["opaque_parameter"] = "retain"
+        first["managed"]["opaque_managed"] = {"retain": True}
+        guard.private_json(self.manager.receipt_path, first)
+        baseline, backup, before_hash = copy.deepcopy(first["baseline"]), first["backup"], first["before_hash"]
+        self.clock.sleep(3)
+        self.api.version = "1.14.8"
+        self.args.sui_url = "https://new-panel.example.com:2096/current-path/"
+        self.args.sui_connect = "::1"
+        repeated = self.install()
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(repeated["endpoint"]["host"], "new-panel.example.com")
+        self.assertEqual(repeated["endpoint"]["port"], 2096)
+        self.assertEqual(repeated["endpoint"]["path"], "/current-path/")
+        self.assertEqual(repeated["endpoint"]["connect"], "::1")
+        self.assertEqual(repeated["parameters"]["core_version"], "1.14.8")
+        self.assertEqual(repeated["observed_core"]["core_version"], "1.14.8")
+        self.assertNotEqual(repeated["verified_at"], first["verified_at"])
+        self.assertEqual(repeated["backup"], backup)
+        self.assertEqual(repeated["baseline"], baseline)
+        self.assertEqual(repeated["before_hash"], before_hash)
+        self.assertEqual(repeated["pending_journal"], first["pending_journal"])
+        self.assertEqual(repeated["parameters"]["opaque_parameter"], "retain")
+        self.assertEqual(repeated["managed"]["opaque_managed"], {"retain": True})
+
+    def test_current_guard_preferences_replace_old_receipt_values_without_rewriting_identical_config(self):
+        first = self.install()
+        self.api.inventory["outbounds"][0]["tag"] = "current-direct"
+        self.api.inventory["outbounds"].append({"id": 9, "type": "direct", "tag": "second-direct"})
+        self.api.config["route"]["rules"][0]["outbound"] = "current-direct"
+        self.api.config["route"]["rules"][0]["domain"].append("current-probe.example.org")
+        for item in self.api.config["route"]["rule_set"]:
+            item["http_client"]["detour"] = "current-direct"
+        frozen = copy.deepcopy(self.api.config)
+        self.args.sui_probe_outbound, self.args.sui_probe_domains = None, None
+        self.answer.side_effect = lambda prompt, default="": default or "APPLY"
+        repeated = self.install()
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(self.api.config, frozen)
+        self.assertEqual(first["parameters"]["probe_outbound"], "existing-direct")
+        self.assertEqual(repeated["parameters"]["probe_outbound"], "current-direct")
+        self.assertIn("current-probe.example.org", repeated["parameters"]["probe_domains"])
+        self.assertEqual(repeated["target_hash"], guard.fingerprint(frozen))
+
+    def test_noop_concurrent_config_change_keeps_original_receipt_and_does_not_save(self):
+        self.install()
+        previous_bytes = self.manager.receipt_path.read_bytes()
+        display = self.manager.show_plan
+        def edited_during_display(*args):
+            display(*args)
+            self.api.config["log"]["level"] = "info"
+            self.api.stamp += 1
+        self.manager.show_plan = edited_during_display
+        with self.assertRaisesRegex(RuntimeError, "无变更复核"):
+            self.install()
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(self.manager.receipt_path.read_bytes(), previous_bytes)
+
+    def test_noop_cannot_overwrite_a_new_pending_intent_written_after_initial_read(self):
+        first = self.install()
+        pending = copy.deepcopy(first)
+        pending.update(status="pending", pending_nonce="other-live-intent")
+        pending_bytes = None
+        display = self.manager.show_plan
+        def pending_during_display(*args):
+            nonlocal pending_bytes
+            display(*args)
+            guard.private_json(self.manager.receipt_path, pending)
+            pending_bytes = self.manager.receipt_path.read_bytes()
+        self.manager.show_plan = pending_during_display
+        with self.assertRaisesRegex(RuntimeError, "未决 intent"):
+            self.install()
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(self.manager.receipt_path.read_bytes(), pending_bytes)
+
+    def test_save_cannot_overwrite_a_new_pending_intent_written_after_initial_read(self):
+        first = self.install()
+        pending = copy.deepcopy(first)
+        pending.update(status="pending", pending_nonce="other-live-intent")
+        pending_bytes = None
+        frozen_config = copy.deepcopy(self.api.config)
+        self.args.sui_inbound_tags = "vless-v4"  # 候选有实际改动，必须进入保存分支。
+        display = self.manager.show_plan
+        def pending_during_display(*args):
+            nonlocal pending_bytes
+            display(*args)
+            guard.private_json(self.manager.receipt_path, pending)
+            pending_bytes = self.manager.receipt_path.read_bytes()
+        self.manager.show_plan = pending_during_display
+        with self.assertRaisesRegex(RuntimeError, "未决 intent"):
+            self.install()
+        self.assertEqual(len(self.api.saves), 1, "保存分支不能覆盖新 intent 并发起第二次 POST")
+        self.assertEqual(self.api.config, frozen_config)
+        self.assertEqual(self.manager.receipt_path.read_bytes(), pending_bytes)
+        self.assertEqual(guard.private_read(self.manager.receipt_path)["pending_nonce"], "other-live-intent")
+
+    def test_existing_pending_is_not_adapted_to_live_edits_or_new_endpoint_metadata(self):
+        self.api.restart_mode = "skip"
+        with self.assertRaises(RuntimeError):
+            self.install()
+        pending_bytes = self.manager.receipt_path.read_bytes()
+        self.api.config["route"]["rules"][0]["port"] = [443]
+        self.args.sui_url = "http://other-panel.example.com:2195/new-path/"
+        with self.assertRaisesRegex(RuntimeError, "未重发"):
+            self.install()
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(self.manager.receipt_path.read_bytes(), pending_bytes)
 
     def test_nonroot_sui_seed_readability_is_checked_without_relaxing_private_files(self):
         self.service = host.SuiService(self.service.unit, self.service.binary, self.service.db_folder,

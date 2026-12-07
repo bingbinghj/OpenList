@@ -46,6 +46,7 @@ class MonthlySetupTests(unittest.TestCase):
         self.fail_disable = False
         self.execute_catchup = False
         self.catchup_results = []
+        self.prompts = []
         self.now = monthly.instant("2026-12-07T18:00:00+08:00")
         self.secret = "monthly-test-token-not-a-production-secret"
         self.api = PanelAPI([monthly.client(autoReset=True, delayStart=True), monthly.client(2)])
@@ -72,7 +73,7 @@ class MonthlySetupTests(unittest.TestCase):
         self.settings = m.Settings(domain="files.example.com")
         self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(patch.dict(os.environ, {"SUI_API_TOKEN": self.secret}))
-        self.stack.enter_context(patch.object(m, "ask", return_value="INSTALL"))
+        self.stack.enter_context(patch.object(m, "ask", side_effect=self.answer))
         self.stack.enter_context(patch.object(self.module, "API", self.api_factory))
         if os.name != "posix":
             original_private = m.SuiMonthlyManager.private
@@ -87,6 +88,16 @@ class MonthlySetupTests(unittest.TestCase):
             self.stack.enter_context(patch.object(self.module, "write_private_json", m.save_json))
             self.stack.enter_context(patch.object(self.manager, "durable_token",
                 side_effect=lambda value: m.write(self.paths.sui_monthly_token, value + "\n", 0o600)))
+
+    def answer(self, prompt, default=""):
+        # 实际 ask 的回车会采用 default；不能把 INSTALL 当成用户 ID、
+        # 日期或时区，只有明确的提交确认才回答对应确认词。
+        self.prompts.append((prompt, default))
+        if "REPLACE" in prompt:
+            return "REPLACE"
+        if "INSTALL" in prompt:
+            return "INSTALL"
+        return default
 
     @contextlib.contextmanager
     def lock(self):

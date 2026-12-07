@@ -274,6 +274,45 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(api.data, before)
         self.assertEqual(api.saves, [])
 
+    def test_reviewed_existing_plan_can_disable_flags_with_elapsed_first_without_reset(self):
+        # 历史 first 仅作为既有计划的锚点。审核迁移只关原生开关，不能趁此
+        # 清掉本月已产生的流量、推进到期或恢复旧额度/密码/名称。
+        api = FakeAPI([client(autoReset=True, delayStart=True, name="current-user",
+                              volume=1024 ** 4)])
+        before = copy.deepcopy(api.data[1])
+        cfg = config(first_reset="2025-12-20T00:00:00")
+        outcome = m.prepare_selected(cfg, api, instant("2026-12-20T00:00:01+08:00"),
+                                     allow_elapsed=True)
+        self.assertEqual(outcome["changed"], [1])
+        self.assertEqual(outcome["first_reset"], "2025-12-20T00:00:00+08:00")
+        self.assertEqual(len(api.saves), 1)
+        self.assertEqual((api.saves[0]["up"], api.saves[0]["down"]), (1, 0))
+        for field in before:
+            if field not in ("autoReset", "delayStart"):
+                self.assertEqual(api.data[1][field], before[field], field)
+        self.assertFalse(api.data[1]["autoReset"])
+        self.assertFalse(api.data[1]["delayStart"])
+
+    def test_elapsed_first_with_flags_already_off_does_not_post(self):
+        api = FakeAPI()
+        before = copy.deepcopy(api.data)
+        outcome = m.prepare_selected(config(), api, instant("2026-12-20T00:00:00+08:00"),
+                                     allow_elapsed=True)
+        self.assertEqual(outcome["changed"], [])
+        self.assertEqual(api.data, before)
+        self.assertEqual(api.saves, [])
+
+    def test_elapsed_override_must_be_explicit_boolean_and_does_not_weaken_initial_setup(self):
+        for override in (False, "true", 1, None):
+            with self.subTest(override=override):
+                api = FakeAPI([client(autoReset=True)])
+                before = copy.deepcopy(api.data)
+                with self.assertRaises(m.MonthlyError):
+                    m.prepare_selected(config(), api, instant("2026-12-20T00:00:00+08:00"),
+                                       allow_elapsed=override)
+                self.assertEqual(api.data, before)
+                self.assertEqual(api.saves, [])
+
     def test_disable_selected_native_flags_preserves_quota_and_expiry(self):
         api = FakeAPI([client(1, autoReset=True, delayStart=True), client(2, autoReset=True)])
         before = copy.deepcopy(api.data)
@@ -708,6 +747,208 @@ class EndpointRebindingTests(unittest.TestCase):
         self.assertEqual(len(api.saves), 1)
 
 
+class PlanReconciliationTests(unittest.TestCase):
+    def completed(self):
+        old = m.validate_config(config())
+        api, state = FakeAPI(), m.initial_state(old)
+        outcome = m.run_due(old, api, state, RunnerTests.NOW)
+        self.assertEqual(outcome["changed"], [1])
+        return old, api, state
+
+    def test_expiry_edited_from_twenty_to_twenty_five_blocks_old_timer_then_migrates(self):
+        old = m.validate_config(config())
+        expiry = int(instant("2026-12-25T00:00:00+08:00").timestamp())
+        api = FakeAPI([client(expiry=expiry, volume=1024 ** 4)])
+        state = m.initial_state(old)
+        current = copy.deepcopy(api.data)
+        outcome = m.run_due(old, api, state, RunnerTests.NOW)
+        self.assertEqual(outcome["errors"][0]["code"], "schedule_drift")
+        self.assertEqual(api.saves, [])
+        self.assertEqual(api.data, current)
+        self.assertEqual(state["clients"], {})
+        candidate = config(anchor_day=25, first_reset="2026-12-25T00:00:00")
+        updated = m.reconcile_plan(old, state, candidate)
+        self.assertEqual(state["plan_hash"], m._plan_hash(updated))
+        outcome = m.run_due(updated, api, state, instant("2026-12-25T00:00:00+08:00"))
+        self.assertEqual(outcome["changed"], [1])
+        self.assertEqual(api.data[1]["expiry"], int(instant("2027-01-25T00:00:00+08:00").timestamp()))
+        self.assertEqual(api.data[1]["volume"], current[1]["volume"])
+        self.assertEqual(api.data[1]["config"], current[1]["config"])
+        with self.assertRaises(m.MonthlyError):
+            m.run_due(old, api, state, instant("2026-12-25T00:00:00+08:00"))
+
+    def test_completed_record_is_unchanged_and_floor_prevents_second_reset_same_month(self):
+        old, api, state = self.completed()
+        record = copy.deepcopy(state["clients"]["1"])
+        state["audit_extension"] = {"retained": True}
+        updated = m.reconcile_plan(old, state, config(anchor_day=25, first_reset="2026-12-25T00:00:00"))
+        self.assertEqual(state["clients"]["1"], record)
+        self.assertEqual(state["completion_floor"]["1"], "2026-12")
+        self.assertEqual(state["audit_extension"], {"retained": True})
+        api.data[1]["up"], api.data[1]["down"] = 321, 654
+        protected = copy.deepcopy(api.data)
+        outcome = m.run_due(updated, api, state, instant("2026-12-25T00:00:00+08:00"))
+        self.assertEqual(outcome["skipped"], [1])
+        self.assertEqual(api.data, protected)
+        self.assertEqual(state["clients"]["1"], record)
+        self.assertEqual(len(api.saves), 1)
+        # 后一自然月正常执行，不把同月水位无限延长。
+        api.data[1]["expiry"] = int(instant("2027-01-25T00:00:00+08:00").timestamp())
+        outcome = m.run_due(updated, api, state, instant("2027-01-25T00:00:00+08:00"))
+        self.assertEqual(outcome["changed"], [1])
+        self.assertEqual(len(api.saves), 2)
+
+    def test_removed_completed_user_is_archived_and_readded_with_same_history(self):
+        old, api, state = self.completed()
+        record = copy.deepcopy(state["clients"]["1"])
+        without_one = m.reconcile_plan(old, state, config(client_ids=[2]))
+        self.assertEqual(state["clients"], {})
+        self.assertEqual(state["retired_clients"], {"1": record})
+        self.assertEqual(state["completion_floor"]["1"], "2026-12")
+        m._state_check(without_one, state)
+        restored = m.reconcile_plan(without_one, state, config())
+        self.assertEqual(state["clients"], {"1": record})
+        self.assertEqual(state["retired_clients"], {})
+        outcome = m.run_due(restored, api, state, RunnerTests.NOW)
+        self.assertEqual(outcome["skipped"], [1])
+        self.assertEqual(len(api.saves), 1)
+
+    def test_pending_requests_block_calendar_selection_and_policy_migration_without_mutation(self):
+        old = m.validate_config(config())
+        schedule = m.schedule_from_config(old)
+        for status in ("pending", "uncertain", "committed_unconfirmed"):
+            for candidate in (config(anchor_day=25, first_reset="2026-12-25T00:00:00"),
+                              config(client_ids=[2]), config(reenable_disabled=True)):
+                with self.subTest(status=status, candidate_ids=candidate["client_ids"]):
+                    state = m.initial_state(old)
+                    entry = m._intent(client(), schedule.first, schedule.next_after(schedule.first), old)
+                    entry.update(status=status, acknowledged=False, observed=False,
+                                 audit_extension={"must_remain": True})
+                    state["clients"]["1"] = entry
+                    before = copy.deepcopy(state)
+                    with self.assertRaisesRegex(m.MonthlyError, "未决"):
+                        m.reconcile_plan(old, state, candidate)
+                    self.assertEqual(state, before)
+
+    def test_pending_endpoint_only_rebinding_preserves_every_intent_field(self):
+        old = m.validate_config(config())
+        schedule = m.schedule_from_config(old)
+        for status in ("pending", "uncertain", "committed_unconfirmed"):
+            with self.subTest(status=status):
+                state = m.initial_state(old)
+                entry = m._intent(client(), schedule.first, schedule.next_after(schedule.first), old)
+                entry.update(status=status, acknowledged=False, observed=False,
+                             audit_extension={"must_remain": True})
+                state["clients"]["1"] = entry
+                before = copy.deepcopy(state["clients"])
+                endpoint = copy.deepcopy(old["endpoint"])
+                endpoint.update(scheme="https", connect="::1", host="files.example.com")
+                candidate = config(endpoint=endpoint)
+                updated = m.reconcile_plan(old, state, candidate)
+                self.assertEqual(updated["endpoint"], endpoint)
+                self.assertEqual(state["clients"], before)
+                self.assertEqual(state["plan_hash"], m._plan_hash(updated))
+                self.assertNotIn("retired_clients", state)
+                self.assertNotIn("completion_floor", state)
+
+    def test_old_schema_without_optional_fields_is_read_without_reinitialization(self):
+        old, _, state = self.completed()
+        before = copy.deepcopy(state)
+        m._state_check(old, state)
+        self.assertEqual(state, before)
+        self.assertEqual(state["schema"], 1)
+        self.assertNotIn("retired_clients", state)
+        self.assertNotIn("completion_floor", state)
+
+    def test_corrupt_or_foreign_state_rejects_migration_without_discarding_it(self):
+        old, _, state = self.completed()
+        damaged = [dict(), {**state, "plan_hash": "0" * 64}, {**state, "schema": 0},
+                   {**state, "completion_floor": {"1": "2026-13"}},
+                   {**state, "completion_floor": {"7": "2026-12"}},
+                   {**state, "retired_clients": {"1": state["clients"]["1"]}}]
+        for current in damaged:
+            with self.subTest(keys=list(current)):
+                before = copy.deepcopy(current)
+                with self.assertRaises(m.MonthlyError):
+                    m.reconcile_plan(old, current, config(anchor_day=25, first_reset="2026-12-25T00:00:00"))
+                self.assertEqual(current, before)
+        before = copy.deepcopy(state)
+        with self.assertRaises(m.MonthlyError):
+            m.reconcile_plan(old, state, config(service="other.service"))
+        self.assertEqual(state, before)
+
+    def test_retired_archive_rejects_unresolved_requests(self):
+        old, _, state = self.completed()
+        record = copy.deepcopy(state["clients"]["1"])
+        record["status"] = "uncertain"
+        state["retired_clients"] = {"2": record}
+        before = copy.deepcopy(state)
+        with self.assertRaises(m.MonthlyError):
+            m.reconcile_plan(old, state, config(anchor_day=25, first_reset="2026-12-25T00:00:00"))
+        self.assertEqual(state, before)
+
+
+class ScheduleDriftTests(unittest.TestCase):
+    def test_unlimited_or_changed_expiry_does_not_create_intent_or_post(self):
+        for expiry in (0, int(instant("2026-12-25T00:00:00+08:00").timestamp()),
+                       int(instant("2026-12-20T00:00:01+08:00").timestamp()),
+                       int(instant("2026-12-20T08:00:00+08:00").timestamp())):
+            with self.subTest(expiry=expiry):
+                api, state = FakeAPI([client(expiry=expiry)]), {}
+                before = copy.deepcopy(api.data)
+                outcome = m.run_due(config(), api, state, RunnerTests.NOW)
+                self.assertEqual(outcome["errors"][0]["code"], "schedule_drift")
+                self.assertEqual(outcome["changed"], [])
+                self.assertEqual(state["clients"], {})
+                self.assertEqual(api.data, before)
+                self.assertEqual(api.saves, [])
+
+    def test_original_day_thirty_one_accepts_short_month_end_and_restores_march(self):
+        for year, last_day in ((2027, 28), (2028, 29)):
+            with self.subTest(year=year):
+                first = f"{year}-02-{last_day}T03:04:05"
+                cfg = config(anchor_day=31, anchor_time="03:04:05", first_reset=first)
+                api = FakeAPI([client(expiry=int(instant(first + "+08:00").timestamp()))])
+                outcome = m.run_due(cfg, api, {}, instant(first + "+08:00"))
+                self.assertEqual(outcome["errors"], [])
+                self.assertEqual(outcome["changed"], [1])
+                self.assertEqual(api.data[1]["expiry"], int(instant(f"{year}-03-31T03:04:05+08:00").timestamp()))
+
+    def test_expiry_changed_during_preflight_is_read_again_and_not_overwritten(self):
+        api, state, edits = FakeAPI(), {}, []
+        changed_expiry = int(instant("2026-12-25T00:00:00+08:00").timestamp())
+        def edit_after_first_read(client_id, _):
+            if client_id == 1 and not edits:
+                api.data[1]["expiry"] = changed_expiry
+                edits.append(True)
+        api.after_get = edit_after_first_read
+        outcome = m.run_due(config(), api, state, RunnerTests.NOW)
+        self.assertEqual(api.reads, [1, 1])
+        self.assertEqual(outcome["errors"][0]["code"], "schedule_drift")
+        self.assertEqual(api.data[1]["expiry"], changed_expiry)
+        self.assertEqual(state["clients"], {})
+        self.assertEqual(api.saves, [])
+
+    def test_latest_quota_credentials_and_name_are_retained_before_reset_post(self):
+        api, edits = FakeAPI(), []
+        def edit_after_first_read(client_id, _):
+            if client_id == 1 and not edits:
+                api.data[1].update(name="current-name", volume=1024 ** 4)
+                api.data[1]["config"]["vless"]["uuid"] = "new-dummy-uuid"
+                api.data[1]["config"]["tuic"]["password"] = "new-dummy-password"
+                edits.append(True)
+        api.after_get = edit_after_first_read
+        outcome = m.run_due(config(), api, {}, RunnerTests.NOW)
+        self.assertEqual(outcome["errors"], [])
+        self.assertEqual(outcome["changed"], [1])
+        saved = api.saves[0]
+        self.assertEqual(saved["name"], "current-name")
+        self.assertEqual(saved["volume"], 1024 ** 4)
+        self.assertEqual(saved["config"]["vless"]["uuid"], "new-dummy-uuid")
+        self.assertEqual(saved["config"]["tuic"]["password"], "new-dummy-password")
+        self.assertEqual(api.data[1]["config"], saved["config"])
+
+
 class OfficialAPIShapeTests(unittest.TestCase):
     """通过真实本机 HTTP 连接核对 v1.6.10 路径、头、表单与返回结构。
 
@@ -785,6 +1026,74 @@ class OfficialAPIShapeTests(unittest.TestCase):
     def test_inbounds_by_id_returns_complete_addrs_shape(self):
         self.assertEqual(self.api.inbounds(7), [{"id": 7, "type": "vless", "tag": "node", "addrs": []}])
         self.assertEqual(self.received[-1][:2], ("GET", "/private-panel/apiv2/inbounds?id=7"))
+
+    def test_clients_normalizes_known_collection_and_complete_single_object_shapes(self):
+        # 不同原生/兼容端点可能在 success.obj 内返回集合或完整单对象。
+        # 每种外壳都必须保留用户的所有字段，不能从摘要补出虚假的协议配置。
+        for result in ({"clients": [self.full]}, [self.full],
+                       {"clients": self.full}, self.full):
+            with self.subTest(result_type=type(result).__name__):
+                self.response_override = {"success": True, "obj": result}
+                self.assertEqual(self.api.clients(1), [self.full])
+
+    def test_nil_native_client_slice_is_empty_inventory_or_deleted_user(self):
+        # Go 的 nil []model.Client 会编码为 null：它表示没有用户，
+        # 而不是未知格式，更不能因此恢复回上次缓存的用户。
+        for result in ({"clients": None}, {"clients": []}, []):
+            with self.subTest(result=result):
+                self.response_override = {"success": True, "obj": result}
+                self.assertEqual(self.api.clients(), [])
+                self.assertEqual(self.api.clients(1), [])
+                with self.assertRaisesRegex(m.MonthlyError, "无法唯一读取用户"):
+                    m._get_client(self.api, 1)
+        self.assertFalse(any(method == "POST" for method, *_ in self.received))
+
+    def test_client_inventory_accepts_native_summaries_but_id_read_requires_full_fields(self):
+        summary = {key: self.full[key] for key in ("id", "enable", "name", "volume", "expiry")}
+        self.response_override = {"success": True, "obj": {"clients": [summary]}}
+        self.assertEqual(self.api.clients(), [summary])
+        for result in ({"clients": [summary]}, [summary], {"clients": summary}, summary):
+            with self.subTest(result_type=type(result).__name__):
+                self.response_override = {"success": True, "obj": result}
+                with self.assertRaises(m.MonthlyError):
+                    m._get_client(self.api, 1)
+        self.assertFalse(any(method == "POST" for method, *_ in self.received))
+
+    def test_client_shapes_reject_unknown_envelopes_bad_rows_duplicate_and_wrong_ids(self):
+        for result in (None, {}, {"data": [self.full]}, {"clients": "[]"},
+                       {"clients": {"1": self.full}}, {"clients": [None]},
+                       {"clients": ["dummy-password"]}, {"clients": [{"id": True}]},
+                       {"clients": [{"id": "1"}]}, {"clients": [self.full, self.full]},
+                       {"clients": [client(2)]}):
+            with self.subTest(result_type=type(result).__name__):
+                self.response_override = {"success": True, "obj": result}
+                with self.assertRaises(m.MonthlyError) as raised:
+                    self.api.clients(1)
+                self.assertNotIn("dummy-password", str(raised.exception))
+                self.assertNotIn("dummy-api-token", str(raised.exception))
+
+    def test_clients_reloads_current_api_values_and_preserves_unrelated_fields(self):
+        # 第二次调用必须重新发 GET；不能缓存旧流量、名称、到期或新增字段。
+        before = copy.deepcopy(self.full)
+        after = client(name="current-name", volume=1024 ** 4,
+                       expiry=self.full["expiry"] + 86400,
+                       externalField={"retained": True})
+        self.response_override = {"success": True, "obj": {"clients": [before]}}
+        self.assertEqual(self.api.clients(1), [before])
+        self.response_override = {"success": True, "obj": {"clients": after}}
+        self.assertEqual(self.api.clients(1), [after])
+        self.assertEqual([item[:2] for item in self.received], [
+            ("GET", "/private-panel/apiv2/clients?id=1"),
+            ("GET", "/private-panel/apiv2/clients?id=1")])
+
+    def test_nil_native_inbound_slice_is_empty_and_single_object_is_normalized(self):
+        full = {"id": 7, "type": "vless", "tag": "node", "addrs": []}
+        for result, expected in (({"inbounds": None}, []), ({"inbounds": []}, []),
+                                 ([], []), ({"inbounds": full}, [full]), (full, [full]),
+                                 ([full], [full])):
+            with self.subTest(result_type=type(result).__name__):
+                self.response_override = {"success": True, "obj": result}
+                self.assertEqual(self.api.inbounds(7), expected)
 
     def test_wrapped_settings_shape_is_rejected(self):
         self.response_override = {"success": True, "obj": {"settings": {"globalReset": ""}}}

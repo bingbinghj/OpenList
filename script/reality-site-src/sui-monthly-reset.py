@@ -78,6 +78,47 @@ class APIError(MonthlyError):
     pass
 
 
+class ScheduleDrift(MonthlyError):
+    """实际用户到期时间已偏离当前账单锚点，需要菜单核对后迁移计划。"""
+
+
+def normalize_api_rows(result, key, *, requested_id=None, single_fields=frozenset()):
+    """规范成功响应里的集合，绝不用旧缓存或虚构字段补齐用户。
+
+    原生 LoadPartialData 的 obj 是 {clients:[...]} / {inbounds:[...]}；
+    Go 查询空结果时的 nil slice 会变成 {clients:null}，它应当是空列表。
+    已知兼容外壳也可直接给 obj 数组或完整单对象，但不猜测 data/items 等
+    未知嵌套结构。尤其 success=true 却没有 obj，不能被误认成空集合。
+
+    按 ID 查询最多返回一个相同 ID 的对象；读取全部用户的摘要列表只用于
+    交互选择。完整用户校验仍由 clients() / _get_client() 执行，摘要绝不能
+    因为通过集合规范化而进入回写路径。
+    """
+    wrapped = isinstance(result, dict) and key in result
+    rows = result[key] if wrapped else result
+    if wrapped and rows is None:
+        return []
+    if isinstance(rows, dict):
+        # 只有可识别的完整单对象才转换成列表，不能把未知响应 map 当用户。
+        if not single_fields or not single_fields <= rows.keys():
+            raise APIError(f"S-UI {key} 单对象字段不完整；未使用旧缓存。")
+        rows = [rows]
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise APIError(f"S-UI {key} 响应格式不兼容；需要数组或完整单对象。")
+    seen = set()
+    for row in rows:
+        identifier = row.get("id")
+        if (isinstance(identifier, bool) or not isinstance(identifier, int) or
+                not 1 <= identifier <= (1 << 32) - 1):
+            raise APIError(f"S-UI {key} 响应包含无效 ID；未使用旧缓存。")
+        if identifier in seen:
+            raise APIError(f"S-UI {key} 响应包含重复 ID；未使用旧缓存。")
+        seen.add(identifier)
+    if requested_id is not None and (len(rows) > 1 or any(row["id"] != requested_id for row in rows)):
+        raise APIError(f"S-UI {key} 按 ID 响应不唯一或 ID 不一致；未使用旧缓存。")
+    return copy.deepcopy(rows)
+
+
 def _integer(value, name, low=0, high=MAX_COUNTER):
     # bool 是 int 的子类，必须显式排除，防止把 true 当作用户 ID 或时间戳。
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -405,19 +446,26 @@ def preflight_selected(config, api):
     return selected
 
 
-def prepare_selected(config, api, now=None):
+def prepare_selected(config, api, now=None, *, allow_elapsed=False):
     """只关闭所选用户的原生开关；不提前清零、延期或修改额度。
 
     官方 v1.6.10 的保存逻辑：up/down 同时为零表示清零，任一个非零则从
     数据库保留当前计数。使用 up=1/down=0 哨兵，避免“读取时为零、提交前
     已产生新流量”的竞争条件。此约定只在已核对的完整 API 模型上使用。
+
+    初次安装仍要求首次边界在未来。只有安装器已持锁、核实本实例原计划及
+    完成/未决账本，并完成用户审核后，才可显式传入 allow_elapsed=True，
+    保留既有计划的历史首次边界。本函数即使允许历史边界也只关闭原生开关；
+    它不运行月度重置、不追溯清零、不推进到期时间，也不初始化或更改账本。
     """
     config = validate_config(config)
     schedule = schedule_from_config(config)
     current = now or datetime.now(UTC)
     if not isinstance(current, datetime) or current.tzinfo is None:
         raise MonthlyError("now 必须带时区。")
-    if schedule.first.astimezone(UTC) <= current.astimezone(UTC):
+    if not isinstance(allow_elapsed, bool):
+        raise MonthlyError("allow_elapsed 必须是显式布尔值。")
+    if not allow_elapsed and schedule.first.astimezone(UTC) <= current.astimezone(UTC):
         raise MonthlyError("交互配置的首次重置时间需要晚于当前时间；不能在安装时追溯清零。")
     # 先核实全部所选 ID，避免后面的用户不存在时已经改变前面的开关。
     selected = preflight_selected(config, api)
@@ -467,6 +515,44 @@ def rebind_endpoint(config, state, new_endpoint):
     return updated
 
 
+def _journal_entry_check(entry, *, retired=False):
+    """逐字段核验现有 intent，允许保留旧完成记录与附加审计字段。
+
+    日历迁移后不能用新锚点改写旧 period/due_epoch/target_expiry：它们是
+    真实原请求的证据，必须保留；这里仅核实它们自身的格式与时间一致性。
+    归档用户只允许已经完成的请求，未决请求绝不以“移除用户”方式掩盖。
+    """
+    allowed = ("complete",) if retired else ("complete", "pending", "uncertain", "committed_unconfirmed")
+    if (not isinstance(entry, dict) or entry.get("status") not in allowed or
+            not isinstance(entry.get("before"), dict) or
+            not isinstance(entry.get("static_hash"), str) or
+            not re.fullmatch(r"[a-f0-9]{64}", entry["static_hash"])):
+        raise MonthlyError("月度账本格式损坏；禁止清空账本后自动重试清零。")
+    due_epoch = _integer(entry.get("due_epoch"), "账本 due_epoch")
+    target_expiry = _integer(entry.get("target_expiry"), "账本 target_expiry")
+    if not isinstance(entry.get("period"), str) or not isinstance(entry.get("expected_enable"), bool):
+        raise MonthlyError("月度账本字段不兼容。")
+    try:
+        period = datetime.fromisoformat(entry["period"])
+        if period.tzinfo is None or int(period.timestamp()) != due_epoch or target_expiry <= due_epoch:
+            raise ValueError("inconsistent journal time")
+    except (ValueError, TypeError, OSError, OverflowError):
+        raise MonthlyError("月度账本时间字段不一致；不能改写旧请求或重新清零。") from None
+    for field in ("expiry", "up", "down", "totalUp", "totalDown"):
+        _integer(entry["before"].get(field), "账本 " + field)
+    if not isinstance(entry["before"].get("enable"), bool):
+        raise MonthlyError("月度账本 enable 字段不兼容。")
+    for field in ("acknowledged", "observed", "manually_confirmed"):
+        if field in entry and not isinstance(entry[field], bool):
+            raise MonthlyError("月度账本确认字段不兼容。")
+
+
+def _state_id_key(key):
+    if (not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]*", key) or
+            int(key) > (1 << 32) - 1):
+        raise MonthlyError("月度归档或水位的用户 ID 不兼容。")
+
+
 def _state_check(config, state):
     if not isinstance(state, dict):
         raise MonthlyError("月度状态必须是 JSON 对象。")
@@ -475,21 +561,101 @@ def _state_check(config, state):
     if (state.get("schema") != SCHEMA or state.get("owner") != "reality-site-monthly" or
             state.get("plan_hash") != _plan_hash(config) or not isinstance(state.get("clients"), dict)):
         raise MonthlyError("状态属于其他服务或账单计划；请在交互安装器中核实后重新建立计划。")
+    active_ids = {str(value) for value in config["client_ids"]}
     for key, entry in state["clients"].items():
-        if (key not in {str(value) for value in config["client_ids"]} or not isinstance(entry, dict) or
-                entry.get("status") not in ("complete", "pending", "uncertain", "committed_unconfirmed") or
-                not isinstance(entry.get("before"), dict) or
-                not isinstance(entry.get("static_hash"), str) or
-                not re.fullmatch(r"[a-f0-9]{64}", entry["static_hash"])):
+        if key not in active_ids:
             raise MonthlyError("月度账本格式损坏；禁止清空账本后自动重试清零。")
-        _integer(entry.get("due_epoch"), "账本 due_epoch")
-        _integer(entry.get("target_expiry"), "账本 target_expiry")
-        if not isinstance(entry.get("period"), str) or not isinstance(entry.get("expected_enable"), bool):
-            raise MonthlyError("月度账本字段不兼容。")
-        for field in ("expiry", "up", "down", "totalUp", "totalDown"):
-            _integer(entry["before"].get(field), "账本 " + field)
-        if not isinstance(entry["before"].get("enable"), bool):
-            raise MonthlyError("月度账本 enable 字段不兼容。")
+        _journal_entry_check(entry)
+    # 新字段均为 schema=1 的可选扩展：旧账本缺少它们仍正常读取，不能为了
+    # 升级助手而清空已有完成记录。未知的其他顶层字段也保留给审计使用。
+    retired = state.get("retired_clients", {})
+    floors = state.get("completion_floor", {})
+    if not isinstance(retired, dict) or not isinstance(floors, dict):
+        raise MonthlyError("月度归档或完成水位格式损坏；禁止重新初始化账本。")
+    for key, entry in retired.items():
+        _state_id_key(key)
+        if key in active_ids:
+            raise MonthlyError("同一用户同时在活动计划和归档中；不能自动选择旧记录。")
+        _journal_entry_check(entry, retired=True)
+    known_entries = set(state["clients"]) | set(retired)
+    for key, month in floors.items():
+        _state_id_key(key)
+        if (key not in known_entries or not isinstance(month, str) or
+                not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", month) or month[:4] == "0000"):
+            raise MonthlyError("月度完成水位不兼容；不能丢弃水位后重复清零。")
+
+
+def _month_watermark(moment):
+    return f"{moment.year:04d}-{moment.month:02d}"
+
+
+def reconcile_plan(old_config, state, candidate):
+    """同实例的显式计划迁移：保留原请求，更新绑定，不重置账本。
+
+    调用者必须持有共享锁，并已从运行实例核实 service、数据库、endpoint。
+    本函数只操作内存；安装器再原子保存候选配置与这个完整 state。保存中
+    断电造成两文件指纹不一致时，运行助手会拒绝 API 写入而不是丢弃账本。
+
+    已完成用户离开选择范围时归档；重新加入相同 ID 时恢复原记录。同一
+    自然月换成更晚日号也不能再清零，故另外保留 YYYY-MM 完成水位。原
+    complete intent 的 period、due_epoch、target_expiry 和 before 均不改写。
+    """
+    checked_old = validate_config(old_config)
+    checked_new = validate_config(candidate)
+    if not isinstance(state, dict) or not state:
+        raise MonthlyError("计划迁移缺少已绑定的完整账本；不能以空账本代替原历史。")
+    _state_check(checked_old, state)
+    if checked_old["service"] != checked_new["service"]:
+        raise MonthlyError("新计划不是同一 S-UI 服务；不能迁移原用户账本。")
+    protected = ("first_reset", "anchor_day", "anchor_time", "timezone", "client_ids", "reenable_disabled")
+    plan_changed = any(checked_old[key] != checked_new[key] for key in protected)
+    if not plan_changed:
+        # 连接/令牌更新不改变原请求语义，继续使用原重绑定路径；包括未决
+        # 请求的 acknowledged/observed 等所有字段都保持原样。
+        rebind_endpoint(checked_old, state, checked_new["endpoint"])
+        return checked_new
+    if any(entry["status"] != "complete" for entry in state["clients"].values()):
+        raise MonthlyError("存在未决月度请求；只能更新同实例连接，确认原请求后才能迁移日历或用户。")
+    updated = copy.deepcopy(state)
+    entries = updated["clients"]
+    retired = updated.setdefault("retired_clients", {})
+    floors = updated.setdefault("completion_floor", {})
+    old_ids = {str(value) for value in checked_old["client_ids"]}
+    new_ids = {str(value) for value in checked_new["client_ids"]}
+    for key in old_ids - new_ids:
+        if key in entries:
+            retired[key] = entries.pop(key)
+    for key in new_ids - old_ids:
+        if key in retired:
+            entries[key] = retired.pop(key)
+    schedule = schedule_from_config(checked_new)
+    for key, entry in {**retired, **entries}.items():
+        # 原完成月与新时区换算出的完成月取更晚值：跨时区迁移也不能因
+        # 时间落到前月而降低已处理水位。这个保守水位不改原完成记录。
+        try:
+            original = datetime.fromisoformat(entry["period"])
+            current_zone = datetime.fromtimestamp(entry["due_epoch"], schedule.zone)
+        except (ValueError, TypeError, OSError, OverflowError):
+            raise MonthlyError("完成记录不能换算成新日历；尚未迁移账本。") from None
+        floors[key] = max(floors.get(key, ""), _month_watermark(original), _month_watermark(current_zone))
+    updated["plan_hash"] = _plan_hash(checked_new)
+    _state_check(checked_new, updated)
+    state.update(updated)  # 全部验证后才原地提交，保留未识别的审计/扩展字段。
+    return checked_new
+
+
+def _check_expiry_schedule(client, schedule):
+    """以当前 API 到期值核对原始自然月锚点；不据此自动改 VPS 账单日。"""
+    expiry = client["expiry"]
+    if expiry == 0:
+        raise ScheduleDrift("用户实际到期时间为不限期；请在月度菜单核对并同步计划，旧定时任务未写入。")
+    try:
+        local = datetime.fromtimestamp(expiry, schedule.zone)
+        expected = schedule.at(local.year, local.month)
+    except (ValueError, TypeError, OSError, OverflowError):
+        raise ScheduleDrift("用户实际到期时间不能匹配当前日历；旧定时任务未写入。") from None
+    if int(expected.timestamp()) != expiry:
+        raise ScheduleDrift("用户实际到期日号、时刻或时区已偏离原月度计划；请在菜单同步，旧定时任务未写入。")
 
 
 def _persist(state, callback):
@@ -583,15 +749,32 @@ def run_due(config, api, state, now=None, persist=None):
             result["errors"].append({"id": client_id, "code": "invalid_journal",
                                      "message": "用户账本状态无效；已停止自动写入。"})
             continue
+        floor = state.get("completion_floor", {}).get(key)
+        if floor and _month_watermark(due) <= floor:
+            # 旧账单日20已完成，迁移到同月25后due_epoch会变大；不能因此
+            # 重复清掉同一自然月的新流量。水位独立保存，原complete证据不改。
+            result["skipped"].append(client_id)
+            continue
         try:
             before = _get_client(api, client_id)
+            _check_expiry_schedule(before, schedule)
+            if before["autoReset"] or before["delayStart"]:
+                raise MonthlyError("原生 autoReset/delayStart 已重新开启，请先处理冲突。")
+            if before["expiry"] > int(target.timestamp()):
+                raise MonthlyError("已有到期时间晚于目标下月边界；已阻止缩短到期时间及清零，请核实计划。")
+            _check_link_rebuild(config, api, before)
+            # 入站/链接核查需要额外请求，管理员可能在此期间刚改到期、额度、
+            # 凭据或原生开关。写意图前再读完整最新对象，并重新检查；实际
+            # 新字段作为本次before保留，不从此前读取或旧账本补回旧值。
+            before = _get_client(api, client_id)
+            _check_expiry_schedule(before, schedule)
             if before["autoReset"] or before["delayStart"]:
                 raise MonthlyError("原生 autoReset/delayStart 已重新开启，请先处理冲突。")
             if before["expiry"] > int(target.timestamp()):
                 raise MonthlyError("已有到期时间晚于目标下月边界；已阻止缩短到期时间及清零，请核实计划。")
             _check_link_rebuild(config, api, before)
         except (MonthlyError, OSError, ValueError, TypeError) as error:
-            result["errors"].append({"id": client_id, "code": "preflight",
+            result["errors"].append({"id": client_id, "code": "schedule_drift" if isinstance(error, ScheduleDrift) else "preflight",
                                      "message": str(error) if isinstance(error, MonthlyError) else "读取完整用户失败；尚未发送清零请求。"})
             continue
         intent = _intent(before, due, target, config)
@@ -707,18 +890,19 @@ class API:
     def clients(self, client_id=None):
         name = "clients"
         if client_id is not None:
-            name += "?id=" + str(_integer(client_id, "用户 ID", 1, (1 << 32) - 1))
-        result = self.request(name)
-        if not isinstance(result, dict) or not isinstance(result.get("clients"), list):
-            raise APIError("S-UI clients 响应格式不兼容。")
-        return result["clients"]
+            client_id = _integer(client_id, "用户 ID", 1, (1 << 32) - 1)
+            name += "?id=" + str(client_id)
+        rows = normalize_api_rows(self.request(name), "clients", requested_id=client_id,
+                                  single_fields=CLIENT_FIELDS)
+        # 每次调用都重新 GET 当前对象；按 ID 读取的对象需完整校验后才能交给
+        # 月度计划/菜单。空结果留给调用方提示删除，不回退到已保存的旧用户。
+        return [validate_client(row, client_id) for row in rows] if client_id is not None else rows
 
     def inbounds(self, inbound_id):
-        name = "inbounds?id=" + str(_integer(inbound_id, "入站 ID", 1, (1 << 32) - 1))
-        result = self.request(name)
-        if not isinstance(result, dict) or not isinstance(result.get("inbounds"), list):
-            raise APIError("S-UI inbounds 响应格式不兼容。")
-        return result["inbounds"]
+        inbound_id = _integer(inbound_id, "入站 ID", 1, (1 << 32) - 1)
+        name = "inbounds?id=" + str(inbound_id)
+        return normalize_api_rows(self.request(name), "inbounds", requested_id=inbound_id,
+                                  single_fields=frozenset(("id", "type", "tag", "addrs")))
 
     def save_client(self, client):
         # edit 无条件重建 local links，空 Addrs 会使用请求 Host 改写 server。

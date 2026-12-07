@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import closing, contextmanager
 import copy
 from dataclasses import asdict, dataclass, field
@@ -40,7 +41,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 # 维护源码保持可直接解析；生成器把独立月度助手完整注入这个字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
@@ -668,8 +669,10 @@ def tokenize(text):
     return tokens
 
 
-def parse_file(path):
-    text = Path(path).read_text("utf-8")
+def parse_file(path, *, text=None):
+    # 模板核对在内存中复用同一个语法解析器；普通调用继续读取实际文件。
+    # 不用临时配置文件、正则压平或执行 nginx 指令来识别管理员修改。
+    text = Path(path).read_text("utf-8") if text is None else text
     tokens = tokenize(text)
     index = 0
 
@@ -1033,12 +1036,319 @@ class Deployment:
         self.run = runner
         self.nginx_version = (1, 26, 0)
 
-    def settings(self, args, *, interactive=False):
+    @staticmethod
+    def _nginx_layout(nodes):
+        """比较本工具模板的指令结构，忽略注释和已知独立指令的排列顺序。
+
+        每个块仍单独比较，重复指令也保留计数；额外 location/include 或
+        修改安全指令不会被当作普通端口变更而在下一次部署中悄悄删除。
+        """
+        return tuple(sorted((tuple(node.words), node.close != -1,
+                             Deployment._nginx_layout(node.children)) for node in nodes))
+
+    @staticmethod
+    def _one_directive(nodes, words):
+        matches = [node for node in nodes if node.words[:len(words)] == list(words)]
+        if len(matches) != 1:
+            raise ValueError("托管 Nginx 实际配置需要唯一指令：" + " ".join(words))
+        return matches[0]
+
+    @classmethod
+    def _server_port(cls, server):
+        listeners = [node for node in server.children if node.words[0] == "listen"]
+        numbers = {listen_port(node) for node in listeners}
+        if not listeners or len(numbers) != 1 or None in numbers:
+            raise ValueError("托管 Nginx 虚拟主机的监听端口不唯一，无法自动复用。")
+        return port(numbers.pop())
+
+    @staticmethod
+    def _local_backend_port(value):
+        match = re.fullmatch(r"127\.0\.0\.1:(\d+)", value)
+        if not match:
+            raise ValueError("托管 Nginx 网站/REALITY 后端必须使用 127.0.0.1:端口。")
+        return port(match.group(1))
+
+    def _nginx_actual(self, previous, *, scope="nginx"):
+        """从实际托管文件识别当前域名、端口和完整 SNI 映射。
+
+        缓存只帮助区分历史迁移网站和手工后端，不补回实际 map 已删除的
+        条目。只接受能完整表示的本工具模板；未知结构保持原文件并报错。
+        HTTP-01 首次申请只有 HTTP 文件时也可以正常观察。
+        """
+        files = {}
+        # 证书动作只重建 HTTP 验证区段、原样保留已有 HTTPS 区段；stream
+        # 不在该动作写入范围内，不能因其自定义布局阻止证书菜单。
+        sources = (self.paths.http,) if scope == "acme" else (self.paths.http, self.paths.stream)
+        for path in sources:
+            if not path.exists() and not path.is_symlink():
+                continue
+            guarded(path)
+            text = path.read_text("utf-8")
+            files[path] = (text, parse_file(path, text=text))
+        if not files:
+            return {}
+        if self.paths.http not in files:
+            raise ValueError("已有托管 stream 配置但 HTTP 配置缺失，请先核对实际 Nginx 文件。")
+        text, nodes = files[self.paths.http]
+        servers = [node for node in nodes if node.words == ["server"] and node.close != -1]
+        plain, tls = [], []
+        for server in servers:
+            name = self._one_directive(server.children, ("server_name",))
+            if len(name.words) != 2:
+                raise ValueError("托管网站必须只有一个明确的 server_name。")
+            if name.words[1] == "_":
+                continue
+            listeners = [node for node in server.children if node.words[0] == "listen"]
+            target = tls if any("ssl" in node.words[2:] for node in listeners) else plain
+            target.append((server, domain(name.words[1])))
+        if len(plain) != 1 or len(tls) > 1:
+            raise ValueError("实际托管网站的 HTTP/HTTPS 虚拟主机数量不兼容。")
+        server, name = plain[0]
+        values = {"domain": name, "http_port": self._server_port(server),
+                  "ipv6": any(node.words[0] == "listen" and node.words[1].startswith("[::]:")
+                              for node in server.children)}
+        if scope != "acme":
+            values.update(legacy_hosts=[], sni_backends={})
+        location = self._one_directive(server.children, ("location", "/"))
+        redirect = self._one_directive(location.children, ("return", "301"))
+        match = (re.fullmatch(r"https://" + re.escape(name) + r"(?::(\d+))?\$request_uri", redirect.words[2])
+                 if len(redirect.words) == 3 else None)
+        if not match:
+            raise ValueError("托管 HTTP 网站的 HTTPS 跳转目标与实际域名不一致。")
+        values["https_port"] = port(match.group(1) or 443)
+        if tls:
+            tls_server, tls_name = tls[0]
+            if tls_name != name or "# BEGIN REALITY SITE HTTPS" not in text:
+                raise ValueError("托管 HTTPS 域名/区段标记与 HTTP 不一致，未更新配置。")
+            if scope != "acme":
+                values["tls_port"] = self._server_port(tls_server)
+                proxy = self._one_directive(self._one_directive(tls_server.children,
+                    ("location", "/")).children, ("proxy_pass",))
+                if len(proxy.words) != 2 or not proxy.words[1].startswith("http://"):
+                    raise ValueError("实际 OpenList 反代目标无法表示为本机端口。")
+                values["site_port"] = self._local_backend_port(proxy.words[1][7:])
+        if self.paths.stream in files:
+            _, stream_nodes = files[self.paths.stream]
+            upstream = self._one_directive(stream_nodes, ("upstream", "rs_reality_or_site"))
+            primary = [node for node in upstream.children if node.words[0] == "server" and "backup" not in node.words]
+            backup = [node for node in upstream.children if node.words[0] == "server" and "backup" in node.words]
+            if (len(primary) != 1 or len(backup) != 1 or
+                    len(primary[0].words) < 2 or len(backup[0].words) < 2):
+                raise ValueError("托管 REALITY upstream 需要唯一主后端和备用网站后端。")
+            values["reality_port"] = self._local_backend_port(primary[0].words[1])
+            backup_port = self._local_backend_port(backup[0].words[1])
+            if not tls or values["tls_port"] != backup_port:
+                raise ValueError("REALITY 备用后端与实际 HTTPS 网站端口不一致。")
+            mapping = self._one_directive(stream_nodes, ("map", "$ssl_preread_server_name", "$rs_tcp_backend"))
+            default = self._one_directive(mapping.children, ("default",))
+            if len(default.words) != 2 or self._local_backend_port(default.words[1]) != backup_port:
+                raise ValueError("实际默认 SNI 后端与 HTTPS 网站端口不一致。")
+            targets, site_hosts = {}, []
+            for entry in mapping.children:
+                if entry.words[0] in ("default", "hostnames"):
+                    continue
+                if len(entry.words) != 2:
+                    raise ValueError("实际 SNI 映射不是域名与后端的唯一配对。")
+                host, target = entry.words
+                if target == "rs_reality_or_site":
+                    site_hosts.append(domain(host))
+                    continue
+                host = legacy_name(host)
+                if not host or host in targets:
+                    raise ValueError("实际 SNI 映射包含未知或重复的域名。")
+                if host.startswith(("*.", ".")):
+                    self._local_backend_port(target)
+                else:
+                    host, target = sni_backend(host + "=" + target)
+                targets[host] = target
+            if site_hosts != [name]:
+                raise ValueError("实际 SNI 网站映射与 HTTP/HTTPS 域名不一致。")
+            known_legacy = {legacy_name(host) for host in previous.legacy_hosts}
+            legacy = {host: target for host, target in targets.items()
+                      if host in known_legacy or host.startswith(("*.", "."))}
+            if legacy:
+                numbers = {self._local_backend_port(target) for target in legacy.values()}
+                if len(numbers) != 1:
+                    raise ValueError("实际迁移网站使用多个后端端口，需先手工合并，脚本未覆盖。")
+                values["legacy_port"] = numbers.pop()
+            values["legacy_hosts"] = sorted(legacy)
+            values["sni_backends"] = {host: target for host, target in targets.items() if host not in legacy}
+            stream_server = self._one_directive(stream_nodes, ("server",))
+            if self._server_port(stream_server) != values["https_port"]:
+                raise ValueError("实际公网 HTTPS 监听与网站跳转端口不一致。")
+            v6 = any(node.words[0] == "listen" and node.words[1].startswith("[::]:")
+                     for node in stream_server.children)
+            if v6 != values["ipv6"]:
+                raise ValueError("托管 HTTP 与 stream 的 IPv6 监听配置不一致。")
+        candidate = Settings(**dict(asdict(previous), **values))
+        default = any(self._one_directive(server.children, ("server_name",)).words == ["server_name", "_"]
+                      and not any(node.words[0] == "listen" and "ssl" in node.words[2:]
+                                  for node in server.children) for server in servers)
+        layout = self._nginx_layout(parse_file(self.paths.http,
+            text=text.split("# BEGIN REALITY SITE HTTPS", 1)[0])) if scope == "acme" else self._nginx_layout(nodes)
+        templates = [http_config(candidate, self.paths, default=default) +
+                     (tls_config(candidate, self.paths, version) if tls and scope != "acme" else "")
+                     for version in ((1, 24, 0), (1, 26, 0))]
+        if not any(layout == self._nginx_layout(parse_file(self.paths.http, text=template))
+                   for template in templates):
+            raise ValueError("托管 HTTP/HTTPS 文件存在模板之外的修改，无法无损重建；已保留实际文件。")
+        if self.paths.stream in files and self._nginx_layout(files[self.paths.stream][1]) != self._nginx_layout(
+                parse_file(self.paths.stream, text=stream_config(candidate))):
+            raise ValueError("托管 stream 文件存在模板之外的修改，无法无损重建；已保留实际文件。")
+        return values
+
+    def _openlist_actual(self):
+        """只读实际账号数据目录的 listen，不用安装时的 port 缓存。
+
+        运行中的实例还要核对 PID、程序、数据路径和实际 socket，避免把
+        另一个进程的监听当作当前 OpenList；服务停止时仅观察已安装配置。
+        账号字段不打印、不持久复制，也不在这里修改。
+        """
+        marker = self.paths.at("/opt/openlist-lite/.install.json")
+        if not marker.exists() and not marker.is_symlink():
+            return {}
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError("OpenList 安装标记必须为普通文件。")
+        installed = read_json(marker, {})
+        if (not isinstance(installed, dict) or installed.get("owner") != "openlist-lite" or
+                installed.get("service") != "openlist-lite"):
+            raise ValueError("已有 OpenList 安装标记不匹配。")
+        data = installed.get("data", "/var/lib/openlist-lite")
+        if (not isinstance(data, str) or not data.startswith("/") or "\x00" in data or
+                "\\" in data or ".." in data.split("/") or data.rstrip("/") == ""):
+            raise ValueError("实际 OpenList 数据目录不是安全的绝对 Linux 路径。")
+        config = self.paths.at(data.rstrip("/") + "/config.json")
+        if (config.is_symlink() or not config.is_file() or
+                not config.resolve().is_relative_to(self.paths.root.resolve())):
+            raise ValueError("实际 OpenList 配置路径缺失或类型异常，请先核对安装实例。")
+        actual = read_json(config, {})
+        listen = actual.get("listen") if isinstance(actual, dict) else None
+        match = re.fullmatch(r"127\.0\.0\.1:(\d+)", listen) if isinstance(listen, str) else None
+        if not match:
+            raise ValueError("本方案 OpenList 实际 listen 必须为 127.0.0.1:端口。")
+        number = port(match.group(1))
+        process = self.run(["systemctl", "show", "openlist-lite.service", "--property=MainPID", "--value"],
+                           check=False, quiet=True)
+        raw_pid = process.stdout.strip()
+        if process.returncode or (raw_pid and not raw_pid.isdigit()):
+            raise RuntimeError("无法读取实际 OpenList systemd 实例，请先核对服务。")
+        if raw_pid and int(raw_pid) > 0:
+            pid = int(raw_pid)
+            binary = self.paths.at("/opt/openlist-lite/openlist-lite")
+            executable = self.paths.at("/proc/" + str(pid) + "/exe")
+            cmdline = self.paths.at("/proc/" + str(pid) + "/cmdline")
+            if not executable.is_symlink() or executable.resolve() != binary.resolve() or not cmdline.is_file():
+                raise RuntimeError("正在运行的 OpenList 程序与安装标记不一致，未采用其他实例端口。")
+            arguments = cmdline.read_bytes().decode("utf-8").rstrip("\0").split("\0")
+            if arguments[1:] != ["serve", "--data", data]:
+                raise RuntimeError("正在运行的 OpenList 数据路径与安装标记不一致。")
+            listeners = self.run(["ss", "-H", "-lntp"], quiet=True).stdout
+            owned = [line for line in listeners.splitlines() if re.search(r"\bpid=" + str(pid) + r"\b", line)]
+            endpoints = [line.split()[3] for line in owned if len(line.split()) >= 5]
+            if not endpoints or set(endpoints) != {"127.0.0.1:" + str(number)}:
+                raise RuntimeError("OpenList 配置的 listen 与运行中的 socket 不一致，请先重启或核对实例。")
+        return {"site_port": number}
+
+    @staticmethod
+    def _acme_assignment(path, key):
+        """只读官方 acme.sh 保存的简单赋值，绝不 source/eval 账户配置。
+
+        私有账户文件可能含 DNS API 凭据；只返回要求的一个键，遇到重复、
+        动态 shell 表达式或损坏值时明确停止，不打印配置正文。
+        """
+        if not path.exists() and not path.is_symlink():
+            return None
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise ValueError("acme.sh 账户配置不是可读取的普通文件，请先核对。")
+        matches = [line for line in path.read_text("utf-8").splitlines()
+                   if re.match(r"^\s*(?:export\s+)?" + re.escape(key) + r"\s*=", line)]
+        if not matches:
+            return None
+        if len(matches) != 1 or "$" in matches[0] or "`" in matches[0]:
+            raise ValueError("acme.sh 的 " + key + " 不是唯一的简单赋值，请显式指定邮箱或核对账户配置。")
+        try:
+            words = shlex.split(matches[0], comments=True, posix=True)
+        except ValueError:
+            raise ValueError("acme.sh 的 " + key + " 引号不完整，请先核对账户配置。") from None
+        if words[:1] == ["export"]:
+            words = words[1:]
+        if len(words) != 1 or not words[0].startswith(key + "="):
+            raise ValueError("acme.sh 的 " + key + " 赋值结构不兼容，请先核对账户配置。")
+        value = words[0][len(key) + 1:]
+        start, end = "__ACME_BASE64__START_", "__ACME_BASE64__END_"
+        if value.startswith(start) and value.endswith(end):
+            try:
+                value = base64.b64decode(value[len(start):-len(end)], validate=True).decode("utf-8")
+            except (ValueError, UnicodeError):
+                raise ValueError("acme.sh 的 " + key + " 编码不兼容，请先核对账户配置。") from None
+        return value
+
+    def _acme_email_actual(self):
+        """本脚本固定使用 Let's Encrypt；当前 CA 邮箱优先于全局账户邮箱。
+
+        这是 acme.sh _getAccountEmail 的已保存默认值顺序。显式 --email
+        在调用者中优先，不会为读取无关旧默认而阻止用户修复账户设置。
+        """
+        account = self.paths.acme_home / "account.conf"
+        custom = self._acme_assignment(account, "ACCOUNT_CONF_PATH")
+        if custom:
+            if (not custom.startswith("/") or "\\" in custom or "\x00" in custom or
+                    ".." in custom.split("/")):
+                raise ValueError("acme.sh 的实际账户路径不是安全的绝对 Linux 路径。")
+            account = self.paths.at(custom)
+            if not account.exists() and not account.is_symlink():
+                raise ValueError("acme.sh 保存的实际账户文件不存在，请显式指定邮箱或先核对账户路径。")
+        ca_home = self._acme_assignment(account, "CA_HOME")
+        if ca_home:
+            if (not ca_home.startswith("/") or "\\" in ca_home or "\x00" in ca_home or
+                    ".." in ca_home.split("/")):
+                raise ValueError("acme.sh 的实际 CA 目录不是安全的绝对 Linux 路径。")
+            ca_home = self.paths.at(ca_home)
+        else:
+            ca_home = self.paths.acme_home / "ca"
+        ca = ca_home / "acme-v02.api.letsencrypt.org" / "directory" / "ca.conf"
+        ca_email = self._acme_assignment(ca, "CA_EMAIL")
+        account_email = self._acme_assignment(account, "ACCOUNT_EMAIL") if not ca_email else None
+        if not account.exists() and not ca.exists():
+            return {}
+        actual = ca_email or account_email or ""
+        return {"email": email(actual) if actual else ""}
+
+    def settings(self, args, *, interactive=False, announce=True):
+        if self.paths.state.is_symlink() or (self.paths.state.exists() and not self.paths.state.is_file()):
+            raise RuntimeError("部署状态必须为普通文件，拒绝读取或覆盖其他路径。")
         stored = read_json(self.paths.state, {})
-        if stored and stored.get("owner") != "reality-site-setup":
+        if not isinstance(stored, dict) or (stored and stored.get("owner") != "reality-site-setup"):
             raise RuntimeError("已有状态文件不属于本工具，拒绝覆盖。")
         values = stored.get("settings", {})
+        if not isinstance(values, dict):
+            raise ValueError("已保存设置的结构不兼容，请先核对状态文件。")
         settings = Settings(**{k: v for k, v in values.items() if k in Settings.__dataclass_fields__})
+        # 每次进入本项重新读取相关实际配置；S-UI/账单菜单不因无关站点
+        # 的文件或监听问题失败，也不显示其他菜单的配置提示。
+        observed = {}
+        if args.action in ("acme", "nginx", "status", "ports"):
+            observed.update(self._nginx_actual(settings, scope=args.action))
+        if args.action == "acme" and getattr(args, "email", None) is None:
+            observed.update(self._acme_email_actual())
+        if args.action in ("site", "nginx", "status", "ports"):
+            actual_site = self._openlist_actual()
+            if (announce and actual_site and "site_port" in observed and
+                    actual_site["site_port"] != observed["site_port"]):
+                say("实际 OpenList 监听与 Nginx 反代端口不同；本项采用 OpenList 端口 " +
+                    str(actual_site["site_port"]) + "，配置 Nginx 时会核对并修正反代目标。")
+            observed.update(actual_site)
+        changed = [key for key, value in observed.items() if getattr(settings, key) != value]
+        for key, value in observed.items():
+            setattr(settings, key, value)
+        protected_domain = observed.get("domain") or values.get("domain")
+        if announce and changed and args.action not in ("status", "ports"):
+            labels = {"domain": "网站域名", "email": "ACME 账户邮箱", "site_port": "OpenList 端口", "reality_port": "REALITY 端口",
+                      "tls_port": "内部 TLS 端口", "legacy_port": "原网站后端端口", "http_port": "HTTP 端口",
+                      "https_port": "HTTPS 端口", "ipv6": "IPv6 监听", "legacy_hosts": "原网站 SNI 映射",
+                      "sni_backends": "其他 SNI 映射"}
+            say("已按本项实际配置更新默认值：" + "、".join(labels[key] for key in changed) + "。")
+        # 显式命令行参数/本轮交互最后应用，不能被实际观察或旧缓存覆盖。
         for key in ("domain", "email", "site_port", "reality_port", "tls_port", "legacy_port"):
             value = getattr(args, key, None)
             if value is not None:
@@ -1050,7 +1360,8 @@ class Deployment:
             settings.sni_backends.pop(domain(host), None)
         # IPv6 is enabled when the Linux IPv6 stack has a usable interface.
         interfaces = self.paths.at("/proc/net/if_inet6")
-        settings.ipv6 = socket.has_ipv6 and interfaces.is_file() and bool(interfaces.read_text().strip())
+        settings.ipv6 = observed.get("ipv6", socket.has_ipv6 and interfaces.is_file() and
+                                     bool(interfaces.read_text().strip()))
         needs_domain = args.action not in ("site", "status", "ports", "sui-route", "sui-panel-off", "sui-panel-on",
                 "sui-monthly-menu", "sui-monthly-setup", "sui-monthly-status",
                 "sui-monthly-stop", "sui-monthly-acknowledge")
@@ -1062,7 +1373,7 @@ class Deployment:
             settings.domain = ask("网站域名，例如 files.example.com")
         if settings.domain:
             settings.domain = domain(settings.domain)
-        if stored and values.get("domain") and settings.domain != values["domain"]:
+        if protected_domain and settings.domain != protected_domain:
             raise ValueError("已有站点的域名不同。为保护原证书与网站，请在另一台服务器部署或先手工迁移。")
         return settings.validate()
 
@@ -1321,13 +1632,12 @@ class Deployment:
 
     def install_site(self, settings):
         marker = self.paths.at("/opt/openlist-lite/.install.json")
-        if marker.is_file():
-            installed = read_json(marker, {})
-            if installed.get("owner") != "openlist-lite" or installed.get("service") != "openlist-lite":
-                raise RuntimeError("已有 OpenList 安装标记不匹配。")
-            saved_port = installed.get("port", 5244)
-            if saved_port != settings.site_port:
-                raise RuntimeError("已有 OpenList Lite 端口为 " + str(saved_port) +
+        if marker.exists() or marker.is_symlink():
+            # 安装标记的 port 是安装时快照；管理员修改实际 config.listen
+            # 后必须采用新值，不能在 settings 已识别新端口后又误报旧端口。
+            actual_port = self._openlist_actual()["site_port"]
+            if actual_port != settings.site_port:
+                raise RuntimeError("已有 OpenList Lite 实际端口为 " + str(actual_port) +
                                    "，请使用 --site-port 指定它，脚本不替换原账号配置。")
             self.run(["systemctl", "start", "openlist-lite"], quiet=True)
             say("已使用现有 OpenList Lite 安装。")
@@ -1492,6 +1802,10 @@ class Deployment:
 
     def status(self):
         state = read_json(self.paths.state, {})
+        actual = self.settings(types.SimpleNamespace(action="status"), announce=False)
+        say("当前本机配置（实际托管文件优先）：")
+        say(json.dumps(asdict(actual), ensure_ascii=False, indent=2))
+        say("保存的部署记录：")
         say(json.dumps(state, ensure_ascii=False, indent=2))
         self.run(["systemctl", "is-active", "nginx", "openlist-lite", "cron"], check=False)
         self.run(["ss", "-lntup"], check=False)
@@ -2215,9 +2529,16 @@ class SuiBinder:
         number = port(before["webPort"])
         if initial.port != number or initial.path != sui_path(before["webPath"]):
             raise RuntimeError("提供的地址不是 S-UI 原生面板端口/路径。")
-        # 重复关闭时必须保留第一次保存的值，否则恢复操作会误还原成 127.0.0.1。
-        previous = (saved["previous_listen"] if saved and saved.get("closed") else before["webListen"])
-        desired = saved["previous_listen"] if enabled else "127.0.0.1"
+        # 实际已公网监听说明管理员在上次关闭后改过地址，新的实际值应成为
+        # 下一次恢复基线；实际仍是回环时保留历史基线，重复关闭不能丢掉它。
+        # 恢复菜单遇到已开放的实际监听保持该值，不把旧回执强行写回。
+        live_listen = before["webListen"]
+        live_address = ipaddress.ip_address(live_listen) if live_listen else None
+        mapped = getattr(live_address, "ipv4_mapped", None)
+        live_loopback = bool(live_address and (live_address.is_loopback or (mapped and mapped.is_loopback)))
+        previous = (saved["previous_listen"] if saved and live_loopback
+                    else live_listen)
+        desired = (previous if live_loopback else live_listen) if enabled else "127.0.0.1"
         if desired:
             ipaddress.ip_address(desired)
         if desired in ("", "0.0.0.0"):
@@ -2733,40 +3054,113 @@ WantedBy=timers.target
         for client_id in ids:
             rows = api.clients(client_id)
             if not isinstance(rows, list) or len(rows) != 1:
-                raise RuntimeError("不能唯一读取所选用户 ID；没有发送修改请求。")
+                raise RuntimeError(f"当前 S-UI 中找不到或不能唯一读取用户 ID {client_id}；请重新选择实际用户，未发送修改请求。")
             result.append(self.module.validate_client(rows[0], client_id))
         return result
 
     def show_plan(self, config, selected):
         schedule = self.module.schedule_from_config(config)
-        say("\n所选 S-UI 用户与当前已付有效期：")
+        say("\n所选 S-UI 用户的实际设置：")
         for client in selected:
             value = client["expiry"]
             expiry = (datetime.datetime.fromtimestamp(value, schedule.zone).isoformat()
                       if value else "未设置（0）")
             name = "".join(char for char in client["name"] if ord(char) >= 32 and ord(char) != 127)
+            reset = (datetime.datetime.fromtimestamp(client["nextReset"], schedule.zone).isoformat()
+                     if client["nextReset"] else "未设置（0）")
             say(f"  ID {client['id']} / {name} / 当前到期 {expiry} / 启用 {client['enable']}")
-        say("首次账单/清零边界：" + schedule.first.isoformat())
-        say("配置安装本身不清零、不延期；已有逾期计划将在锁外补查最近账期。首次执行后延至：" +
-            schedule.next_after(schedule.first).isoformat())
+            say(f"    额度 {client['volume'] / 2**30:g} GiB / 当前已用 {(client['up'] + client['down']) / 2**30:g} GiB"
+                f" / 原生自动重置 {client['autoReset']} / 延迟启动 {client['delayStart']} / 原生下次重置 {reset}")
+        say("计划历史首次边界：" + schedule.first.isoformat())
+        now = self.clock().astimezone(schedule.zone)
+        boundary = schedule.at(now.year, now.month)
+        if boundary <= now:
+            boundary = schedule.next_after(boundary)
+        if boundary < schedule.first:
+            boundary = schedule.first
+        say("当前下一账单边界：" + boundary.isoformat())
+        due = schedule.due(now)
+        if due is not None:
+            say("配置安装本身不清零、不延期；启用的任务将按原账本核对最近到期边界 " +
+                due.isoformat() + "，仅未完成且符合实际日期的请求可执行，完成后延至 " +
+                schedule.next_after(due).isoformat() + "。")
+        else:
+            say("配置安装本身不清零、不延期；到首次边界后才按自然月执行。")
         say(f"原始账单日号 {schedule.day}，时区 {config['timezone']}；短月取月底，之后恢复原日号。")
         say("到期重置后重新启用所选停用用户：" +
             ("是（包括手动停用账号，仅选择自己的用户）" if config["reenable_disabled"] else "否（保留禁用）"))
         say("完整令牌将仅写入独立 root/0600 文件：" + str(self.paths.sui_monthly_token))
 
-    def fresh_config(self, args, api, service, endpoint, *, ca_file=None):
-        # 展示列表只用于选 ID；实际修改前必须按 ID 再读完整用户对象。
+    def current_selection(self, args, api, old_config=None):
+        """每次进入菜单读取实时库存；已保存 ID 只作为仍存在的默认选择。"""
         rows = api.clients()
         if not isinstance(rows, list):
             raise RuntimeError("S-UI 用户列表不兼容。")
-        say("可选用户（仅 ID 与名称）：")
+        if not rows:
+            raise RuntimeError("当前 S-UI 没有可选用户；请先在用户管理中添加，未更新旧计划。")
+        available = set()
+        say("当前 S-UI 可选用户（实时读取 ID 与名称）：")
         for row in rows:
-            if isinstance(row, dict) and isinstance(row.get("id"), int) and isinstance(row.get("name"), str):
-                name = "".join(char for char in row["name"] if ord(char) >= 32 and ord(char) != 127)
-                say(f"  {row['id']}: {name}")
-        ids = monthly_ids(getattr(args, "sui_client_ids", None) or ask("选择用户 ID，多个用逗号分隔"))
+            if (not isinstance(row, dict) or isinstance(row.get("id"), bool) or
+                    not isinstance(row.get("id"), int) or row["id"] < 1 or
+                    not isinstance(row.get("name"), str) or row["id"] in available):
+                raise RuntimeError("S-UI 实时用户库存含非法或重复 ID，未更新旧计划。")
+            available.add(row["id"])
+            name = "".join(char for char in row["name"] if ord(char) >= 32 and ord(char) != 127)
+            say(f"  {row['id']}: {name}")
+        previous_ids = old_config["client_ids"] if old_config else []
+        missing = [value for value in previous_ids if value not in available]
+        if missing:
+            say("旧计划用户已不在当前面板中：" + ",".join(map(str, missing)) + "；请按上面的实时库存重新选择。")
+        default = ",".join(str(value) for value in previous_ids if value in available)
+        ids = monthly_ids(getattr(args, "sui_client_ids", None) or ask(
+            "选择用户 ID，多个用逗号分隔（回车采用仍有效的默认选择）", default))
+        if set(ids) - available:
+            raise RuntimeError("选择包含当前不存在的用户 ID；未更新旧计划或发送修改请求。")
         selected = self.selected(api, ids)
-        zone = getattr(args, "sui_timezone", None) or ask("IANA 账单时区", "Asia/Shanghai")
+        return ids, selected
+
+    def calendar_matches(self, config, selected):
+        """正常自然月延期和短月月底不算漂移；不限期不能推导账单。"""
+        schedule = self.module.schedule_from_config(config)
+        for client in selected:
+            if not client["expiry"]:
+                return False
+            local = datetime.datetime.fromtimestamp(client["expiry"], schedule.zone)
+            if int(schedule.at(local.year, local.month).timestamp()) != client["expiry"]:
+                return False
+        return True
+
+    def fresh_config(self, args, api, service, endpoint, *, ca_file=None, old_config=None):
+        ids, selected = self.current_selection(args, api, old_config)
+        target = asdict(endpoint)
+        if getattr(args, "sui_ca_file", None):
+            target["ca_file"] = str(Path(args.sui_ca_file).resolve())
+        elif ca_file:
+            target["ca_file"] = str(ca_file)
+        date_input = any(getattr(args, key, None) is not None for key in
+                         ("sui_first_reset", "sui_timezone", "sui_anchor_day"))
+        if (old_config and ids == old_config["client_ids"] and not date_input and
+                not getattr(args, "sui_new_plan", False) and self.calendar_matches(old_config, selected)):
+            # 面板正常延期后保留原始 29/30/31 日号与历史 first，而不是把
+            # 2 月 28 日误认成新账单日；名称、额度及凭据始终采用 API 当前对象。
+            candidate = copy.deepcopy(old_config)
+            candidate["endpoint"] = target
+            choice = getattr(args, "sui_reenable", None)
+            if choice is not None:
+                if choice not in ("yes", "no"):
+                    raise ValueError("重新启用策略只接受 yes 或 no。")
+                candidate["reenable_disabled"] = choice == "yes"
+            config = self.module.validate_config(candidate)
+            selected = self.module.preflight_selected(config, api)
+            if not self.calendar_matches(config, selected):
+                raise RuntimeError("用户日期在核对期间改变，请重新进入菜单同步实际设置；未更新旧计划。")
+            self.show_plan(config, selected)
+            return config, selected
+        if old_config:
+            say("检测到用户选择或实际日期变化：下面以当前用户设置生成同步候选，保留已有账本。")
+        zone = getattr(args, "sui_timezone", None) or ask(
+            "IANA 账单时区", old_config["timezone"] if old_config else "Asia/Shanghai")
         try:
             tz = self.module.ZoneInfo(zone)
         except (ValueError, self.module.ZoneInfoNotFoundError) as error:
@@ -2777,26 +3171,23 @@ WantedBy=timers.target
             default = datetime.datetime.fromtimestamp(selected[0]["expiry"], tz).replace(
                 tzinfo=None).isoformat(timespec="seconds")
         first = getattr(args, "sui_first_reset", None) or ask(
-            "首次账单/重置时间 YYYY-MM-DDTHH:MM:SS（本期已付截至日）", default)
+            "本期账单/重置时间 YYYY-MM-DDTHH:MM:SS（当前用户已付截至日）", default)
         try:
             entered = datetime.datetime.fromisoformat(first)
             local = entered.replace(tzinfo=tz) if entered.tzinfo is None else entered.astimezone(tz)
         except ValueError as error:
             raise ValueError("首次账单时间格式错误。") from error
-        day = getattr(args, "sui_anchor_day", None) or int(ask("原始账单日号（1–31）", str(local.day)))
+        default_day = local.day
+        if old_config and zone == old_config["timezone"] and self.calendar_matches(old_config, selected):
+            default_day = old_config["anchor_day"]
+        day = getattr(args, "sui_anchor_day", None) or int(ask("原始账单日号（1–31）", str(default_day)))
         choice = getattr(args, "sui_reenable", None)
         if choice is None:
             say("重新启用策略：yes 推荐用于所选自用用户，会连同手动停用账号一起重新启用；no 保留禁用。")
-            choice = ask("账单重置后重新启用所选停用用户 yes/no", "yes").lower()
+            previous_choice = "yes" if not old_config or old_config["reenable_disabled"] else "no"
+            choice = ask("账单重置后重新启用所选停用用户 yes/no", previous_choice).lower()
         if choice not in ("yes", "no"):
             raise ValueError("重新启用策略只接受 yes 或 no。")
-        target = asdict(endpoint)
-        # REPLACE 也保留当前已核验的旧自签名 CA；不能只在本次 API 读操作使用
-        # 它，却把无人值守任务的 CA 丢掉而令下一个账期突然证书校验失败。
-        if getattr(args, "sui_ca_file", None):
-            target["ca_file"] = str(Path(args.sui_ca_file).resolve())
-        elif ca_file:
-            target["ca_file"] = str(ca_file)  # 已有计划通过 validate_config 核验的绝对路径。
         config = self.module.validate_config({
             "owner": "reality-site-setup", "schema": 1, "service": service.unit,
             "endpoint": target, "token_file": "/etc/reality-site/s-ui-monthly.token",
@@ -2804,14 +3195,14 @@ WantedBy=timers.target
             "lock_file": "/run/lock/reality-site-s-ui-monthly.lock", "client_ids": ids,
             "first_reset": first, "anchor_day": day, "anchor_time": local.strftime("%H:%M:%S"),
             "timezone": zone, "reenable_disabled": choice == "yes"})
+        selected = self.module.preflight_selected(config, api)
         self.show_plan(config, selected)
         due = int(self.module.schedule_from_config(config).first.timestamp())
         if any(client["expiry"] != due for client in selected):
             raise RuntimeError("所选用户当前 expiry 与首次账单边界不一致；请先在 S-UI 填写本期已付截至日。"
                                "未清零或修改任何有效期，也不会缩短已有更长有效期。")
-        if self.module.schedule_from_config(config).first <= self.clock():
+        if old_config is None and self.module.schedule_from_config(config).first <= self.clock():
             raise RuntimeError("首次账单边界必须尚未来到；不能在配置时追溯清流量。")
-        self.module.preflight_selected(config, api)
         return config, selected
 
     def rollback_flags(self, api, before, config):
@@ -2863,7 +3254,8 @@ WantedBy=timers.target
             old_config = self.existing()
             old_state = self.existing_state(old_config) if old_config else None
             self.deployment.sui_monthly_sync_failed = False
-            self._setup_catchup = bool(old_config and self.timer_enabled())
+            # 只有本次真实状态核验、确认和保存全部完成后才允许锁外补查。
+            # API 失败、旧 ID 删除、用户取消均不能调度未核验的旧计划。
             # 不接管残留的未知令牌/账本，也不把软链接或公开私有文件替换成新文件。
             for path in (self.paths.sui_monthly_token, self.paths.sui_monthly_state,
                          self.paths.sui_monthly_receipt):
@@ -2889,28 +3281,21 @@ WantedBy=timers.target
                                             for entry in old_state["clients"].values()):
                 raise RuntimeError("原月度账本仍有未决/未知请求；请先核查并通过菜单 12 确认，"
                                    "不能建立新计划抹去这些记录。")
-            if old_config and not replace:
-                say("已有月度计划：默认更新连接/令牌，保留原始账单日、用户 ID 和完成/未决账本。")
-                if any(getattr(args, key, None) is not None for key in
-                       ("sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable")):
-                    raise ValueError("修改月度日期/用户必须明确使用 --sui-new-plan 并审阅新计划；未清空账本。")
-                target = asdict(endpoint)
-                if ca_file:
-                    target["ca_file"] = str(Path(ca_file).resolve())
-                config = self.module.rebind_endpoint(old_config, old_state, target)
-                selected = self.module.preflight_selected(config, api)
-                if any(client["autoReset"] or client["delayStart"] for client in selected):
-                    raise RuntimeError("已有计划的原生自动重置/延迟启动被开启；请先在面板处理冲突。")
-                self.show_plan(config, selected)
-                state = old_state
+            config, selected = self.fresh_config(args, api, service, endpoint, ca_file=ca_file,
+                                                  old_config=old_config)
+            if old_config:
+                state = copy.deepcopy(old_state)
+                config = self.module.reconcile_plan(old_config, state, config)
+                if (any(entry["status"] != "complete" for entry in state["clients"].values()) and
+                        any(client["autoReset"] or client["delayStart"] for client in selected)):
+                    raise RuntimeError("未决请求存在且原生开关已改变；请先核查原请求，未重发或覆盖旧意图。")
             else:
-                config, selected = self.fresh_config(args, api, service, endpoint, ca_file=ca_file)
                 state = self.module.initial_state(config)
             was_enabled = self.timer_enabled()
             should_enable = old_config is None or was_enabled
             say("安装后 timer 状态：" + ("启用。" if should_enable else "保留停用，不自动恢复。"))
             if old_config and replace:
-                say("这是明确替换月度计划；旧配置和完整完成/未决账本会保存到本次 root 私有备份。")
+                say("这是明确更新月度计划；已完成记录及周期水位保留，旧配置和完整账本另存 root 私有备份。")
                 if ask("确认新计划后输入 REPLACE，其他输入取消") != "REPLACE":
                     say("已取消，原计划保持原样。")
                     return
@@ -2945,9 +3330,22 @@ WantedBy=timers.target
                 write(self.paths.sui_monthly_timer, timer_text)
                 self.run(["systemd-analyze", "verify", self.paths.sui_monthly_service,
                           self.paths.sui_monthly_timer], quiet=True, timeout=20)
-                if not old_config or replace:
+                # 提交原生开关之前再核对当前日期，避免操作者在确认期间修改
+                # 面板有效期后，本次仍保存旧日历。仅修复已有计划允许已到期边界。
+                current_selected = self.module.preflight_selected(config, api)
+                if old_config is None and self.module.schedule_from_config(config).first <= self.clock():
+                    raise RuntimeError("确认期间首次账单边界已到达，首次安装仍须尚未来到；未发送修改请求。")
+                if (not self.calendar_matches(config, current_selected) or
+                        any(current["expiry"] != before["expiry"] for current, before in
+                            zip(current_selected, selected))):
+                    raise RuntimeError("确认期间用户实际到期时间改变，请重新同步；未发送修改请求。")
+                if (any(entry["status"] != "complete" for entry in state["clients"].values()) and
+                        any(client["autoReset"] or client["delayStart"] for client in current_selected)):
+                    raise RuntimeError("确认期间原生开关改变且存在未决请求；未重发或覆盖旧意图。")
+                selected = current_selected
+                if any(client["autoReset"] or client["delayStart"] for client in selected):
                     flags_may_have_changed = True  # 包括服务端提交后成功响应丢失的情形。
-                    self.module.prepare_selected(config, api, now=self.clock())
+                    self.module.prepare_selected(config, api, now=self.clock(), allow_elapsed=bool(old_config))
                 self.durable_token(token)
                 self.module.write_private_json(self.paths.sui_monthly_config, config)
                 self.module.write_private_json(self.paths.sui_monthly_state, state)
@@ -2982,13 +3380,52 @@ WantedBy=timers.target
             say("查看：reality-site sui-monthly-status；停用后续任务：reality-site sui-monthly-stop")
             say("配置：" + str(self.paths.sui_monthly_config) + "；私有账本：" + str(self.paths.sui_monthly_state))
 
-    def status(self):
-        if self.existing() is None:
+    def status(self, args=None):
+        config = self.existing()
+        if config is None:
             say("尚未安装本脚本的月度计划。")
             return
+        say("已保存的月度计划与账本（历史记录，下面另行核对当前面板）：")
         self.run(["python3", self.paths.sui_monthly_helper, "--config",
                   self.paths.sui_monthly_config, "--status"])
         self.run(["systemctl", "list-timers", self.TIMER, "--no-pager"], check=False)
+        # 状态动作也发现当前原生端口/路径，但不修改计划、用户或账本。
+        # 旧 Host 仅用于补全域名；实际连接仍先核实本机 S-UI 监听所属。
+        args = args or parser().parse_args(["sui-monthly-status"])
+        service = self.binder.discover_service(getattr(args, "sui_service", None) or config["service"])
+        endpoint = self.endpoint(args, service, config)
+        if (not getattr(args, "sui_token_file", None) and not getattr(args, "sui_new_token", False) and
+                not os.environ.get("SUI_API_TOKEN", "").strip()):
+            self.private(self.paths.sui_monthly_token)
+        token = self.binder.access_token(args, service)
+        api = self.module.API(asdict(endpoint), token, ca_file=getattr(args, "sui_ca_file", None) or
+                              config["endpoint"].get("ca_file"))
+        actual = api.settings()
+        if endpoint.port != port(actual["webPort"]) or endpoint.path != sui_path(actual["webPath"]):
+            raise RuntimeError("状态查询地址与实际 S-UI 原生端口/路径不一致；未改动计划。")
+        rows = api.clients()
+        if not isinstance(rows, list):
+            raise RuntimeError("当前 S-UI 用户库存格式不兼容；未改动计划。")
+        available = set()
+        say("当前 S-UI 用户库存（只读）：")
+        for row in rows:
+            if (not isinstance(row, dict) or isinstance(row.get("id"), bool) or
+                    not isinstance(row.get("id"), int) or row["id"] < 1 or
+                    not isinstance(row.get("name"), str) or row["id"] in available):
+                raise RuntimeError("当前用户库存含非法或重复 ID；未改动计划。")
+            available.add(row["id"])
+            name = "".join(char for char in row["name"] if ord(char) >= 32 and ord(char) != 127)
+            say(f"  {row['id']}: {name}")
+        missing = sorted(set(config["client_ids"]) - available)
+        if missing:
+            say("旧计划所选用户已不存在：" + ",".join(map(str, missing)) + "；请在配置菜单按实际库存重新选择。")
+        selected = self.selected(api, [value for value in config["client_ids"] if value in available])
+        if selected:
+            self.show_plan(config, selected)
+            if not self.calendar_matches(config, selected):
+                say("实际到期日期已偏离保存的账单日历；请进入月度配置菜单同步，旧任务将拒绝覆盖。")
+        if asdict(endpoint) != {key: config["endpoint"][key] for key in SuiEndpoint.__dataclass_fields__}:
+            say("实际 API 入口已变化；本次仅展示，进入月度配置菜单后可同步保存。")
 
     def stop(self):
         if self.existing() is None:
@@ -3649,7 +4086,7 @@ def parser():
     result.add_argument("--sui-timezone", help="自然月账单的 IANA 时区，交互默认 Asia/Shanghai")
     result.add_argument("--sui-anchor-day", type=int, help="原始账单日号 1–31，短月取月底但保持原号")
     result.add_argument("--sui-reenable", choices=["yes", "no"], help="到期后是否重新启用所选停用用户；yes 包括手动停用")
-    result.add_argument("--sui-new-plan", action="store_true", help="明确建立替换月度计划，备份旧账本并要求 REPLACE 确认")
+    result.add_argument("--sui-new-plan", action="store_true", help="明确重新审核月度日历，保留并备份旧账本，要求 REPLACE 确认")
     result.add_argument("--sui-ack-client", type=int, help="人工核查后确认一个已观察到提交的月度未决用户 ID")
     result.add_argument("--sui-confirm-core-applied", action="store_true", help="明确表示已人工核实本次月度请求及核心状态")
     result.add_argument("--sui-inbound-tags", help="回国流量屏蔽的代理入站 tag，多个用逗号分隔；未提供时交互选择")
@@ -3759,7 +4196,7 @@ def execute_action(args, *, interactive=False):
     elif args.action == "sui-monthly-setup":
         SuiMonthlyManager(deployment).setup(settings, args)
     elif args.action == "sui-monthly-status":
-        SuiMonthlyManager(deployment).status()
+        SuiMonthlyManager(deployment).status(args)
     elif args.action == "sui-monthly-stop":
         SuiMonthlyManager(deployment).stop()
     elif args.action == "sui-monthly-acknowledge":

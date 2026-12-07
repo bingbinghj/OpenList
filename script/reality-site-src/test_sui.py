@@ -437,6 +437,59 @@ os._exit(0)
         self.binder.panel(self.settings, self.args, enabled=True)
         self.assertEqual(self.store.current["webListen"], "")
 
+    def test_manual_public_listener_becomes_new_restore_baseline(self):
+        self.binder.panel(self.settings, self.args, enabled=False)
+        # 上次回执仍标记 closed；管理员已在面板中改成另一个实际公网接口。
+        self.store.current["webListen"] = "198.51.100.7"
+        self.store.listen = "198.51.100.7"
+        self.args.sui_url = "http://198.51.100.7:12095/private-panel/"
+        self.args.sui_connect = "198.51.100.7"
+        self.binder.panel(self.settings, self.args, enabled=False)
+        self.assertEqual(m.read_json(self.paths.sui_panel)["previous_listen"], "198.51.100.7")
+        self.args.sui_url = None
+        self.args.sui_connect = None
+        self.binder.panel(self.settings, self.args, enabled=True)
+        self.assertEqual(self.store.current["webListen"], "198.51.100.7")
+        self.assertEqual(self.store.saves[-1], {"webListen": "198.51.100.7"})
+
+    def test_panel_on_preserves_manually_opened_listener_instead_of_old_receipt(self):
+        self.binder.panel(self.settings, self.args, enabled=False)
+        self.store.current["webListen"] = "198.51.100.7"
+        self.store.listen = "198.51.100.7"
+        self.args.sui_url = "http://198.51.100.7:12095/private-panel/"
+        self.args.sui_connect = "198.51.100.7"
+        restarts = self.store.restarts
+        saves = deepcopy(self.store.saves)
+        self.binder.panel(self.settings, self.args, enabled=True)
+        self.assertEqual(self.store.current["webListen"], "198.51.100.7")
+        self.assertEqual(self.store.restarts, restarts)
+        self.assertEqual(self.store.saves, saves)
+        saved = m.read_json(self.paths.sui_panel)
+        self.assertFalse(saved["closed"])
+        self.assertEqual(saved["previous_listen"], "198.51.100.7")
+
+    def test_manual_loopback_close_preserves_known_restore_intent(self):
+        self.binder.panel(self.settings, self.args, enabled=False)
+        self.binder.panel(self.settings, self.args, enabled=True)
+        # 回执 closed=False 也不是当前状态；实际已由管理员再次关闭。
+        self.store.current["webListen"] = "127.0.0.1"
+        self.store.listen = "127.0.0.1"
+        self.binder.panel(self.settings, self.args, enabled=True)
+        self.assertEqual(self.store.current["webListen"], "")
+        self.assertEqual(self.store.saves[-1], {"webListen": ""})
+
+    def test_panel_on_preserves_manually_opened_ipv6_wildcard(self):
+        self.binder.panel(self.settings, self.args, enabled=False)
+        self.store.current["webListen"] = "::"
+        self.store.listen = "::"
+        self.store.wildcard_display = "*"
+        self.args.sui_url = "http://[::1]:12095/private-panel/"
+        restarts = self.store.restarts
+        self.binder.panel(self.settings, self.args, enabled=True)
+        self.assertEqual(self.store.current["webListen"], "::")
+        self.assertEqual(self.store.restarts, restarts)
+        self.assertEqual(m.read_json(self.paths.sui_panel)["previous_listen"], "::")
+
     def test_panel_restore_uses_saved_non_default_interface(self):
         self.store.before["webListen"] = "198.51.100.7"
         self.store.current = deepcopy(self.store.before)
