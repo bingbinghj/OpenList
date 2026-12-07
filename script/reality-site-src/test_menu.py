@@ -33,6 +33,7 @@ class MenuFlowTests(unittest.TestCase):
         self.events = []
         self.deployments = []
         self.loaded_settings = []
+        self.audit_scopes = []
         self.status_effect = None
         self.settings_effect = None
         self.original_deployment = m.Deployment
@@ -71,7 +72,11 @@ class MenuFlowTests(unittest.TestCase):
         value.install_site = lambda settings: self.events.append("site")
         value.certificate = lambda settings: self.events.append("acme")
         value.configure_nginx = lambda settings: self.events.append("nginx")
-        value.audit_ports = lambda settings: self.events.append(("port-audit", settings.domain))
+        def audit_ports(settings, *, scope=None):
+            self.audit_scopes.append(scope)
+            self.events.append(("port-audit", settings.domain))
+
+        value.audit_ports = audit_ports
         return value
 
     def kernel_upgrade(self, *, apply=False, requested=None, check_only=False):
@@ -148,6 +153,28 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(ask.call_count, 3)
         self.assertEqual(len(self.deployments), 2)
         self.assertIsNot(self.deployments[0], self.deployments[1])
+
+    def test_main_menu_only_shows_options_before_any_action(self):
+        result, read = self.invoke_input(["0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.deployments, [])
+        shown = self.stdout.getvalue()
+        self.assertIn("2. 申请/安装证书", shown)
+        self.assertNotIn("HTTP-01", shown)
+        self.assertNotIn("预演后确认", shown)
+        self.assertNotIn("原始账单日号", shown)
+        self.assertNotIn("完整 API 令牌", shown)
+
+    def test_menu_actions_pass_only_their_port_prompt_scope(self):
+        result, read = self.invoke_input(["1", "2", "3", "", "13", "0"],
+                                         ["--domain", "files.example.com"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.audit_scopes, ["site", "acme", "nginx", None])
+        self.assertEqual(self.events.count("site"), 1)
+        self.assertEqual(self.events.count("acme"), 1)
+        self.assertEqual(self.events.count("nginx"), 1)
+        self.assertNotIn("本项操作失败", self.stderr.getvalue())
 
     def test_cancelled_kernel_action_does_not_leak_apply_to_next_action(self):
         result, _ = self.invoke(["7", "5", "6", "0"])
@@ -320,6 +347,36 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(observed, [[mapping], [mapping]])
 
+    def test_new_token_menu_option_only_reaches_sui_actions(self):
+        # 走真实主菜单、menu_arguments 与 execute_action，证明非 S-UI 动作
+        # 能继续执行而不会继承强制令牌输入；系统/API 边界仍使用 fixture。
+        observed = []
+        self.settings_effect = lambda args, settings: observed.append((args.action, args.sui_new_token))
+        with patch.object(m, "install_sui_route_guard",
+                          side_effect=lambda deployment, settings, args: self.events.append("sui-route")):
+            result, _ = self.invoke(["9", "1", "5", "6", "0"], ["--sui-new-token"])
+        self.assertEqual(result, 0)
+        self.assertEqual(observed, [("sui-route", True), ("site", False), ("status", False)])
+        self.assertEqual(self.events, ["sui-route", ("port-audit", ""), "site", "status",
+                                      ("kernel-upgrade", False, None, True)])
+        self.assertNotIn("本项操作失败", self.stderr.getvalue())
+
+    def test_new_token_conflict_and_non_sui_cli_fail_before_deployment_or_token_input(self):
+        arguments = (["sui-route", "--sui-new-token", "--sui-token-file", "never-read.token"],
+                     ["site", "--sui-new-token"], ["status", "--sui-new-token"],
+                     ["kernel-check", "--sui-new-token"])
+        for options in arguments:
+            with self.subTest(options=options), patch.object(sys, "argv", ["manager.py", *options]), \
+                    patch.object(m, "ask", side_effect=AssertionError("参数错误不得请求输入")) as ask, \
+                    patch.object(m.getpass, "getpass",
+                                 side_effect=AssertionError("参数错误不得读取令牌")) as hidden:
+                with self.assertRaisesRegex(ValueError, "--sui"):
+                    m.main()
+                ask.assert_not_called()
+                hidden.assert_not_called()
+                self.assertEqual(self.deployments, [])
+                self.assertEqual(self.events, [])
+
     def test_explicit_status_cli_runs_once_and_never_opens_menu(self):
         with patch.object(sys, "argv", ["manager.py", "status"]), \
                 patch.object(m, "ask", side_effect=AssertionError("CLI 不应请求菜单输入")) as ask:
@@ -402,6 +459,75 @@ incomplete row
 
 
 class PortAuditTests(unittest.TestCase):
+    def scoped_audit(self, scope, *, settings=None, text=None):
+        # 使用真实端口解析及输出，只替换 ss 系统边界；筛选不能改变返回快照。
+        text = text if text is not None else SS_FIXTURE + '''tcp LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=26,fd=3))
+tcp LISTEN 0 511 127.0.0.1:9444 0.0.0.0:* users:(("additional-tls",pid=65,fd=3))
+'''
+        runner = Mock(return_value=subprocess.CompletedProcess(["ss"], 0, text, ""))
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as output:
+            deployment = m.Deployment(m.Paths(Path(root)), runner=runner)
+            rows = deployment.audit_ports(settings or m.Settings(), scope=scope)
+            shown = output.getvalue()
+        runner.assert_called_once_with(["ss", "-H", "-lntup"], quiet=True)
+        self.assertEqual(rows, m.parse_listening_ports(text))
+        return rows, shown
+
+    def test_site_prompt_only_displays_its_tcp_backend_without_certificate_advice(self):
+        rows, shown = self.scoped_audit("site")
+        self.assertEqual(len(rows), 12)
+        self.assertIn("OpenList相关在用端口", shown)
+        self.assertIn("127.0.0.1:5244", shown)
+        self.assertIn("端口 5244", shown)  # 外部同端口 TCP 的暴露提示仍保留。
+        self.assertNotIn("UDP", shown)
+        self.assertNotIn("frps(PID", shown)
+        self.assertNotIn(":443", shown)
+        self.assertNotIn("sshd(PID", shown)
+        self.assertNotIn("easytier(PID", shown)
+        self.assertNotIn("HTTP-01", shown)
+        self.assertNotIn("端口 9443", shown)
+
+    def test_acme_prompt_only_displays_http_port_and_renewal_advice(self):
+        _, shown = self.scoped_audit("acme")
+        self.assertIn("HTTP-01 验证相关在用端口", shown)
+        self.assertIn("0.0.0.0:80", shown)
+        self.assertIn("持续放行公网 TCP 80", shown)
+        self.assertNotIn(":5244", shown)
+        self.assertNotIn(":443", shown)
+        self.assertNotIn("sshd(PID", shown)
+        self.assertNotIn("需核对：", shown)
+
+    def test_nginx_prompt_covers_sni_backends_and_same_port_udp_but_not_other_services(self):
+        settings = m.Settings(sni_backends={"other.example.com": "127.0.0.1:9444"}).validate()
+        _, shown = self.scoped_audit("nginx", settings=settings)
+        self.assertIn("Nginx 与端口复用相关在用端口", shown)
+        for number in (80, 443, 1443, 8443, 9443, 9444):
+            self.assertIn(":" + str(number), shown)
+        self.assertIn("additional-tls(PID 65)", shown)
+        self.assertIn("UDP ::", shown)
+        self.assertIn("持续放行公网 TCP 80", shown)
+        self.assertIn("端口 9443", shown)
+        self.assertNotIn(":5244", shown)
+        self.assertNotIn("sshd(PID", shown)
+        self.assertNotIn("easytier(PID", shown)
+        self.assertNotIn("frps(PID", shown)
+
+    def test_scoped_empty_result_preserves_snapshot_and_does_not_claim_ports_are_free(self):
+        text = 'tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=18,fd=3))\n'
+        rows, shown = self.scoped_audit("acme", text=text)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("未读取到相关监听记录", shown)
+        self.assertIn("NAT、容器和动态端口映射", shown)
+        self.assertNotIn("sshd(PID", shown)
+        self.assertNotIn("端口空闲", shown)
+
+    def test_invalid_prompt_scope_fails_before_any_system_read(self):
+        runner = Mock(side_effect=AssertionError("无效范围不得调用 ss"))
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(ValueError):
+                m.Deployment(m.Paths(Path(root)), runner=runner).audit_ports(m.Settings(), scope="unrelated")
+        runner.assert_not_called()
+
     def test_ipv4_mapped_loopback_is_private_but_mapped_other_address_is_not(self):
         text = '''tcp LISTEN 0 511 [::ffff:127.0.0.1]:5244 [::]:* users:(("openlist-lite",pid=24,fd=3))
 tcp LISTEN 0 511 [::ffff:127.4.3.2]:8443 [::]:* users:(("nginx",pid=26,fd=6))

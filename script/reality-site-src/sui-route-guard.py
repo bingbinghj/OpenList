@@ -474,20 +474,12 @@ class RouteGuard:
             self.monthly.post_lock_check(allowed)
 
     def endpoint(self, args, service, previous):
-        fallback = previous.get("endpoint") if previous else None
-        address = getattr(args, "sui_url", None)
-        if not address and isinstance(fallback, dict):
-            endpoint = self.host.SuiEndpoint(**{key: fallback[key]
-                for key in self.host.SuiEndpoint.__dataclass_fields__})
-            address = endpoint.url
-        address = address or self.host.ask("现有 S-UI 完整面板地址（包含端口和路径）")
-        connect = (getattr(args, "sui_connect", None) or
-                   (fallback.get("connect") if isinstance(fallback, dict) else None) or "127.0.0.1")
-        endpoint = self.host.sui_url(address, connect)
-        if endpoint.connect not in self.binder.local_addresses():
-            raise ValueError("S-UI API 实际连接 IP 必须属于本机；未连接远程面板。")
-        self.binder.listeners(service, [endpoint])
-        return endpoint
+        # 当前 DB 的端口/路径/监听优先；旧路由回执仅在二进制身份也匹配时
+        # 补充 Host 等缺项。旧版无 binary 的回执仍能审计原规则，不猜其入口。
+        fallback = None
+        if previous and self.host.SuiBinder._record_matches(previous, service):
+            fallback = self.host.SuiBinder._saved_endpoint(previous.get("endpoint"))
+        return self.binder.panel_endpoint(args, service, fallback=fallback)
 
     def selection(self, args, inventory, previous):
         selectable = [row for row in inventory["inbounds"]
@@ -825,7 +817,7 @@ class RouteGuard:
                              previous.get("db_folder") != str(service.db_folder)):
                 raise RuntimeError("现有回执属于另一个 S-UI 服务/数据库，未接管。")
             endpoint = self.endpoint(args, service, previous)
-            token = self.host.sui_token(args)
+            token = self.binder.access_token(args, service)
             api = self.binder.api_factory(endpoint, token,
                 ca_file=getattr(args, "sui_ca_file", None), insecure=getattr(args, "sui_api_insecure", False))
             if previous and previous["status"] != "active":
@@ -882,7 +874,7 @@ class RouteGuard:
             if latest.config != snapshot.config or latest.stamp != snapshot.stamp or load_inventory(api) != inventory:
                 raise RuntimeError("S-UI 配置或入站/出站已被并发修改，未提交旧计划。")
             receipt = {"owner": OWNER, "schema": SCHEMA, "status": "pending",
-                       "service": service.unit, "db_folder": str(service.db_folder),
+                       "service": service.unit, "binary": str(service.binary), "db_folder": str(service.db_folder),
                        "endpoint": asdict(endpoint), "backup": str(folder),
                        "before_hash": fingerprint(snapshot.config), "target_hash": fingerprint(plan["config"]),
                        "baseline": baseline, "parameters": plan["parameters"], "managed": plan["managed"],

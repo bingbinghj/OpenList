@@ -267,6 +267,13 @@ class InstallationTests(unittest.TestCase):
             local_addresses=lambda: {"127.0.0.1", "::1"}, listeners=lambda service, endpoints: None,
             api_factory=lambda endpoint, token, **kwargs: self.api, official_backup=self.backup)
         self.deployment = host.Deployment(self.paths, runner=self.runner)
+        # 使用真实共享发现/令牌逻辑，仅替换本机接口与监听系统边界；保持原有
+        # 路由测试不联网，并让新增访问层也参与 Token 请求前的验证顺序。
+        access = host.SuiBinder(self.deployment)
+        access.local_addresses = self.binder.local_addresses
+        access.listeners = self.binder.listeners
+        self.binder.panel_endpoint = access.panel_endpoint
+        self.binder.access_token = access.access_token
         self.manager = guard.RouteGuard(self.deployment, host, binder=self.binder,
             checker=self.paths.at("/fixture/sing-box"), sleeper=self.clock.sleep,
             clock=lambda: self.clock.now, monotonic=lambda: self.clock.elapsed,
