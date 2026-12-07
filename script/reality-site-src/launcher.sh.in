@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 精简 OpenList / acme.sh / Nginx / Debian 官方内核维护；MIT 许可证。
+# 精简 OpenList / acme.sh / Nginx / 已安装 S-UI HTTPS / Debian 官方内核维护；MIT 许可证。
 # Python 引擎维护在 manager.py 中，generate.py 将其完整嵌入此启动模板。
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -Eeuo pipefail
@@ -9,7 +9,7 @@ if [[ "${1:-}" == --version ]]; then
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status/sui-cert/sui-panel-off/sui-panel-on；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
         exit 0
     fi
 else

@@ -2,9 +2,9 @@
 
 交付文件是单个 `reality-site.sh`，在 Debian 上用 `sh` 执行，入口自动切换到 Bash。脚本安装必要依赖，提供中文菜单，也支持参数运行。精简 OpenList 使用 `bingbinghj/OpenList` 的 Lite 发行包，仅保留页面和登录等功能。
 
-脚本负责伪装站、证书和 Nginx。s-ui、代理入站和面板证书引用由已有面板管理，不会把这些功能加进 OpenList 程序。
+脚本负责伪装站、证书和 Nginx，也可为已经安装的 S-UI 面板、订阅绑定现有证书，或收回面板的直接公网监听。它不安装 S-UI、不创建代理入站；这些独立管理动作不加入 OpenList 程序。
 
-版本 `1.1.0` 增加独立的 Debian 官方内核维护菜单。网站的一键安装 `all` 不执行内核升级、清理或 TCP 调优；内核动作由操作者单独选择。OpenList 程序本身不包含内核维护功能。
+版本 `1.2.0` 保留独立的 Debian 官方内核维护菜单，新增 S-UI 证书绑定和公网面板开关。网站的一键安装 `all` 只执行站点、证书和 Nginx；S-UI 及内核动作由操作者单独选择。
 
 ## 1. 准备域名和服务器
 
@@ -40,6 +40,9 @@ sh /root/reality-site.sh
 6. 检查 Debian 官方内核候选
 7. 升级 Debian 官方内核（预演后确认）
 8. 清理旧内核（预演后确认）
+9. 为已安装 S-UI 面板、订阅绑定证书和密钥
+10. 关闭公网面板（仅监听本机）
+11. 恢复公网面板（还原原监听）
 0. 退出
 ```
 
@@ -380,13 +383,115 @@ PURGE
 cd script/reality-site-src
 python3 -B generate.py
 python3 -B generate.py --check
-python3 -B -m unittest -v test_manager test_kernel
+python3 -B -m unittest -v test_manager test_kernel test_sui
 ```
 
 生成器只输出父目录的 `../reality-site.sh`（即仓库中的 `script/reality-site.sh`），采用 UTF-8/LF 并嵌入完整维护引擎；部署时只需下载这个单文件，无需下载维护源码目录。
 
-新增内核功能有 31 项本地 mock/解析测试，通过项覆盖已启用 BBR 仍升级新候选、元包不变但同 ABI 包补丁更新、候选不升高、官方源隔离、依赖来源核验、auto/manual 保留、hold、容器、完整包列表确认、回退保护、共享包保留、额外删除拒绝、确认间状态变化及实际 APT 事务信息守卫。加上原有 16 项配置测试，共 47 项。**内核测试没有在 VPS 上安装或 purge 真实内核，没有验证实际重启；前述 42 项 Debian 13 隔离检查属于网站部署验证，不包括新增内核功能。**
+既有内核功能有 31 项本地 mock/解析测试，覆盖已启用 BBR 仍升级新候选、同 ABI 包补丁更新、官方源隔离、来源核验、auto/manual、hold、容器、回退保护、共享包保留及实际 APT 事务守卫；原配置功能有 16 项测试，均已通过。新增 31 项 S-UI 检查也已通过，合计 78 项。S-UI 检查覆盖四键部分更新、交互令牌不回显或额外保存、官方备份、响应丢失后恢复、真实 WAL 已提交变更的一致快照、实际 TLS 的 SNI/域名/叶证书验收、面板只改 Web 监听、重复关闭保留原值、通配监听显示、先关闭 HTTP 再绑定 HTTPS 后恢复，以及并发设置更新时的单键回滚。**新增功能没有在 VPS 上操作真实 S-UI 或内核；真实 TLS 检查仅运行本机临时服务。前述 42 项 Debian 13 隔离检查属于原网站部署验证，不包括新增 S-UI 或内核操作。**
 
 单文件脚本另通过 Bash `-n` 语法检查和 `--version` 验证；`generate.py --check` 确认父目录发布脚本与维护源码一致。所有维护源和生成产物均经过 UTF-8 检查，没有替换字符。
 
 实现参考 Debian 官方文档：`apt-get(8)` 的模拟、`--no-remove`、认证和自动删除选项；`apt.conf(5)` 的 `Pre-Install-Pkgs` Version 3 协议；Debian kernel handbook 的原生 image/initramfs/引导器钩子。参考加速脚本只作只读对照，没有执行其代码或复制其固定 sysctl 参数。
+
+## 10. 已安装 S-UI：绑定证书和公网面板开关
+
+### 10.1 先确认面板与证书
+
+1. S-UI 必须已经安装且由 systemd 运行。此功能按官方 `v1.6.10` 的原生 API 实现，也验收更新版本的实际接口；脚本不会安装或升级面板。
+2. 先用菜单 `2` 或 `acme` 为站点域名申请并安装证书。绑定动作只使用本脚本保存的 `/etc/ssl/reality-site/fullchain.pem` 与 `privkey.pem`，不另行签发证书。
+3. 保存当前面板完整地址，包括协议、端口和整个根路径。例如当前地址为 `http://你的地址:2095/8888/`，根路径就是 `/8888/`，不能替换成默认的 `/app/`。
+4. 若原面板/订阅已经设置 `webDomain/subDomain`，它们也必须被现有证书覆盖。脚本不更改这些域名；证书不匹配时会在写入前停止。
+5. 使用非 root 用户运行 S-UI 时，先使该服务用户可以读取证书及私钥。脚本不自动放宽私钥权限，也不改变服务的用户或隔离目录。
+
+脚本从当前 systemd 主进程发现实际二进制和数据库目录，继承真实的 `SUI_DB_FOLDER`。安装位置可以不是 `/usr/local/s-ui`；存在多实例或服务被重命名时，用 `--sui-service` 明确选择实例。
+
+### 10.2 在实际页面创建 API 令牌
+
+1. 登录当前 S-UI 面板。
+2. 点击左侧 **管理员**。
+3. 点击页面上方 **令牌**。
+4. 在令牌弹窗点击 **添加**，填写描述和到期天数，再点击 **添加**。
+5. 立即复制新生成的完整令牌；以后列表仅显示遮罩。脚本需要完整令牌，不能填写 `****`。
+
+如果面板根路径是 `/8888/`，管理员页面为 `/8888/admins`，没有 `#`。脚本运行时会要求输入令牌，输入不显示；无终端时可以使用 `SUI_API_TOKEN` 环境变量或 root 所有、权限 `0600` 的令牌文件。脚本不把令牌写进日志、命令行参数、备份回执或持久状态。
+
+### 10.3 一键绑定面板与订阅 HTTPS
+
+选择菜单 `9`，或运行：
+
+```bash
+sh /root/reality-site.sh sui-cert \
+  --domain files.example.com \
+  --sui-service s-ui.service \
+  --sui-url http://127.0.0.1:2095/8888/
+```
+
+随后按隐藏输入提示粘贴令牌。上面的端口、根路径和服务名都要替换成已有面板的实际值。脚本实际连接本机，不使用 HTTP 代理环境变量，也不根据输入域名绕到公网。
+
+若当前面板已限定 HTTP Host 或 HTTPS SNI，`--sui-url` 中使用该域名，例如 `https://panel.example.com:2095/8888/`；连接仍指向本机。若只监听 IPv6 本机地址，可追加 `--sui-connect ::1`；若只绑定本机某个公网 IP，指定该本机 IP。不能借此操作远程面板。
+
+非交互运行可追加：
+
+```bash
+sh /root/reality-site.sh sui-cert \
+  --sui-service s-ui.service \
+  --sui-url http://127.0.0.1:2095/8888/ \
+  --sui-token-file /root/s-ui-api.token
+```
+
+令牌文件需事先由 root 保存并设为 `0600`。当前 API 的旧 HTTPS 使用自签名 CA 时可指定 `--sui-ca-file /root/old-ca.pem`；若明确要替换本机旧自签名或过期证书，可使用 `--sui-api-insecure`。这个选项只用于访问旧 API；新 HTTPS 的验收始终校验系统 CA、域名和实际叶证书。
+
+脚本执行步骤如下：
+
+1. 用官方 Token API 读取已有设置，核对实际 Web/Sub 端口属于所选 S-UI 进程。
+2. 校验证书有效期、证书与私钥匹配、系统 CA 信任及原面板/订阅域名。
+3. 用实际 S-UI 二进制的官方 `backup -output` 命令制作完整一致备份，再以 SQLite 原生只读检查验收备份。
+4. 通过原生 `apiv2/save` 在事务中只提交 `webCertFile/webKeyFile/subCertFile/subKeyFile` 四个路径；端口、路径、监听、域名、账号、订阅及核心配置保留。
+5. 第一次改变证书路径后调用一次 `apiv2/restartApp`。官方操作会重建 Web、订阅和核心，已有代理连接可能短暂中断。
+6. 等待新 HTTPS 上线，重新读取全部设置，并对面板和订阅分别做本机 TLS 握手，确认实际证书和域名。
+
+完成后会打印原端口与原路径对应的 HTTPS 地址，例如：
+
+```text
+面板：https://files.example.com:2095/8888/
+订阅基础路径：https://files.example.com:2096/sub/
+```
+
+面板直接加载证书，不经过 Nginx 反代。已有 `webURI/subURI` 保持原样；若其中手动固定了旧 HTTP 地址，应在面板内按实际 HTTPS 地址维护。已绑定同一组文件路径时重复执行不会再次请求应用重建。
+
+### 10.4 续期与失败恢复
+
+续期继续由 acme.sh 原有 cron 负责，原 `reload-nginx.sh` 钩子保持原样。S-UI `v1.6.10` 的 Web/Sub 在新 TLS 握手时检查固定证书/密钥文件的 mtime 并重新加载；加载失败时保留旧证书。无需添加 S-UI 续期重启或第二个定时器。
+
+每次操作的备份位于 `/var/lib/reality-site/backups/时间-S-UI动作/`，目录权限 `0700`；完整数据库与设置回执为 `0600`。完整数据库可能包含原账号、已有认证令牌等敏感配置，只保存在 root 私有目录，不会输出其内容。交互或 `SUI_API_TOKEN` 输入的令牌不额外写入状态、回执或钩子；四键回执不包含该令牌。证书绑定状态保存在 `/var/lib/reality-site/s-ui-tls.json`。
+
+失败时优先通过仍可访问的本机 API 写回原四键；面板开关失败只写回原 `webListen`，保留其他管理员同期提交的设置。如果重建后 API 完全不可用，才停止该实例、保存故障数据库及 WAL/SHM 原始材料，并用 SQLite 原生备份生成第二份一致快照 `failed-database/s-ui-after.db`，纳入操作期间已提交但仍位于 WAL 的变更。第二份快照通过完整性检查后，才分块原样恢复操作前官方备份并重新启动。完整恢复会还原操作前的数据库状态；操作期间新增账号、流量等已提交数据保留在第二份快照中，不会自动合并，需按实际情况核对恢复。
+
+### 10.5 关闭和恢复公网面板
+
+关闭指 S-UI 原生 Web 仅监听 `127.0.0.1`；本机 Token API、订阅服务和节点配置继续保留。没有原生 `webEnable` 开关，因此采用单独更改 `webListen` 的方式。
+
+选择菜单 `10`，或运行：
+
+```bash
+sh /root/reality-site.sh sui-panel-off \
+  --sui-service s-ui.service \
+  --sui-url https://files.example.com:2095/8888/
+```
+
+如果还没启用 HTTPS，填写现有 HTTP 地址即可。此动作独立于证书申请，不要求先安装 acme.sh。脚本保存原 `webListen`，只提交 `{"webListen":"127.0.0.1"}`，请求一次官方应用重建，并等待 `ss` 确认实际 Web socket 已收回到本机。重建过程中 Web/Sub/核心可能短暂中断，配置和订阅监听保持原值。
+
+重复关闭不会把第一次保存的原值覆盖为回环地址。如果先关闭 HTTP 面板，再执行证书绑定，脚本会将该实例的恢复入口同步为 HTTPS，保留原监听和关闭状态。状态位于 `/var/lib/reality-site/s-ui-panel.json`，不包含令牌。
+
+恢复时选择菜单 `11`，或运行：
+
+```bash
+sh /root/reality-site.sh sui-panel-on --sui-service s-ui.service
+```
+
+脚本从私有状态读取仍可用的本机入口，再次输入完整令牌即可；也可追加 `--sui-token-file`。恢复精确写回原监听，包括原先的空字符串、IPv4 或 IPv6 地址，不统一改成 `0.0.0.0`。没有本脚本保存的记录时会停止，不猜测公网地址。
+
+正常开关不停止整个 S-UI 服务、不改变 Web 端口/路径/证书，不修改 `subListen/subPort`、核心或防火墙，也不拦截 FRP、EasyTier、SSH 等业务。`127.0.0.1` 只收回 S-UI 直接公网监听；已有专门指向面板的 Nginx/FRP/DNAT 映射仍能转发到本机，需按这些映射自身配置处理。
+
+实现依据：[官方 v1.6.10 API](https://github.com/alireza0/s-ui/blob/v1.6.10/api/apiV2Handler.go)、[部分设置与 TLS 字段](https://github.com/alireza0/s-ui/blob/v1.6.10/service/setting.go)、[原生证书热加载](https://github.com/alireza0/s-ui/blob/v1.6.10/network/tls.go)、[应用重建](https://github.com/alireza0/s-ui/blob/v1.6.10/app/app.go)。

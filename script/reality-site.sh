@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# 精简 OpenList / acme.sh / Nginx / Debian 官方内核维护；MIT 许可证。
+# 精简 OpenList / acme.sh / Nginx / 已安装 S-UI HTTPS / Debian 官方内核维护；MIT 许可证。
 # Python 引擎维护在 manager.py 中，generate.py 将其完整嵌入此启动模板。
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -Eeuo pipefail
 if [[ "${1:-}" == --version ]]; then
-    printf '%s\n' '1.1.0'
+    printf '%s\n' '1.2.0'
     exit 0
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。动作：site/acme/nginx/all/status/sui-cert/sui-panel-off/sui-panel-on；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup。'
         exit 0
     fi
 else
@@ -35,15 +35,16 @@ reality_site_engine=$(mktemp /tmp/reality-site-engine.XXXXXX.py)
 trap 'rm -f -- "$reality_site_engine"' EXIT
 cat > "$reality_site_engine" <<'REALITY_SITE_PYTHON_EOF'
 #!/usr/bin/env python3
-"""OpenList Lite / acme.sh / Nginx deployment helper. MIT license."""
+"""OpenList Lite / acme.sh / Nginx / installed S-UI TLS helper. MIT license."""
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 import datetime
 from functools import cmp_to_key
 import glob
+import getpass
 import hashlib
 import http.client
 import ipaddress
@@ -56,14 +57,18 @@ import shlex
 import shutil
 import socket
 import ssl
+import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.request
+import urllib.parse
+import warnings
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MARKER = "# Managed by reality-site-setup"
 INCLUDE_HTTP = "# reality-site-setup HTTP include"
 INCLUDE_STREAM = "# reality-site-setup stream include"
@@ -215,6 +220,8 @@ class Paths:
         self.manager = self.at("/usr/local/lib/reality-site/manager.py")
         self.wrapper = self.at("/usr/local/bin/reality-site")
         self.reload = self.at("/usr/local/lib/reality-site/reload-nginx.sh")
+        self.sui_binding = self.at("/var/lib/reality-site/s-ui-tls.json")
+        self.sui_panel = self.at("/var/lib/reality-site/s-ui-panel.json")
         self.patch = self.at("/var/lib/reality-site/sing-box-inbound.patch.json")
 
     def at(self, absolute):
@@ -701,7 +708,7 @@ class Deployment:
         # IPv6 is enabled when the Linux IPv6 stack has a usable interface.
         interfaces = self.paths.at("/proc/net/if_inet6")
         settings.ipv6 = socket.has_ipv6 and interfaces.is_file() and bool(interfaces.read_text().strip())
-        if args.action not in ("site", "status") and not settings.domain:
+        if args.action not in ("site", "status", "sui-panel-off", "sui-panel-on") and not settings.domain:
             settings.domain = ask("网站域名，例如 files.example.com")
         if settings.domain:
             settings.domain = domain(settings.domain)
@@ -1092,6 +1099,651 @@ class Deployment:
         self.run(["ss", "-lntup"], check=False)
         if self.paths.cert.is_file():
             self.run(["openssl", "x509", "-in", self.paths.cert, "-noout", "-subject", "-issuer", "-dates"], check=False)
+
+
+SUI_TLS_KEYS = ("webCertFile", "webKeyFile", "subCertFile", "subKeyFile")
+
+
+def sui_unit(value):
+    """只接受单个 systemd 服务名，避免把选项或 shell 文本误当服务名。"""
+    if not re.fullmatch(r"[A-Za-z0-9_@][A-Za-z0-9_.:@-]*", value or ""):
+        raise ValueError("S-UI 服务名格式错误，请填写例如 s-ui.service。")
+    return value if value.endswith(".service") else value + ".service"
+
+
+def sui_path(value):
+    """与官方 GetWebPath/GetSubPath 一样补齐两端斜杠，保留路径本身。"""
+    if not isinstance(value, str) or any(ord(c) < 32 for c in value):
+        raise ValueError("S-UI 路径格式错误。")
+    value = value or "/"
+    return ("" if value.startswith("/") else "/") + value + ("" if value.endswith("/") else "/")
+
+
+@dataclass(frozen=True)
+class SuiEndpoint:
+    scheme: str
+    host: str
+    port: int
+    path: str
+    connect: str = "127.0.0.1"
+
+    @property
+    def authority(self):
+        host = "[" + self.host + "]" if ":" in self.host else self.host
+        return host + ":" + str(self.port)
+
+    @property
+    def url(self):
+        return self.scheme + "://" + self.authority + self.path
+
+
+def sui_url(value, connect="127.0.0.1"):
+    """URL 只决定 Host/SNI、端口和路径；传输始终连接核验过的本机 IP。"""
+    parsed = urllib.parse.urlsplit(value)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or
+            parsed.username is not None or parsed.password is not None or
+            parsed.query or parsed.fragment or any(ord(c) < 33 for c in value)):
+        raise ValueError("请填写 S-UI 原有完整面板地址，如 http://127.0.0.1:2095/8888/。")
+    host = parsed.hostname
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        host = domain(host)
+    number = port(parsed.port or (443 if parsed.scheme == "https" else 80))
+    return SuiEndpoint(parsed.scheme, host, number, sui_path(parsed.path),
+                       str(ipaddress.ip_address(connect)))
+
+
+def sui_token(args):
+    """交互/环境令牌不额外写入状态、回执或钩子；完整 DB 可能含原有认证资料。"""
+    token_file = getattr(args, "sui_token_file", None)
+    if token_file:
+        path = Path(token_file)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("S-UI 令牌文件必须是普通文件，不能是符号链接。")
+        metadata = path.stat()
+        if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) & 0o077:
+            raise ValueError("S-UI 令牌文件需属于 root 且权限为 0600 或更严格。")
+        token = path.read_text("utf-8").strip()
+    else:
+        token = os.environ.get("SUI_API_TOKEN", "").strip()
+        if not token:
+            try:
+                with warnings.catch_warnings():
+                    # 无 /dev/tty 时禁止 getpass 降级成可能回显的普通输入。
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    token = getpass.getpass("请输入 S-UI 完整 API 令牌（输入不显示）：").strip()
+            except (EOFError, OSError, getpass.GetPassWarning) as error:
+                raise ValueError("非交互运行请设置 SUI_API_TOKEN 或 --sui-token-file。") from error
+    if not token or len(token) > 4096 or any(ord(c) < 33 or ord(c) > 126 for c in token):
+        raise ValueError("S-UI API 令牌为空或含有不允许的字符。")
+    return token
+
+
+class SuiAPI:
+    """官方 apiv2 的最小客户端；不跟随重定向，不使用代理环境变量。"""
+    def __init__(self, endpoint, token, *, ca_file=None, insecure=False):
+        self.endpoint = endpoint
+        self.token = token
+        self.ca_file = ca_file
+        self.insecure = insecure
+
+    def request(self, name, form=None):
+        endpoint = self.endpoint
+        connection = http.client.HTTPConnection(endpoint.connect, endpoint.port, timeout=5)
+        try:
+            connection.connect()
+            if endpoint.scheme == "https":
+                # insecure 仅由用户明确选择，用于替换本机旧自签名/过期证书；
+                # 新证书上线及续期验收始终使用严格校验。
+                context = (ssl._create_unverified_context() if self.insecure else
+                           ssl.create_default_context(cafile=self.ca_file))
+                connection.sock = context.wrap_socket(connection.sock, server_hostname=endpoint.host)
+            headers = {"Host": endpoint.authority, "Token": self.token}
+            body = None
+            if form is not None:
+                body = urllib.parse.urlencode(form).encode("utf-8")
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            connection.request("POST" if form is not None else "GET",
+                               endpoint.path + "apiv2/" + name, body, headers)
+            response = connection.getresponse()
+            raw = response.read(8 * 1024 * 1024 + 1)
+            if response.status != 200 or len(raw) > 8 * 1024 * 1024:
+                raise RuntimeError("S-UI API 的状态码或响应长度异常；请核对令牌、Host 和完整路径。")
+            obj = json.loads(raw)
+            # 官方失败响应也可能是 HTTP 200，不能只看 curl/HTTP 的退出状态。
+            if not isinstance(obj, dict) or obj.get("success") is not True:
+                raise RuntimeError("S-UI API 未确认操作成功；未输出响应正文或令牌。")
+            return obj.get("obj")
+        finally:
+            connection.close()
+
+    def settings(self):
+        obj = self.request("settings")
+        required = (*SUI_TLS_KEYS, "webPort", "webPath", "webListen", "webDomain",
+                    "subPort", "subPath", "subListen", "subDomain")
+        if (not isinstance(obj, dict) or not all(key in obj for key in required) or
+                not all(isinstance(key, str) and isinstance(value, str) for key, value in obj.items())):
+            raise RuntimeError("S-UI settings 响应结构不兼容，已停止配置。")
+        return obj
+
+    def save_tls(self, values):
+        if set(values) != set(SUI_TLS_KEYS) or not all(isinstance(v, str) for v in values.values()):
+            raise ValueError("S-UI 证书更新只能包含四个证书/密钥键。")
+        # 官方 Save 在事务内处理部分 settings；绝不回传整张设置表。
+        self.request("save", {"object": "settings", "action": "set",
+                             "data": json.dumps(values, ensure_ascii=False)})
+
+    def restart(self):
+        # 官方 restartApp 延迟约 3 秒发送 SIGHUP；restartSb 不会重建 Web/Sub。
+        self.request("restartApp", {})
+
+    def save_panel_listen(self, value):
+        """公网面板开关只提交 webListen，不带订阅或核心设置。"""
+        if not isinstance(value, str):
+            raise ValueError("S-UI 原监听必须是字符串。")
+        if value:
+            ipaddress.ip_address(value)
+        self.request("save", {"object": "settings", "action": "set",
+                             "data": json.dumps({"webListen": value})})
+
+
+@dataclass(frozen=True)
+class SuiService:
+    unit: str
+    binary: Path
+    db_folder: Path
+    database: Path
+    pid: int
+    user: str = "root"
+
+
+class SuiBinder:
+    """只对已运行的 S-UI 绑定现有证书；不安装面板，不修改数据库结构。"""
+    def __init__(self, deployment, *, api_factory=SuiAPI, sleeper=time.sleep):
+        self.deployment = deployment
+        self.paths = deployment.paths
+        self.run = deployment.run
+        self.api_factory = api_factory
+        self.sleep = sleeper
+
+    def service_record(self, unit, *, automatic=False):
+        unit = sui_unit(unit)
+        result = self.run(["systemctl", "show", unit, "--property=LoadState",
+                           "--property=ActiveState", "--property=MainPID", "--property=User",
+                           "--property=RootDirectory", "--property=RootImage"], check=False, quiet=True)
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if values.get("LoadState") != "loaded" or values.get("ActiveState") != "active":
+            raise RuntimeError("S-UI 服务未安装或未运行：" + unit)
+        if values.get("RootDirectory") or values.get("RootImage"):
+            raise RuntimeError("S-UI 使用隔离根目录，需先使证书路径在服务内可读；脚本未修改其隔离配置。")
+        pid = int(values.get("MainPID", "0"))
+        if pid <= 0:
+            raise RuntimeError("S-UI 服务没有可核验的主进程。")
+        proc = self.paths.at("/proc/" + str(pid))
+        binary = (proc / "exe").resolve(strict=True)
+        if not binary.is_file() or (automatic and binary.name != "sui"):
+            raise RuntimeError("服务主进程不是可识别的 S-UI 二进制。")
+        version = self.run([binary, "-v"], check=False, quiet=True, timeout=10)
+        match = re.search(r"S-UI\s+Panel\s+v?(\d+\.\d+\.\d+)", version.stdout)
+        if not match or tuple(map(int, match[1].split("."))) < (1, 6, 10):
+            raise RuntimeError("此动作要求已安装的官方 S-UI v1.6.10 或更新兼容版本。")
+        # 从真实进程读取 DB 环境与 argv[0]，不能把 /usr/local/s-ui 当成必然路径。
+        env = {}
+        for item in (proc / "environ").read_bytes().split(b"\0"):
+            if b"=" in item:
+                key, value = item.split(b"=", 1)
+                env[os.fsdecode(key)] = os.fsdecode(value)
+        cwd = (proc / "cwd").resolve(strict=True)
+        invoked = Path(os.fsdecode((proc / "cmdline").read_bytes().split(b"\0")[0]))
+        if not invoked.is_absolute():
+            invoked = cwd / invoked
+        folder = Path(env.get("SUI_DB_FOLDER") or str(invoked.parent / "db"))
+        if not folder.is_absolute():
+            folder = cwd / folder
+        folder = folder.resolve()
+        database = folder / "s-ui.db"
+        if database.is_symlink() or not database.is_file():
+            raise RuntimeError("未找到该 S-UI 进程实际使用的原生数据库；未创建或修改数据库。")
+        with database.open("rb") as source:
+            header = source.read(16)
+        if header != b"SQLite format 3\0":
+            raise RuntimeError("未找到该 S-UI 进程实际使用的原生数据库；未创建或修改数据库。")
+        return SuiService(unit, binary, folder, database, pid, values.get("User") or "root")
+
+    def discover_service(self, requested=None):
+        if requested:
+            return self.service_record(requested)
+        result = self.run(["systemctl", "list-units", "--type=service", "--state=running",
+                           "--no-legend", "--plain"], quiet=True)
+        units = {line.split()[0] for line in result.stdout.splitlines() if line.split()}
+        services = []
+        for unit in sorted(units):
+            try:
+                services.append(self.service_record(unit, automatic=True))
+            except (RuntimeError, OSError, ValueError):
+                continue
+        if len(services) != 1:
+            raise RuntimeError("未找到唯一的兼容 S-UI 服务；请用 --sui-service 指定已运行的服务名。")
+        return services[0]
+
+    def local_addresses(self):
+        result = self.run(["ip", "-j", "address", "show"], quiet=True)
+        addresses = {"127.0.0.1", "::1"}
+        for interface in json.loads(result.stdout):
+            for info in interface.get("addr_info", []):
+                if info.get("local"):
+                    addresses.add(str(ipaddress.ip_address(info["local"])))
+        return addresses
+
+    def endpoints(self, values, settings, preferred):
+        addresses = self.local_addresses()
+        if preferred not in addresses:
+            raise ValueError("--sui-connect 必须是本机已配置的 IP，不能连接远程面板。")
+        endpoints = []
+        for prefix in ("web", "sub"):
+            host = domain(values[prefix + "Domain"] or settings.domain)
+            listen = values[prefix + "Listen"].strip("[]")
+            if listen in ("", "0.0.0.0"):
+                connect = preferred if ":" not in preferred or listen == "" else "127.0.0.1"
+            elif listen == "::":
+                connect = preferred if ":" in preferred else "::1"
+            else:
+                connect = str(ipaddress.ip_address(listen))
+            if connect not in addresses:
+                raise ValueError("S-UI 监听地址不在本机接口中，已停止配置。")
+            endpoints.append(SuiEndpoint("https", host, port(values[prefix + "Port"]),
+                                         sui_path(values[prefix + "Path"]), connect))
+        return endpoints
+
+    def listeners(self, service, endpoints):
+        result = self.run(["ss", "-H", "-lntp"], quiet=True)
+        for endpoint in endpoints:
+            found = False
+            for line in result.stdout.splitlines():
+                fields = line.split()
+                if (len(fields) >= 4 and fields[3].endswith(":" + str(endpoint.port)) and
+                        re.search(r"\bpid=" + str(service.pid) + r"(?:,|\))", line)):
+                    found = True
+            if not found:
+                raise RuntimeError("面板/订阅 TCP " + str(endpoint.port) +
+                                   " 未由所选 S-UI 进程监听，已停止配置。")
+
+    def validate(self, settings, endpoints, service=None):
+        self.deployment.validate_certificate(settings)
+        ca = self.paths.at("/etc/ssl/certs/ca-certificates.crt")
+        if not ca.is_file():
+            raise RuntimeError("缺少系统 CA 证书，不能严格验收 S-UI HTTPS。")
+        for host in sorted({endpoint.host for endpoint in endpoints}):
+            # 现有 webDomain/subDomain 也必须被证书覆盖；不偷偷修改它们。
+            self.run(["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", host,
+                      "-CAfile", ca, "-untrusted", self.paths.cert, self.paths.cert], quiet=True)
+        if service and service.user not in ("root", "0"):
+            for path in (self.paths.cert, self.paths.key):
+                result = self.run(["runuser", "-u", service.user, "--", "test", "-r", path],
+                                  check=False, quiet=True)
+                if result.returncode:
+                    raise RuntimeError("S-UI 服务用户不能读取证书/密钥；请先配置必要读取权限，脚本未放宽私钥权限。")
+
+    def fingerprint(self):
+        match = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                          self.paths.cert.read_text("ascii"), re.S)
+        if not match:
+            raise RuntimeError("证书文件缺少叶证书 PEM。")
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(match[0])).hexdigest()
+
+    def probe(self, endpoints):
+        expected = self.fingerprint()
+        context = ssl.create_default_context(cafile=self.paths.at("/etc/ssl/certs/ca-certificates.crt"))
+        for endpoint in endpoints:
+            # 一次新 TLS 握手既触发 S-UI 原生 mtime 热加载，也验证真正发出的证书。
+            with socket.create_connection((endpoint.connect, endpoint.port), timeout=5) as sock:
+                with context.wrap_socket(sock, server_hostname=endpoint.host) as tls:
+                    if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() != expected:
+                        raise RuntimeError("S-UI 实际提供的证书与安装证书不一致。")
+
+    @staticmethod
+    def verify_values(actual, expected, *, all_settings=True, keys=None):
+        keys = keys if keys is not None else (expected if all_settings else SUI_TLS_KEYS)
+        if any(actual.get(key) != expected[key] for key in keys):
+            raise RuntimeError("S-UI 设置读回不一致，已触发恢复；端口、路径和其他设置不得被改写。")
+
+    def wait_api(self, api, expected, endpoints=None, *, all_settings=True, keys=None, listener_check=None):
+        error = None
+        for attempt in range(24):
+            try:
+                self.verify_values(api.settings(), expected, all_settings=all_settings, keys=keys)
+                if endpoints is not None:
+                    self.probe(endpoints)
+                if listener_check is not None:
+                    listener_check()
+                return
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException) as caught:
+                error = caught
+                if attempt < 23:
+                    self.sleep(1)
+        raise RuntimeError("S-UI 重建后未通过本机读回/HTTPS 验收。") from error
+
+    def official_backup(self, service, folder):
+        destination = folder / "s-ui-before.db"
+        self.run([service.binary, "backup", "-output", destination], quiet=True, timeout=60,
+                 cwd=service.binary.parent, env_overrides={"SUI_DB_FOLDER": str(service.db_folder),
+                                                         "SUI_API_TOKEN": ""})
+        if not destination.is_file():
+            raise RuntimeError("S-UI 官方备份未生成有效数据库；尚未绑定证书。")
+        with destination.open("rb") as source:
+            if source.read(16) != b"SQLite format 3\0":
+                raise RuntimeError("S-UI 官方备份未生成有效数据库；尚未绑定证书。")
+        destination.chmod(0o600)
+        # 只做 SQLite 原生只读完整性检查，不依赖表结构或直接修改任何设置。
+        with closing(sqlite3.connect(destination.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise RuntimeError("S-UI 官方备份完整性检查失败；尚未绑定证书。")
+        return destination
+
+    def restore_database(self, service, backup, folder, metadata):
+        """API 已不可用时才恢复官方备份；停服务后保存故障文件，不编辑 schema。"""
+        self.run(["systemctl", "stop", service.unit], quiet=True, timeout=60)
+        if self.run(["systemctl", "is-active", "--quiet", service.unit],
+                    check=False, quiet=True).returncode == 0:
+            raise RuntimeError("S-UI 未停止，拒绝替换正在使用的数据库。")
+        failed = folder / "failed-database"
+        failed.mkdir(mode=0o700, exist_ok=True)
+        failed.chmod(0o700)
+        for path in (service.database, Path(str(service.database) + "-wal"),
+                     Path(str(service.database) + "-shm")):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise RuntimeError("数据库恢复路径类型异常，未覆盖：" + str(path))
+            if path.is_file():
+                shutil.copy2(path, failed / path.name)
+                (failed / path.name).chmod(0o600)
+        # 第一份备份是操作前状态；第二份必须纳入操作期间已提交到 WAL 的变更。
+        # SQLite 原生 backup() 提供一致页快照，无需认识账号、流量或设置表结构。
+        after = failed / "s-ui-after.db"
+        write(after, b"", 0o600)
+        deadline = time.monotonic() + 60
+        def progress(status, remaining, total):
+            if time.monotonic() > deadline:
+                raise RuntimeError("故障状态的一致快照超时，拒绝覆盖原数据库。")
+        with closing(sqlite3.connect(service.database.resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=5)) as source:
+            with closing(sqlite3.connect(after)) as target:
+                source.backup(target, pages=256, progress=progress, sleep=0.05)
+                if target.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise RuntimeError("故障状态的一致快照未通过校验，拒绝覆盖原数据库。")
+        after.chmod(0o600)
+        say("本机 API 不可用，将恢复操作前数据库；操作期间已提交状态的一致快照：" + str(after))
+        for path in (Path(str(service.database) + "-wal"), Path(str(service.database) + "-shm")):
+            if path.is_file():
+                # 旧 WAL/SHM 不能应用到恢复后的数据库；仅移动这两个确切文件。
+                shutil.move(str(path), str(failed / (path.name + ".saved")))
+        # 以 1 MiB 分块原样复制备份，避免在 512 MiB VPS 中把整个 DB 读入内存。
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=service.database.parent, delete=False) as output:
+                temporary = Path(output.name)
+                with backup.open("rb") as source:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.chmod(metadata.st_mode & 0o777)
+            os.replace(temporary, service.database)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        if hasattr(os, "chown"):
+            os.chown(service.database, metadata.st_uid, metadata.st_gid)
+        self.run(["systemctl", "start", service.unit], quiet=True, timeout=60)
+
+    def verify_panel_listener(self, service, number, listen):
+        """核对应用后的 socket；数据库读回成功不代表延迟 SIGHUP 已完成。"""
+        current = self.discover_service(service.unit)
+        if current.binary != service.binary or current.db_folder != service.db_folder:
+            raise RuntimeError("S-UI 服务身份在操作期间变化，已停止验收。")
+        result = self.run(["ss", "-H", "-lntp"], quiet=True)
+        observed = []
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if (len(fields) >= 4 and fields[3].endswith(":" + str(number)) and
+                    re.search(r"\bpid=" + str(current.pid) + r"(?:,|\))", line)):
+                observed.append(fields[3].rsplit(":", 1)[0].strip("[]"))
+        # Go 的 tcp 通配绑定可能由 ss 显示为 *、:: 或 0.0.0.0；具体 IP 仍严格核对。
+        permitted = {"0.0.0.0", "::", "*"} if listen in ("", "0.0.0.0", "::") else {
+            str(ipaddress.ip_address(listen))}
+        normalized = [address if address == "*" else str(ipaddress.ip_address(address))
+                      for address in observed]
+        if not normalized or any(address not in permitted for address in normalized):
+            raise RuntimeError("S-UI Web 端口尚未按目标地址监听，等待官方重建完成。")
+
+    def recovery_endpoint(self, values, fallback):
+        """回滚单键后跟随当前端口/路径，保留其他管理员同期提交的设置。"""
+        listen = values["webListen"]
+        if listen in ("", "0.0.0.0"):
+            connect = fallback.connect if ":" not in fallback.connect else "127.0.0.1"
+        elif listen == "::":
+            connect = fallback.connect if ":" in fallback.connect else "::1"
+        else:
+            connect = str(ipaddress.ip_address(listen))
+        if connect not in self.local_addresses():
+            raise RuntimeError("恢复入口不在本机接口中，已保留故障状态。")
+        scheme = "https" if values["webCertFile"] and values["webKeyFile"] else "http"
+        return SuiEndpoint(scheme, values["webDomain"] or fallback.host, port(values["webPort"]),
+                           sui_path(values["webPath"]), connect)
+
+    def panel(self, settings, args, *, enabled):
+        """仅修改 Web 的监听地址；订阅监听、账号与核心设置保持原值。"""
+        saved = read_json(self.paths.sui_panel, {})
+        if saved and saved.get("owner") != "reality-site-setup":
+            raise RuntimeError("已有面板开关状态不属于本脚本，拒绝覆盖。")
+        if enabled and not saved:
+            raise RuntimeError("没有本脚本保存的原 Web 监听，无法猜测恢复地址；请先执行关闭公网面板。")
+        service = self.discover_service(getattr(args, "sui_service", None) or saved.get("service"))
+        if saved and (saved.get("service") != service.unit or
+                      saved.get("db_folder") != str(service.db_folder)):
+            raise RuntimeError("面板开关记录与当前 S-UI 实例不一致，未修改监听。")
+        old_endpoint = SuiEndpoint(**saved["endpoint"]) if saved else None
+        preferred = str(ipaddress.ip_address(getattr(args, "sui_connect", None) or
+                                            (old_endpoint.connect if old_endpoint else "127.0.0.1")))
+        address = (getattr(args, "sui_url", None) or (old_endpoint.url if old_endpoint else None) or
+                   ask("现有 S-UI 完整面板地址（包含端口和路径）"))
+        initial = sui_url(address, preferred)
+        addresses = self.local_addresses()
+        if initial.connect not in addresses:
+            raise ValueError("面板开关 API 必须连接本机地址。")
+        token = sui_token(args)
+        client_options = {"ca_file": getattr(args, "sui_ca_file", None),
+                          "insecure": getattr(args, "sui_api_insecure", False)}
+        old_api = self.api_factory(initial, token, **client_options)
+        before = old_api.settings()
+        number = port(before["webPort"])
+        if initial.port != number or initial.path != sui_path(before["webPath"]):
+            raise RuntimeError("提供的地址不是 S-UI 原生面板端口/路径。")
+        self.listeners(service, [initial])
+        # 重复关闭时必须保留第一次保存的值，否则恢复操作会误还原成 127.0.0.1。
+        previous = (saved["previous_listen"] if saved and saved.get("closed") else before["webListen"])
+        desired = saved["previous_listen"] if enabled else "127.0.0.1"
+        if desired:
+            ipaddress.ip_address(desired)
+        if desired in ("", "0.0.0.0"):
+            connect = preferred if ":" not in preferred else "127.0.0.1"
+        elif desired == "::":
+            connect = preferred if ":" in preferred else "::1"
+        else:
+            connect = str(ipaddress.ip_address(desired))
+        if connect not in addresses:
+            raise RuntimeError("保存的恢复监听不在本机接口中，未修改 Web 配置。")
+        endpoint = SuiEndpoint(initial.scheme, before["webDomain"] or initial.host, number,
+                               sui_path(before["webPath"]), connect)
+        new_api = self.api_factory(endpoint, token, **client_options)
+        expected = dict(before, webListen=desired)
+        snapshot = Snapshot(self.paths, "s-ui-panel-on" if enabled else "s-ui-panel-off")
+        for path in (self.paths.state, self.paths.manager, self.paths.wrapper, self.paths.sui_panel):
+            snapshot.capture(path)
+        save_json(snapshot.folder / "s-ui-settings-before.json", before)
+        metadata = service.database.stat()
+        backup = self.official_backup(service, snapshot.folder)
+        changed = False
+        try:
+            self.verify_values(old_api.settings(), before)
+            if before["webListen"] != desired:
+                changed = True
+                old_api.save_panel_listen(desired)
+                self.verify_values(old_api.settings(), expected)
+                say("正在应用 S-UI Web 监听；官方重建会短暂重启 Web、订阅和核心。")
+                old_api.restart()
+            self.wait_api(new_api, expected, listener_check=lambda:
+                          self.verify_panel_listener(service, number, desired))
+            self.deployment.persist(settings, "s-ui-panel")
+            save_json(self.paths.sui_panel, {
+                "owner": "reality-site-setup", "version": VERSION, "service": service.unit,
+                "binary": str(service.binary), "db_folder": str(service.db_folder),
+                "previous_listen": previous, "closed": not enabled, "endpoint": asdict(endpoint),
+                "backup": str(snapshot.folder),
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        except Exception as error:
+            snapshot.restore()
+            if changed:
+                restored = False
+                for api in (old_api, new_api):
+                    try:
+                        api.settings()
+                        api.save_panel_listen(before["webListen"])
+                        current = api.settings()
+                        # 只要求本动作负责的 webListen 恢复，不覆盖无关并发更新。
+                        self.verify_values(current, before, keys=("webListen",))
+                        restored_endpoint = self.recovery_endpoint(current, initial)
+                        restored_api = self.api_factory(restored_endpoint, token, **client_options)
+                        api.restart()
+                        self.wait_api(restored_api, before, keys=("webListen",), listener_check=lambda:
+                                      self.verify_panel_listener(service, restored_endpoint.port,
+                                                                 before["webListen"]))
+                        restored = True
+                        break
+                    except Exception:
+                        continue
+                if not restored:
+                    try:
+                        self.restore_database(service, backup, snapshot.folder, metadata)
+                        self.wait_api(old_api, before, keys=("webListen",), listener_check=lambda:
+                                      self.verify_panel_listener(service, number, before["webListen"]))
+                    except Exception as recovery:
+                        raise RuntimeError("面板监听切换失败且恢复未完成；官方备份：" + str(backup)) from recovery
+                say("面板监听切换失败，原设置已恢复；备份：" + str(snapshot.folder))
+            raise error
+        if enabled:
+            say("已恢复原 S-UI Web 监听：" + (desired or "空值（所有本机地址）"))
+        else:
+            say("已关闭 S-UI Web 的直接公网监听，仅监听 127.0.0.1；本机 Token API 保留。")
+            say("原有面板专用反代或端口映射仍按原配置工作；本操作未改动它们。")
+        say("面板端口、路径、证书、账号、订阅监听和核心配置保持原值；备份：" + str(snapshot.folder))
+
+    def bind(self, settings, args):
+        state = read_json(self.paths.state, {})
+        if (state.get("owner") != "reality-site-setup" or
+                "certificate" not in state.get("stages", []) or not self.paths.acme.is_file()):
+            raise RuntimeError("请先通过本脚本申请并安装证书，再为已安装 S-UI 绑定。")
+        old_binding = read_json(self.paths.sui_binding, {})
+        if old_binding and old_binding.get("owner") != "reality-site-setup":
+            raise RuntimeError("已有 S-UI 绑定状态不属于本脚本，拒绝覆盖。")
+        service = self.discover_service(getattr(args, "sui_service", None))
+        preferred = str(ipaddress.ip_address(getattr(args, "sui_connect", None) or "127.0.0.1"))
+        address = getattr(args, "sui_url", None) or ask("现有 S-UI 完整面板地址（包含端口和路径）")
+        initial = sui_url(address, preferred)
+        if initial.connect not in self.local_addresses():
+            raise ValueError("S-UI API 连接地址必须属于本机。")
+        token = sui_token(args)
+        old_api = self.api_factory(initial, token, ca_file=getattr(args, "sui_ca_file", None),
+                                   insecure=getattr(args, "sui_api_insecure", False))
+        before = old_api.settings()
+        if initial.port != port(before["webPort"]) or initial.path != sui_path(before["webPath"]):
+            raise RuntimeError("提供的地址不是 S-UI 原生面板端口/路径；请填写直连地址。")
+        endpoints = self.endpoints(before, settings, preferred)
+        self.listeners(service, endpoints)
+        self.validate(settings, endpoints, service)
+        replacement = {key: str(self.paths.key if key.endswith("KeyFile") else self.paths.cert)
+                       for key in SUI_TLS_KEYS}
+        expected = dict(before, **replacement)
+        previous_tls = {key: before[key] for key in SUI_TLS_KEYS}
+        new_api = self.api_factory(endpoints[0], token,
+                                   ca_file=str(self.paths.at("/etc/ssl/certs/ca-certificates.crt")))
+        snapshot = Snapshot(self.paths, "s-ui-cert")
+        for path in (self.paths.state, self.paths.manager, self.paths.wrapper,
+                     self.paths.reload, self.paths.sui_binding, self.paths.sui_panel):
+            snapshot.capture(path)
+        save_json(snapshot.folder / "s-ui-settings-before.json", before)
+        save_json(snapshot.folder / "s-ui-tls-before.json", previous_tls)
+        metadata = service.database.stat()
+        backup = self.official_backup(service, snapshot.folder)
+        changed = False
+        try:
+            # 最后再读一次，发现其他管理员并发改设置时不继续写入。
+            self.verify_values(old_api.settings(), before)
+            changed = True  # 也涵盖服务器已提交、但客户端没收到成功响应的情况。
+            old_api.save_tls(replacement)
+            self.verify_values(old_api.settings(), expected)
+            if previous_tls != replacement:
+                say("正在重建 S-UI 面板和订阅 HTTPS；官方 SIGHUP 同时重建核心，连接可能短暂中断。")
+                old_api.restart()
+            self.wait_api(new_api, expected, endpoints)
+            self.deployment.persist(settings, "s-ui-certificate")
+            save_json(self.paths.sui_binding, {
+                "owner": "reality-site-setup", "version": VERSION, "domain": settings.domain,
+                "service": service.unit, "binary": str(service.binary), "db_folder": str(service.db_folder),
+                "certificate": str(self.paths.cert), "key": str(self.paths.key),
+                "web": asdict(endpoints[0]), "sub": asdict(endpoints[1]),
+                "previous_tls": previous_tls, "backup": str(snapshot.folder),
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            # 先关闭 HTTP 面板后再绑定 HTTPS 时，恢复菜单的本机入口也要同步协议。
+            # 仅更新同一实例的 endpoint，原监听与 closed 状态原样保留。
+            panel = read_json(self.paths.sui_panel, {})
+            if (panel.get("owner") == "reality-site-setup" and panel.get("service") == service.unit and
+                    panel.get("db_folder") == str(service.db_folder)):
+                panel["endpoint"] = asdict(endpoints[0])
+                panel["version"] = VERSION
+                panel["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                save_json(self.paths.sui_panel, panel)
+        except Exception as error:
+            snapshot.restore()
+            if changed:
+                restored = False
+                for api in (old_api, new_api):
+                    try:
+                        api.settings()
+                        api.save_tls(previous_tls)
+                        current = api.settings()
+                        self.verify_values(current, before, keys=SUI_TLS_KEYS)
+                        # 证书四键恢复后也跟随当前原生入口，避免另一管理员改了端口/
+                        # 路径时误认 API 不可用，继而整库还原覆盖无关的已提交更新。
+                        restored_endpoint = self.recovery_endpoint(current, initial)
+                        restored_api = self.api_factory(restored_endpoint, token,
+                            ca_file=getattr(args, "sui_ca_file", None),
+                            insecure=getattr(args, "sui_api_insecure", False))
+                        api.restart()
+                        self.wait_api(restored_api, before, keys=SUI_TLS_KEYS, listener_check=lambda:
+                                      self.verify_panel_listener(service, restored_endpoint.port,
+                                                                 current["webListen"]))
+                        restored = True
+                        break
+                    except Exception:
+                        continue
+                if not restored:
+                    try:
+                        self.restore_database(service, backup, snapshot.folder, metadata)
+                        self.wait_api(old_api, before, keys=SUI_TLS_KEYS, listener_check=lambda:
+                                      self.verify_panel_listener(service, initial.port,
+                                                                 before["webListen"]))
+                    except Exception as recovery:
+                        raise RuntimeError("S-UI 绑定失败且自动恢复未完成；官方备份位于 " +
+                                           str(backup) + "，故障材料保存在同目录。") from recovery
+                say("S-UI 绑定失败，原证书设置已恢复；备份：" + str(snapshot.folder))
+            raise error
+        say("面板 HTTPS：" + endpoints[0].url)
+        say("订阅 HTTPS 基础路径：" + endpoints[1].url)
+        say("已保留原面板/订阅端口、路径、账号和其他设置；备份：" + str(snapshot.folder))
+        for key in ("webURI", "subURI"):
+            if before.get(key, "").startswith("http://"):
+                say("原 " + key + " 固定的 HTTP 地址已保留，请在面板中按实际 HTTPS 地址维护。")
+        say("续期仍由 acme.sh 原有 cron 处理；S-UI 同路径证书通过握手热加载，不定时重启核心。")
 
 
 @dataclass(frozen=True)
@@ -1698,9 +2350,10 @@ def require_system():
 
 
 def parser():
-    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx 一键配置")
+    result = argparse.ArgumentParser(description="精简 OpenList + acme.sh + Nginx + 已安装 S-UI HTTPS 配置")
     result.add_argument("action", nargs="?", default="menu", choices=[
-        "menu", "site", "acme", "nginx", "all", "status", "kernel-check", "kernel-upgrade", "kernel-cleanup"])
+        "menu", "site", "acme", "nginx", "all", "status", "kernel-check", "kernel-upgrade", "kernel-cleanup",
+        "sui-cert", "sui-panel-off", "sui-panel-on"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--site-port", type=port, help="OpenList 回环端口，默认 5244")
@@ -1711,6 +2364,12 @@ def parser():
     result.add_argument("--remove-sni-backend", action="append", help="移除一条手工 SNI 映射，填写域名，可重复")
     result.add_argument("--apply", action="store_true", help="实际执行内核升级/清理；先显示完整计划并要求确认")
     result.add_argument("--kernel-package", help="官方 image 元包，例如 linux-image-amd64；仅用于内核检查/升级")
+    result.add_argument("--sui-service", type=sui_unit, help="已运行 S-UI 的 systemd 服务名；多实例或重命名时明确指定")
+    result.add_argument("--sui-url", help="现有 S-UI 原生面板完整地址，保留原协议、端口和路径")
+    result.add_argument("--sui-connect", help="实际连接的本机 IP，默认 127.0.0.1；只接受本机接口地址")
+    result.add_argument("--sui-token-file", help="root 所有且权限 0600 的完整 API 令牌文件；也可用 SUI_API_TOKEN")
+    result.add_argument("--sui-ca-file", help="仅用于验证现有 S-UI API HTTPS 的 CA 文件；新证书始终验证系统 CA")
+    result.add_argument("--sui-api-insecure", action="store_true", help="明确允许本机旧 API 自签名/过期证书；不用于新 HTTPS 验收")
     result.add_argument("--version", action="version", version=VERSION)
     return result
 
@@ -1720,17 +2379,21 @@ def main():
     require_system()
     interactive = args.action == "menu"
     if interactive:
-        say("\n精简 OpenList / ACME / Nginx / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n0. 退出\n")
+        say("\n精简 OpenList / ACME / Nginx / Debian 内核维护\n1. 一键安装伪装站\n2. 安装 acme.sh、申请并安装证书\n3. 一键配置 Nginx\n4. 按顺序全部执行\n5. 查看状态\n6. 检查 Debian 官方内核候选\n7. 升级 Debian 官方内核（预演后确认）\n8. 清理旧内核（预演后确认）\n9. 为已安装 S-UI 面板、订阅绑定证书和密钥\n10. 关闭公网面板（仅监听本机）\n11. 恢复公网面板（还原原监听）\n0. 退出\n")
         selected = ask("请选择", "4")
         if selected == "0":
             return 0
         choices = {"1": "site", "2": "acme", "3": "nginx", "4": "all", "5": "status",
-                   "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup"}
+                   "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup", "9": "sui-cert",
+                   "10": "sui-panel-off", "11": "sui-panel-on"}
         if selected not in choices:
             raise ValueError("无效菜单选项。")
         args.action = choices[selected]
         if args.action in ("kernel-upgrade", "kernel-cleanup"):
             args.apply = True
+    if args.action not in ("sui-cert", "sui-panel-off", "sui-panel-on") and any(getattr(args, key) for key in (
+            "sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_ca_file", "sui_api_insecure")):
+        raise ValueError("--sui-* 参数只用于独立 S-UI 证书/面板开关动作。")
     if args.action in ("kernel-check", "kernel-upgrade", "kernel-cleanup"):
         if args.action == "kernel-check" and args.apply:
             raise ValueError("kernel-check 只查询与模拟，不接受 --apply。")
@@ -1761,6 +2424,10 @@ def main():
         deployment.certificate(settings)
     elif args.action == "nginx":
         deployment.configure_nginx(settings)
+    elif args.action == "sui-cert":
+        SuiBinder(deployment).bind(settings, args)
+    elif args.action in ("sui-panel-off", "sui-panel-on"):
+        SuiBinder(deployment).panel(settings, args, enabled=args.action == "sui-panel-on")
     elif args.action == "all":
         # Input and domain validation happen before installations are started.
         settings.email = email(settings.email or ask("ACME 账户邮箱"))

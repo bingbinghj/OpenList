@@ -41,7 +41,7 @@ curl -fL --retry 3 https://raw.githubusercontent.com/bingbinghj/OpenList/main/sc
 sh /root/reality-site.sh
 ```
 
-菜单 `1–4` 处理部署，`5` 查看状态；`6` 检查 Debian 官方内核候选，`7` 升级，`8` 清理旧内核。升级和清理先展示具体计划再确认，保留当前、最新及回退内核。单文件可独立运行，详细步骤和公开维护源码见 [部署教程](script/reality-site-src/README.zh-CN.md)。
+菜单 `1–4` 处理部署，`5` 查看状态；`6–8` 单独维护 Debian 官方内核。`9` 为已安装的 S-UI 面板、订阅绑定现有证书；`10/11` 收回或恢复面板直接公网监听，保留订阅和节点配置。S-UI 首次切换需官方应用重建，可能短暂断流；续期使用固定路径原生热加载。单文件可独立运行，详细步骤和公开维护源码见 [部署教程](script/reality-site-src/README.zh-CN.md)。
 
 ## 登录与账号资料
 
