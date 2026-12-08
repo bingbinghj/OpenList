@@ -1,12 +1,14 @@
 # GitHub IPv6 解决与取消
 
-github-ipv6.py 仅为 api.github.com、github.com、release-assets.githubusercontent.com 配置 IPv6 映射。它使用 Danwin 发布的 GitHub TCP 透传入口，访问的 URL、TLS SNI 和证书验证仍属于原 GitHub 域名。raw.githubusercontent.com 已有原生 IPv6，本功能只验证它，不添加映射。
+github-ipv6.py 仅为 api.github.com、github.com、release-assets.githubusercontent.com 配置 IPv6 映射。它首选 Danwin 发布的 GitHub TCP 透传入口；当 API 共享出口限额或连接失败时，仅为 api.github.com 显式查询固定的公共 DNS64 服务，验证 NAT64 备用入口。访问的 URL、TLS SNI 和证书验证仍属于原 GitHub 域名。raw.githubusercontent.com 已有原生 IPv6，本功能只验证它，不添加映射。
 
 这项功能用于解决只有 IPv6 的 Debian VPS 获取 GitHub API 版本和下载 S-UI 发布文件的问题。它不承诺传输速度变快，不给服务器增加通用 IPv4 出网，也不修改 WARP、普通 DNS、DNS 解锁、路由、MTU 或 S-UI 用户设置。
 
 ## 操作
 
-更新到包含本助手的一键脚本后，在菜单中选择“解决 GitHub IPv6 访问”。脚本会读取当前实际来源、验证完整 HTTPS 链路，再显示确认。只有 y/Y 执行，回车或 n/N 取消。无需输入 S-UI API 令牌。
+更新到包含本助手的一键脚本后，在菜单中选择“解决 GitHub IPv6 访问”。脚本会读取当前实际来源、验证完整 HTTPS 链路，再显示确认。只有 y/Y 执行，回车或 n/N 取消。无需输入 S-UI API 令牌或 GitHub Token。
+
+如果确需备用入口而本机没有 dig，脚本会单独询问是否安装 Debian 原生 dnsutils。回车取消，不会偷偷安装。确认安装后会重新读取 hosts、Cloud-init 来源和取消状态，再另行确认映射修改；第一次 y 仅授权依赖安装，不代替最终确认。
 
     # 已安装管理器时，也可以明确执行一次动作；仍会交互确认。
     reality-site github-ipv6-enable
@@ -18,20 +20,27 @@ github-ipv6.py 仅为 api.github.com、github.com、release-assets.githubusercon
 
     bash <(curl -fsSL https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh)
 
-取消时只处理本功能的三个域名。如果开启后手工改了它们的映射，取消会停止并保留管理员的新配置。重新选择开启并确认，会以这次实时读取的映射作为新的取消目标。
+取消时只处理本功能的三个域名，并比较它们与回执中明确保存的安装地址。如果开启后手工改了它们的映射，取消会停止并保留管理员的新配置；此时重新选择开启并确认，会以本次实时读取的映射作为新的取消目标。如果当前映射仍属于本功能，刷新到另一 API 备用地址会保留首次开启前的取消基线。
 
 ## 修改前后的验证
 
-每次实际开启都必须通过以下验证；固定地址表不能代替验证。
+每次实际开启都必须通过以下验证；固定地址表和 DNS64 查询结果都不能代替 HTTPS 验证。
 
-1. 使用 curl -q -6、--noproxy '*'、空代理和 Debian 系统 CA，请求官方 S-UI releases/latest API，要求 HTTP 200、正常 JSON 和有效发布 tag。
+1. 使用 curl -q -6、--noproxy '*'、空代理和 Debian 系统 CA，请求官方 S-UI releases/latest API，要求 HTTP 200、正常 JSON 和有效发布 tag。主入口仅在 HTTP 403/429 且 TLS 校验为 0，或确属没有 HTTP 回执的连接故障时，才能启动有限的 DNS64 备用查询。
 2. 从官方 API 中确认 SHA256SUMS 的下载 URL，验证 github.com 到 release-assets.githubusercontent.com 的 HTTPS 重定向，要求 HTTP 200，并存在 Linux amd64 发布包的 SHA256 条目。
 3. 通过原生 IPv6 请求 raw.githubusercontent.com/alireza0/s-ui/main/install.sh，要求 HTTP 200 和正常安装脚本内容。
-4. 写入后去掉 --resolve，通过系统真实 NSS 再验证同一链路，最后重新读取映射、来源集合和取消状态。
+4. 确认前把通过完整链路验证的三个地址写入显式候选；确认后再次验证时固定使用该候选，不能悄悄换另一个出口。
+5. 写入后去掉 --resolve，通过系统真实 NSS 再验证同一链路。API 和资产请求返回的 IPv6 必须与计划安装地址一致，最后重新读取映射、来源集合和取消状态。
 
 整个过程保留 TLS 校验，明确检查 ssl_verify_result=0，不使用 -k。请求有连接和总时间上限，不输出或保存下载重定向中的临时签名 query。验证只下载小的版本元数据、校验和列表及安装脚本，不下载或执行完整安装包。
 
 VPS 上曾实际验证 API、GitHub 首页、raw 安装脚本及 SHA256SUMS 链路成功；正式操作仍会重新测。完整安装包仅验证过 HEAD 和文件长度，没有在这项连通测试中下载整个包或验证其整包 SHA256。
+
+遇到失败时，脚本显示失败阶段（S-UI 版本 API、发布校验和下载或官方安装脚本）、HTTP 状态和 curl 状态。API 响应会同时显示允许的公开限额、重置时间及 GitHub 请求编号；不显示 Cookie、Location、原始响应内容或下载签名参数。
+
+例如 API 返回 HTTP 403，且 x-ratelimit-remaining 为 0，说明共享出口的 GitHub 匿名 API 额度耗尽。此时 HTTPS 连接可能已经建立，问题不能直接归因于 DNS 或 IPv6 不通。脚本会尝试符合范围的 API 备用地址，但仍要求新地址返回 HTTP 200、正常发布 JSON，并完成校验和与 raw 链路。所有候选失败时保留原配置；HTTP 403 本身始终是失败，不要求保存 GitHub Token。
+
+明确的非零 TLS 校验结果，包括无 HTTP 回执时的证书错误，不会触发备用查询。主入口返回无效发布 JSON、校验和下载失败或 raw 验证失败，也不能作为换 API 地址的理由。备用 API 返回无效 JSON 时可以尝试下一候选；校验和或 raw 阶段失败会立即结束本次预检。
 
 ## 实际配置来源
 
@@ -49,11 +58,31 @@ VPS 上曾实际验证 API、GitHub 首页、raw 安装脚本及 SHA256SUMS 链�
 
 私有回执为 /var/lib/reality-site/github-ipv6.json，权限 0600。每次回执和来源写入都有提交前 CAS 与提交后读回。处理中发生源迁移或管理员并发修改时不覆盖新内容；未确认的回撤保留 recovery_pending 历史和 pending 回执，需先手动核对实际来源及记录，不能通过再次运行菜单重发未知操作。
 
+回执与有限 payload 使用 schema 2，安装状态包含 enabled、before、active，active 明确保存本次安装的三个 IPv6 地址。schema 1 的旧回执和旧备份只在内存中归一：旧版 enabled 状态只能推导原先的固定 Danwin 地址组，不能把当前未知映射认领为已受管。无变化读取不重写旧回执；确有配置变化时才写 schema 2。
+
+受控恢复固定采用备份中记录的 active。准备和确认后复核失败时不会重新选择 DNS64 地址；写后验证失败按本轮已提交且未被管理员修改的来源局部回撤，不能借恢复动作改写全局 DNS 或整份 hosts。
+
 ## DNS64/NAT64 的范围
 
 DNS64 需要合成 AAAA，同时还需要该前缀对应的 NAT64 网关能从 VPS 实际到达。只更换 DNS 不能保证 IPv4 出网。公共 NAT64 服务的延迟、入口和可用性可能变化，需要单独验证。
 
-本版使用只影响 GitHub 的有限映射，未把全系统 DNS 切换到 DNS64，也未对 nat64.net 的固定前缀作可达性承诺。需要通用 IPv4 出网时应另行测试和配置；本功能不会替代或关闭已有 WARP。
+本版仅显式查询 api.github.com AAAA，不把全系统 DNS 切换到 DNS64，也不改 resolver 文件、接口 DNS 或路由。固定查询服务为：
+
+    2a01:4ff:f0:9876::1
+    2a00:1098:2c::1
+    2a01:4f9:c010:3f02::1
+
+候选必须来自本次实际查询，并落在已现场核验的公共 /96 转换范围中；末尾内嵌 IPv4 必须为公网地址：
+
+    2a00:1098:2b::1:0:0/96
+    2a00:1098:2c::5:0:0/96
+    2a01:4f8:c2c:123f:64:5::/96
+
+服务返回未知前缀、私网 IPv4、混入其他格式或超出有限数量时，该响应不参与安装。这里只固定转换范围，GitHub 的 IPv4 部分来自实时查询，不把某个历史 API IPv4 永久写进代码。
+
+备用 API 最多尝试 6 个不同地址，跳过本次已失败的当前安装地址，逐个显示有限查询和验证进度。每个 DNS 查询、HTTPS 连接和整个请求都设时间上限；缺少 dig 安装后仍超时，会继续下一个固定服务，不绕过校验。
+
+验证成功后只把 API 地址替换成备用 NAT64 地址，github.com 与 release-assets.githubusercontent.com 保持固定入口，发布大文件不经这项 API 备用映射。公共服务可用性和地址可能变化，每次实际配置仍需重测；需要通用 IPv4 出网时应另行测试和配置。本功能不会替代或关闭已有 WARP。
 
 ## 维护接口
 
@@ -70,7 +99,7 @@ DNS64 需要合成 AAAA，同时还需要该前缀对应的 NAT64 网关能从 V
 
 BackupStore 和 FeatureRegistry 的共同 catalogue 须注册 Feature("github-ipv6", "GitHub IPv6 解决或取消", (...菜单编号...))。恢复入口调用本模块 register_handlers(registry, deployment, host, args)；无需把 GitHub 恢复放进其他主机功能处理器。
 
-本地回归仅使用 TemporaryDirectory 和拒绝未知请求的假 HTTPS 模型，不运行真实系统命令或访问网络。覆盖有限 hosts 修改、Cloud-init 双来源、确认和批次 CAS、取消、机器绑定、备份轮换、TLS 链路、失败回撤、并发管理员编辑与受控恢复。
+本地回归仅使用 TemporaryDirectory 和拒绝未知请求的假 HTTPS/DNS 模型，不运行真实系统命令、apt 安装或访问网络。覆盖有限 hosts 修改、Cloud-init 双来源、确认和批次 CAS、动态 API 选择与取消基线、schema 1 迁移、机器绑定、五份轮换、TLS 链路、有限超时、依赖安装的两次确认、失败回撤、并发管理员编辑与固定地址受控恢复。
 
 ## 参考
 
@@ -78,3 +107,4 @@ BackupStore 和 FeatureRegistry 的共同 catalogue 须注册 Feature("github-ip
 - [S-UI 官方项目](https://github.com/alireza0/s-ui)
 - [S-UI 官方安装脚本](https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh)
 - [nat64.net](https://nat64.net/)
+- [公共 DNS64/NAT64 服务列表](https://nat64.net/public-providers)

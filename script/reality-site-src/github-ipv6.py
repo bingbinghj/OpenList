@@ -3,9 +3,10 @@
 """在真实配置来源中为三个 GitHub 主机名添加有限 IPv6 映射。
 
 这里不安装代理软件、不改 WARP、不改全局 DNS，也不关闭 HTTPS 校验。
-地址是 Danwin 官方发布的 TCP 透传入口与 GitHub 官方资产 IPv6；静态
-地址本身不证明可用。修改前必须完成 API、官方 raw 脚本和 SHA256SUMS
-的正常 TLS 验证，修改后再通过系统 NSS 验证同一链路。
+首选地址是 Danwin 官方发布的 TCP 透传入口与 GitHub 官方资产 IPv6；
+API 共享出口限额或连接失败时，仅为 api.github.com 显式查询固定
+DNS64 服务并验证有限 NAT64 候选。任何地址都必须完成 API、官方 raw
+脚本和 SHA256SUMS 的正常 TLS 验证，写入后再经系统 NSS 验证同一链路。
 
 备份只包含这三个域名的有限映射和本功能的取消状态。恢复重新读取
 当前 hosts/Cloud-init 模板，保留其他域名、主机名、注释及管理员编辑；
@@ -24,13 +25,15 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 from urllib.parse import urlsplit
 
 BACKUP_MODULE = globals().get("BACKUP_MODULE")
 FEATURE = "github-ipv6"
 OWNER = "reality-site-setup-github-ipv6"
-SCHEMA = 1
+SCHEMA = 2
+LEGACY_SCHEMA = 1
 MAX_FILE = 1024 * 1024
 DOMAINS = ("api.github.com", "github.com", "release-assets.githubusercontent.com")
 MAPPINGS = (
@@ -42,10 +45,101 @@ API = "https://api.github.com/repos/alireza0/s-ui/releases/latest"
 RAW = "https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh"
 MARKER = "__REALITY_GITHUB_CURL_RESULT_4ab1893e__"
 PRIVATE_STATUSES = frozenset(("active", "disabled", "pending", "failed"))
+STAGES = {"api": "S-UI 版本 API", "checksum": "发布校验和下载", "raw": "官方安装脚本"}
+SAFE_HEADERS = frozenset(("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset",
+                          "x-ratelimit-resource", "x-github-request-id", "retry-after",
+                          "cf-ray", "cf-mitigated"))
+# 候选地址必须来自固定 DNS64 服务的实时查询，并落在已现场核验的
+# 公共 /96 转换前缀内。这里只固定服务范围，不固定 GitHub 的 IPv4；
+# 服务若改为未知前缀则拒绝，不能自动扩大 hosts/恢复白名单。
+DNS64_SERVERS = ("2a01:4ff:f0:9876::1", "2a00:1098:2c::1", "2a01:4f9:c010:3f02::1")
+NAT64_PREFIXES = tuple(ipaddress.IPv6Network(value) for value in (
+    "2a00:1098:2b::1:0:0/96", "2a00:1098:2c::5:0:0/96", "2a01:4f8:c2c:123f:64:5::/96"))
+# 每个查询和 HTTPS 请求都有独立时间预算，备用总次数也必须有限，
+# 避免故障服务返回大量地址时把一个菜单动作拖成长时间无反馈的重试。
+MAX_FALLBACK_ATTEMPTS = 6
 
 
 class GitHubIPv6Error(RuntimeError):
     """配置身份或连通性未确认；调用方应保留原配置，不猜测成功。"""
+
+    def __init__(self, message, *, diagnostic=None):
+        super().__init__(message)
+        # 仅由下面的固定字段生成器填写；不附原始 body/header/签名 URL。
+        self.diagnostic = diagnostic
+
+
+def http_parts(output):
+    """解析 curl --include 的有限响应头块，只返回最终响应的允许字段。
+
+    重定向 Location、Set-Cookie、Authorization 及其他头不会进入返回
+    状态。解析仅处理请求结果文本，绝不执行服务器给出的内容。
+    """
+    body = output
+    final_status, selected = None, {}
+    count, header_bytes = 0, 0
+    while body.startswith("HTTP/"):
+        match = re.search(r"\r?\n\r?\n", body)
+        if match is None:
+            raise GitHubIPv6Error("GitHub 验证的 HTTP 响应头不完整。")
+        block, body = body[:match.start()], body[match.end():]
+        count += 1
+        header_bytes += len(block.encode("utf-8"))
+        if count > 8 or header_bytes > 65536:
+            raise GitHubIPv6Error("GitHub HTTP 响应头超出有限预算。")
+        lines = block.splitlines()
+        status = re.fullmatch(r"HTTP/(?:1\.[01]|2(?:\.\d)?|3(?:\.\d)?) ([1-5][0-9]{2})(?: [^\r\n]*)?",
+                              lines[0])
+        if status is None:
+            raise GitHubIPv6Error("GitHub HTTP 状态行格式无效。")
+        final_status = int(status[1])
+        values = {}
+        for line in lines[1:]:
+            name, separator, value = line.partition(":")
+            name = name.strip().lower()
+            if separator and name in SAFE_HEADERS:
+                values.setdefault(name, set()).add(value.strip())
+        selected = {}
+        for name, alternatives in values.items():
+            if len(alternatives) != 1:
+                continue
+            value = next(iter(alternatives))
+            if name in ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"):
+                valid = re.fullmatch(r"[0-9]{1,20}", value)
+            else:
+                valid = re.fullmatch(r"[A-Za-z0-9:._-]{1,120}", value)
+            if valid:
+                selected[name] = value
+    return body, final_status, selected
+
+
+def failure_diagnostic(stage, code, *, http=None, headers=None, ssl=None):
+    """错误展示只包含有限阶段、状态及公开的 GitHub 限额/请求编号。"""
+    if stage not in STAGES:
+        raise GitHubIPv6Error("未知的 GitHub 验证阶段，未发起请求。")
+    headers = {name: value for name, value in (headers or {}).items() if name in SAFE_HEADERS}
+    diagnostic = {"stage": stage, "curl_status": code, "http_status": http,
+                  "ssl_verify_result": ssl, "headers": headers}
+    parts = ["阶段：" + STAGES[stage]]
+    parts.append("HTTP " + str(http) if http is not None else "未获得完整 HTTP 响应")
+    if code is not None:
+        parts.append("curl 状态 " + str(code))
+    if ssl not in (None, 0):
+        parts.append("TLS 校验状态 " + str(ssl))
+    if stage == "api":
+        labels = (("x-ratelimit-remaining", "API 剩余额度"),
+                  ("x-ratelimit-reset", "API 重置时间（Unix 秒）"),
+                  ("retry-after", "建议等待秒数"),
+                  ("x-github-request-id", "GitHub 请求 ID"))
+        for name, label in labels:
+            if name in headers:
+                parts.append(label + "：" + headers[name])
+        if http in (403, 429) and headers.get("x-ratelimit-remaining") == "0":
+            parts.append("官方 API 额度已耗尽")
+    if headers.get("cf-mitigated") == "challenge":
+        parts.append("响应包含 Cloudflare challenge 标记")
+    return GitHubIPv6Error("官方 GitHub IPv6 HTTPS 验证失败（" + "；".join(parts) +
+                          "），原配置保持。", diagnostic=diagnostic)
 
 
 def _canonical(value):
@@ -110,6 +204,30 @@ def validate_entries(entries):
 
 def enabled_entries():
     return [{"address": address, "hosts": [name]} for name, address in MAPPINGS]
+
+
+def approved_api_address(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if address.version != 6:
+        return False
+    if str(address) == MAPPINGS[0][1]:
+        return True
+    return (any(address in prefix for prefix in NAT64_PREFIXES) and
+            ipaddress.IPv4Address(int(address) & 0xffffffff).is_global)
+
+
+def validate_active(entries):
+    """安装态只允许 API 的受信备用前缀；另两个域名的入口保持固定。"""
+    entries = validate_entries(entries)
+    if (len(entries) != len(DOMAINS) or
+            any(row["hosts"] != [name] for row, name in zip(entries, DOMAINS)) or
+            not approved_api_address(entries[0]["address"]) or
+            entries[1:] != enabled_entries()[1:]):
+        raise GitHubIPv6Error("GitHub 安装态不在有限 API/固定下载入口范围内。")
+    return entries
 
 
 def patch_projection(text, entries):
@@ -228,23 +346,30 @@ def _cloud_option(text):
     raise GitHubIPv6Error("Cloud-init hosts 来源不是受支持的明确标量，未猜测。")
 
 
-def validate_receipt_state(value, roles):
-    if not isinstance(value, dict) or set(value) != {"enabled", "before"} or type(value["enabled"]) is not bool:
+def validate_receipt_state(value, roles, *, legacy=False):
+    keys = {"enabled", "before"} if legacy else {"enabled", "before", "active"}
+    if not isinstance(value, dict) or set(value) != keys or type(value["enabled"]) is not bool:
         raise GitHubIPv6Error("GitHub 取消状态结构不兼容。")
     if value["enabled"]:
         if not isinstance(value["before"], dict) or set(value["before"]) != set(roles):
             raise GitHubIPv6Error("GitHub 取消状态的来源集合不一致。")
         before = {role: validate_entries(entries) for role, entries in value["before"].items()}
+        # 旧版没有显式安装态，仅能推导当时固定的 Danwin 组，不能把
+        # 当前未知的 hosts 投影误认成旧版已受管的安装结果。
+        active = enabled_entries() if legacy else validate_active(value["active"])
     elif value["before"] is None:
         before = None
+        active = None
+        if not legacy and value["active"] is not None:
+            raise GitHubIPv6Error("关闭状态不得带入安装态地址。")
     else:
         raise GitHubIPv6Error("关闭状态不得带入旧取消目标。")
-    return {"enabled": value["enabled"], "before": before}
+    return {"enabled": value["enabled"], "before": before, "active": active}
 
 
 def canonical_enabled(payload):
     return payload["state"]["enabled"] and all(
-        rows == enabled_entries() for rows in payload["mappings"].values())
+        rows == payload["state"]["active"] for rows in payload["mappings"].values())
 
 
 @dataclass
@@ -267,6 +392,7 @@ class GitHubIPv6Manager:
         self.store = backup_store
         self.receipt = self.paths.at("/var/lib/reality-site/github-ipv6.json")
         self.lock_path = self.paths.at("/run/lock/reality-site-github-ipv6.lock")
+        self.dependencies_changed = False
 
     def say(self, value):
         self.host.say(value)
@@ -365,14 +491,17 @@ class GitHubIPv6Manager:
             value = json.loads(text)
         except ValueError as error:
             raise GitHubIPv6Error("GitHub 私有回执不是 JSON。") from error
-        if (not isinstance(value, dict) or value.get("owner") != OWNER or value.get("schema") != SCHEMA or
+        if (not isinstance(value, dict) or value.get("owner") != OWNER or
+                type(value.get("schema")) is not int or
+                value.get("schema") not in (SCHEMA, LEGACY_SCHEMA) or
                 value.get("status") not in PRIVATE_STATUSES or set(value) !=
                 {"owner", "schema", "status", "state", "created_at", "machine"}):
             raise GitHubIPv6Error("GitHub 回执归属、结构或状态异常，未覆盖。")
         machine = read_source(self.paths.at("/etc/machine-id"))[0].strip()
         if value["machine"] != hashlib.sha256(machine.encode("ascii")).hexdigest():
             raise GitHubIPv6Error("GitHub 回执属于不同的 machine-id，未应用旧取消目标。")
-        value["state"] = validate_receipt_state(value["state"], roles)
+        value["state"] = validate_receipt_state(value["state"], roles, legacy=value["schema"] == LEGACY_SCHEMA)
+        value["schema"] = SCHEMA
         if value["status"] == "pending":
             raise GitHubIPv6Error("GitHub 上次操作仍未决；需先手动核对私有回执和来源，暂不自动重发或恢复。")
         return value, identity
@@ -381,7 +510,7 @@ class GitHubIPv6Manager:
         sources, evidence = self.bindings()
         roles = tuple(sources)
         receipt, receipt_identity = self.current_receipt(roles)
-        state = receipt["state"] if receipt else {"enabled": False, "before": None}
+        state = receipt["state"] if receipt else {"enabled": False, "before": None, "active": None}
         payload = {"owner": OWNER, "schema": SCHEMA, "kind": "github-hosts",
                    "machine": evidence["machine"], "roles": list(roles),
                    "mappings": {role: projection(value[1]) for role, value in sources.items()},
@@ -393,7 +522,9 @@ class GitHubIPv6Manager:
     def validate_payload(self, payload):
         if (not isinstance(payload, dict) or set(payload) !=
                 {"owner", "schema", "kind", "machine", "roles", "mappings", "state"} or
-                payload["owner"] != OWNER or payload["schema"] != SCHEMA or payload["kind"] != "github-hosts" or
+                payload["owner"] != OWNER or type(payload["schema"]) is not int or
+                payload["schema"] not in (SCHEMA, LEGACY_SCHEMA) or
+                payload["kind"] != "github-hosts" or
                 payload["roles"] not in (["hosts"], ["hosts", "cloud-template"]) or
                 not isinstance(payload.get("machine"), str) or
                 not re.fullmatch(r"[0-9a-f]{64}", payload["machine"]) or
@@ -402,7 +533,9 @@ class GitHubIPv6Manager:
             raise GitHubIPv6Error("GitHub 有限备份的来源或字段不兼容。")
         result = copy.deepcopy(payload)
         result["mappings"] = {role: validate_entries(rows) for role, rows in payload["mappings"].items()}
-        result["state"] = validate_receipt_state(payload["state"], payload["roles"])
+        result["state"] = validate_receipt_state(payload["state"], payload["roles"],
+                                                 legacy=payload["schema"] == LEGACY_SCHEMA)
+        result["schema"] = SCHEMA
         # 管理员可能改过已开启实例的映射。历史须能恢复这个真实局部
         # 状态；它仍不能扩大域名白名单，也不会被称为连通性已经验证。
         return result
@@ -417,31 +550,46 @@ class GitHubIPv6Manager:
                 raise GitHubIPv6Error("hosts 实际来源集合已改变，未恢复到另一配置后端。")
         elif enable is True:
             candidate = copy.deepcopy(before)
-            candidate["mappings"] = {role: enabled_entries() for role in before["roles"]}
-            current_is_owned = (before["state"]["enabled"] and
-                all(rows == enabled_entries() for rows in before["mappings"].values()))
+            current_is_owned = canonical_enabled(before)
+            active = copy.deepcopy(before["state"]["active"]) if current_is_owned else enabled_entries()
+            candidate["mappings"] = {role: copy.deepcopy(active) for role in before["roles"]}
             candidate["state"] = (copy.deepcopy(before["state"]) if current_is_owned else
-                {"enabled": True, "before": copy.deepcopy(before["mappings"])})
+                {"enabled": True, "before": copy.deepcopy(before["mappings"]), "active": active})
         elif enable is False:
             candidate = copy.deepcopy(before)
             if before["state"]["enabled"]:
-                if any(rows != enabled_entries() for rows in before["mappings"].values()):
+                if not canonical_enabled(before):
                     raise GitHubIPv6Error("受管 GitHub 映射已被修改，取消不会覆盖管理员的新映射。")
                 candidate["mappings"] = copy.deepcopy(before["state"]["before"])
-                candidate["state"] = {"enabled": False, "before": None}
+                candidate["state"] = {"enabled": False, "before": None, "active": None}
         else:
             raise GitHubIPv6Error("需要明确开启、取消或受控恢复。")
         self.validate_payload(candidate)
         return Plan(before, candidate, sources, identity, receipt)
+
+    def with_active(self, plan, active):
+        """确认前把已验证地址变成显式候选；before/CAS 身份不随测速结果变。"""
+        active = validate_active(active)
+        candidate = copy.deepcopy(plan.candidate)
+        if not candidate["state"]["enabled"]:
+            raise GitHubIPv6Error("关闭候选不能设置 GitHub 安装态。")
+        candidate["state"]["active"] = active
+        candidate["mappings"] = {role: copy.deepcopy(active) for role in candidate["roles"]}
+        return Plan(plan.before, candidate, plan.sources, plan.identity, plan.receipt_before)
 
     def assert_current(self, plan):
         current = self.capture()
         if (current[0] != plan.before or current[2] != plan.identity or current[3] != plan.receipt_before):
             raise GitHubIPv6Error("确认期间 hosts 实际来源或回执已经改变，未覆盖新配置。")
 
-    def curl(self, url, *, direct=True, redirects=0):
+    def curl(self, url, *, direct=True, redirects=0, stage=None, active=None):
         """只请求代码内固定官方 URL；代理、curlrc 和 HTTPS 降级均禁用。"""
-        args = ["curl", "-q", "-6", "--noproxy", "*", "--proxy", "", "--fail",
+        stage = stage or ("api" if url == API else "raw" if url == RAW else "checksum")
+        if stage not in STAGES:
+            raise GitHubIPv6Error("未知 GitHub 验证阶段，未发起请求。")
+        active = validate_active(active if active is not None else enabled_entries())
+        targets = {row["hosts"][0]: row["address"] for row in active}
+        args = ["curl", "-q", "-6", "--noproxy", "*", "--proxy", "", "--fail", "--include",
                 "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "25",
                 "--max-filesize", str(MAX_FILE), "--proto", "=https", "--proto-redir", "=https",
                 "--max-redirs", str(redirects), "--cacert",
@@ -449,42 +597,51 @@ class GitHubIPv6Manager:
         if redirects:
             args.append("--location")
         if direct:
-            for name, address in MAPPINGS:
+            for name, address in targets.items():
                 args += ["--resolve", name + ":443:[" + address + "]"]
         args += ["--write-out", "\n" + MARKER +
                  "%{http_code}\t%{url_effective}\t%{remote_ip}\t%{num_redirects}\t%{ssl_verify_result}", url]
-        result = self.run(args, check=False, quiet=True, timeout=30)
-        if result.returncode != 0:
-            # 不把 stdout/stderr 写入回执；其中可能有临时资产签名 URL。
-            raise GitHubIPv6Error("官方 GitHub IPv6 HTTPS 验证失败（curl 状态 " +
-                                  str(result.returncode) + "），原配置保持。")
+        try:
+            result = self.run(args, check=False, quiet=True, timeout=30)
+        except subprocess.TimeoutExpired as error:
+            raise failure_diagnostic(stage, None) from error
+        # curl --fail 的状态 22 仍会生成 --write-out。先读取受控 HTTP
+        # 证据，才能区分 API 403、下载 404 和没有 HTTP 回执的连接失败。
         output = result.stdout
-        if not isinstance(output, str) or len(output.encode("utf-8")) > MAX_FILE + 8192:
+        if not isinstance(output, str) or len(output.encode("utf-8")) > MAX_FILE + 65536:
             raise GitHubIPv6Error("GitHub 验证输出缺失或超出有限预算。")
         body, separator, trailer = output.rpartition("\n" + MARKER)
         fields = trailer.split("\t")
         if not separator or len(fields) != 5:
+            if result.returncode != 0:
+                raise failure_diagnostic(stage, result.returncode)
             raise GitHubIPv6Error("GitHub TLS 验证没有完整的 HTTP 回执。")
         code, effective, remote, count, ssl = fields
+        body, header_status, headers = http_parts(body)
+        http_status = int(code) if re.fullmatch(r"[1-5][0-9]{2}", code) else None
+        ssl_status = int(ssl) if re.fullmatch(r"[0-9]{1,5}", ssl) else None
+        if result.returncode != 0 or code != "200" or ssl != "0":
+            raise failure_diagnostic(stage, result.returncode, http=http_status,
+                                     headers=headers, ssl=ssl_status)
         try:
             remote_ip = ipaddress.ip_address(remote)
             redirect_count = int(count)
         except ValueError as error:
             raise GitHubIPv6Error("GitHub TLS 回执中的 IPv6 或重定向计数无效。") from error
         effective_url = urlsplit(effective)
-        if (code != "200" or ssl != "0" or remote_ip.version != 6 or effective_url.scheme != "https" or
+        if (header_status != 200 or remote_ip.version != 6 or effective_url.scheme != "https" or
                 effective_url.username or effective_url.password or
                 effective_url.port not in (None, 443) or
                 effective_url.hostname not in (*DOMAINS, "raw.githubusercontent.com") or
                 redirect_count < 0 or redirect_count > redirects):
             raise GitHubIPv6Error("GitHub HTTPS 未到达允许的官方主机或未返回 HTTP 200。")
+        if effective_url.hostname in targets and str(remote_ip) != targets[effective_url.hostname]:
+            raise GitHubIPv6Error("GitHub 验证的响应地址与计划安装地址不一致；未报告映射生效。")
         return body, {"http": 200, "host": effective_url.hostname, "ipv6": str(remote_ip),
                       "redirects": redirect_count}
 
-    def health(self, *, direct=True):
-        metadata, api = self.curl(API, direct=direct)
-        if api["host"] != "api.github.com":
-            raise GitHubIPv6Error("GitHub API 未返回官方 API 主机。")
+    @staticmethod
+    def release_metadata(metadata):
         try:
             release = json.loads(metadata)
         except ValueError as error:
@@ -498,16 +655,131 @@ class GitHubIPv6Manager:
                 not any(isinstance(row, dict) and row.get("name") == "SHA256SUMS" and
                         row.get("browser_download_url") == expected for row in assets)):
             raise GitHubIPv6Error("官方发布未包含明确的 SHA256SUMS，未请求未知下载地址。")
-        checksums, download = self.curl(expected, direct=direct, redirects=3)
+        return tag, expected
+
+    @staticmethod
+    def fallback_allowed(error):
+        diagnostic = getattr(error, "diagnostic", None)
+        if not isinstance(diagnostic, dict) or diagnostic.get("stage") != "api":
+            return False
+        http, code = diagnostic.get("http_status"), diagnostic.get("curl_status")
+        ssl = diagnostic.get("ssl_verify_result")
+        # 连接未获得回执时 TLS 结果可能未知，但明确的非零校验结果
+        # 不得触发择址；尤其不能把证书错误包装成可重试的连接故障。
+        if ssl not in (None, 0):
+            return False
+        if http in (403, 429):
+            return ssl == 0
+        # 证书校验失败（60）不能变成忽略校验或换端点的理由。
+        return http is None and code in (None, 6, 7, 28, 35, 52, 55, 56)
+
+    def dns64_candidates(self):
+        """仅向固定服务实时查询 API AAAA，不修改系统 DNS/hosts。
+
+        缺少 dig 时单独 y/N 确认安装原生依赖；拒绝安装不会改任何
+        GitHub 来源。安装后 setup 会重新捕获来源和 CAS，再确认映射。
+        """
+        installed, seen = False, set()
+        for provider in DNS64_SERVERS:
+            command = ["dig", "-6", "@" + provider, "api.github.com", "AAAA",
+                       "+time=2", "+tries=1", "+short"]
+            self.say("正在查询固定 DNS64 服务：" + provider + "（仅 api.github.com AAAA）。")
+            result = None
+            # 缺失依赖最多安装一次。安装后的查询仍经过相同的异常边界，
+            # 因而本 provider 超时不会绕过下一 provider 的受控验证。
+            for _ in range(2):
+                try:
+                    result = self.run(command, check=False, quiet=True, timeout=8)
+                except FileNotFoundError as error:
+                    if installed or not hasattr(self.deployment, "packages"):
+                        raise GitHubIPv6Error("DNS64 查询需要 Debian 原生 dnsutils（dig）；未修改 GitHub 配置。") from error
+                    self.say("本项需要 dig 查询固定 DNS64 服务；当前缺少 Debian 原生 dnsutils。")
+                    if not self.host.confirm_yes_no("确认安装必要依赖 dnsutils"):
+                        raise GitHubIPv6Error("已取消依赖安装；未修改 GitHub 来源、回执或操作备份。") from error
+                    self.deployment.packages(["dnsutils"])
+                    installed = self.dependencies_changed = True
+                    continue
+                except subprocess.TimeoutExpired:
+                    break
+                break
+            if result is None:
+                continue
+            if result.returncode != 0 or not isinstance(result.stdout, str) or len(result.stdout) > 4096:
+                continue
+            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if len(lines) > 12:
+                continue
+            candidates = []
+            try:
+                for line in lines:
+                    address = str(ipaddress.IPv6Address(line))
+                    if (address == MAPPINGS[0][1] or not approved_api_address(address)):
+                        raise ValueError("候选不在受信 DNS64 前缀或内嵌 IPv4 非公网")
+                    if address not in candidates and address not in seen:
+                        candidates.append(address)
+            except ValueError:
+                continue
+            if candidates:
+                seen.update(candidates)
+                yield provider, candidates
+
+    def health(self, *, direct=True, active=None, allow_fallback=False):
+        active = validate_active(active if active is not None else enabled_entries())
+        if allow_fallback and not direct:
+            raise GitHubIPv6Error("实际来源验证不得重新选择备用 API 地址。")
+        selected_provider, primary_error = None, None
+        try:
+            metadata, api = self.curl(API, direct=direct, stage="api", active=active)
+            tag, expected = self.release_metadata(metadata)
+        except GitHubIPv6Error as error:
+            if not allow_fallback or not self.fallback_allowed(error):
+                raise
+            primary_error = error
+            self.say("GitHub API 当前入口不可用，正在显式查询 DNS64 并验证有限备用 IPv6 地址。")
+            attempts, last_error = 0, error
+            selected = None
+            for provider, candidates in self.dns64_candidates():
+                for address in candidates:
+                    if address == active[0]["address"]:
+                        # 当前安装态已在本次主请求中失败，不重复查询同一
+                        # 出口，也不让它消耗有限的备用次数。
+                        continue
+                    if attempts >= MAX_FALLBACK_ATTEMPTS:
+                        break
+                    attempts += 1
+                    self.say("正在验证 API 备用地址 " + str(attempts) + "/" +
+                             str(MAX_FALLBACK_ATTEMPTS) + "：" + address + "。")
+                    candidate = copy.deepcopy(active)
+                    candidate[0]["address"] = address
+                    try:
+                        metadata, api = self.curl(API, direct=True, stage="api", active=candidate)
+                        tag, expected = self.release_metadata(metadata)
+                    except GitHubIPv6Error as candidate_error:
+                        last_error = candidate_error
+                        continue
+                    selected = candidate
+                    selected_provider = provider
+                    break
+                if selected is not None or attempts >= MAX_FALLBACK_ATTEMPTS:
+                    break
+            if selected is None:
+                raise GitHubIPv6Error("API 主入口与 DNS64 备用入口均未通过验证（备用尝试 " +
+                    str(attempts) + " 次）；" + str(last_error),
+                    diagnostic=getattr(last_error, "diagnostic", None)) from primary_error
+            active = selected
+        if api["host"] != "api.github.com":
+            raise GitHubIPv6Error("GitHub API 未返回官方 API 主机。")
+        checksums, download = self.curl(expected, direct=direct, redirects=3, stage="checksum", active=active)
         if download["host"] != "release-assets.githubusercontent.com":
             raise GitHubIPv6Error("S-UI 下载未完成 github.com 到官方资产主机的验证。")
         if not re.search(r"(?m)^[0-9a-fA-F]{64}\s+\*?s-ui-linux-amd64\.tar\.gz\s*$", checksums):
             raise GitHubIPv6Error("SHA256SUMS 缺少正式 Linux amd64 包条目。")
-        script, raw = self.curl(RAW, direct=direct)
+        script, raw = self.curl(RAW, direct=direct, stage="raw", active=active)
         if raw["host"] != "raw.githubusercontent.com" or "github.com/alireza0/s-ui/releases/download" not in script:
             raise GitHubIPv6Error("官方 raw 安装脚本未通过原生 IPv6 验证。")
         return {"tls_verified": True, "release_tag": tag, "api": api,
-                "download": download, "raw": raw, "source_resolution": not direct}
+                "download": download, "raw": raw, "source_resolution": not direct,
+                "active": copy.deepcopy(active), "dns64_provider": selected_provider}
 
     def write_source(self, path, text, identity):
         """准备原子候选后再次 CAS，保留原文件权限和 owner，不改变目录权限。"""
@@ -590,7 +862,7 @@ class GitHubIPv6Manager:
         receipt, _ = self.current_receipt(plan.candidate["roles"])
         if receipt is None or receipt["state"] != plan.candidate["state"]:
             raise GitHubIPv6Error("GitHub 取消状态未读回一致。")
-        result = self.health(direct=False) if health and canonical_enabled(plan.candidate) else {
+        result = self.health(direct=False, active=plan.candidate["state"]["active"]) if health and canonical_enabled(plan.candidate) else {
             "mappings_verified": True}
         # HTTPS 验证可能持续几十秒，不能把验证开始时的来源快照当作
         # 最终状态。重新读取有限映射、来源集合及取消状态再报告成功。
@@ -611,7 +883,7 @@ class GitHubIPv6Manager:
         if plan.before == plan.candidate:
             return {"status": "unchanged", "unchanged": True}
         if canonical_enabled(plan.candidate):
-            self.health(direct=True)
+            self.health(direct=True, active=plan.candidate["state"]["active"])
         self.assert_current(plan)
         history = None
         if self.store is not None:
@@ -682,16 +954,25 @@ class GitHubIPv6Manager:
 
     def setup(self, args=None, *, enable):
         with self.lock():
+            self.dependencies_changed = False
             plan = self.prepare(enable=enable)
             self.say("实际 GitHub hosts 来源：" + ", ".join(plan.before["roles"]))
+            if enable:
+                result = self.health(direct=True, active=plan.candidate["state"]["active"], allow_fallback=True)
+                if self.dependencies_changed:
+                    # 原生依赖安装经单独确认后，原预检来源快照不再复用；
+                    # 重新读取权威来源/取消状态，最终写入仍需独立 y 和 CAS。
+                    plan = self.prepare(enable=True)
+                plan = self.with_active(plan, result.get("active", plan.candidate["state"]["active"]))
             if plan.before == plan.candidate:
                 if enable:
-                    self.health(direct=False)
+                    self.health(direct=False, active=plan.candidate["state"]["active"])
                 self.say("当前映射与本次目标一致；未修改配置，未创建备份。")
                 return {"status": "unchanged", "unchanged": True}
-            if enable:
-                self.health(direct=True)
             self.say("仅处理 api.github.com、github.com、release-assets.githubusercontent.com；保留 HTTPS 校验。")
+            if enable and plan.candidate["state"]["active"][0]["address"] != MAPPINGS[0][1]:
+                self.say("已验证 API 备用地址：" + plan.candidate["state"]["active"][0]["address"] +
+                         "；其他 GitHub 入口和全局 DNS 保留。")
             if not self.host.confirm_yes_no("确认" + ("解决 GitHub IPv6 连通" if enable else "取消本功能的 GitHub IPv6 映射")):
                 self.say("已取消；未修改 hosts、模板或普通 DNS，未创建操作备份。")
                 return {"status": "cancelled", "unchanged": True}
@@ -708,7 +989,7 @@ def register_handlers(registry, deployment, host, args=None):
     def prepare(payload):
         current = manager.prepare(restore=payload)
         if canonical_enabled(current.candidate) and current.before != current.candidate:
-            manager.health(direct=True)
+            manager.health(direct=True, active=current.candidate["state"]["active"])
         return BACKUP_MODULE.RestorePlan(current.before, current.candidate,
             ("仅恢复三个 GitHub 主机名映射与本功能取消状态。",
              "其他 hosts 别名、主机名、DNS、WARP 和用户数据保留。"), current.identity)

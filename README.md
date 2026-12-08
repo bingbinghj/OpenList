@@ -104,6 +104,10 @@ Nginx 部署支持普通 HTTPS 443 迁移复用、空／未知 SNI 拒绝和新�
 
 仅 IPv6 的 VPS 在 GitHub API 获取版本失败时，可选择 `13`。它先使用保留原域名和 TLS 校验的 IPv6 入口验证 API、Release 校验文件和原生安装脚本，再确认有限修改。只映射 `api.github.com`、`github.com`、`release-assets.githubusercontent.com`；Cloud-init 管理 hosts 时同步实际模板。`14` 取消本功能，恢复开启前这三个域名的映射。它不更改 WARP 或普通 DNS，也不增加通用 IPv4 出网。无需 S-UI 令牌。
 
+`1.9.1` 将 API 的 HTTP 状态、curl 状态和公开限额信息分开诊断。Danwin 共享入口已出现 `HTTP 403`、剩余额度 `0`、TLS 校验结果 `0` 的响应，应据此核对 API 配额。只有主 API 入口返回 `HTTP 403/429` 且 TLS 校验通过，或确属未收到 HTTP 回执的连接故障时，才仅为 `api.github.com` 获取动态 DNS64/NAT64 候选，最多验证六个不同地址。证书错误、主入口的无效发布 JSON、校验和下载或 raw 验证失败均不触发备用查询；其他映射和普通 DNS 保持不变。
+
+候选通过原域名 TLS 和完整发布链路验证后才采用；确认后的应用、验证和恢复固定使用已确认地址，失败时停止。缺少 `dig` 时另行确认是否安装 Debian 的 `dnsutils`，安装后重新读取实际来源再确认映射修改。所有候选失败时保留原配置。
+
 ```sh
 reality-site github-ipv6-enable
 reality-site github-ipv6-disable
@@ -124,7 +128,7 @@ if ($tuneClientSha256 -ne '0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8
 & 'D:\iperf3\network-tune-client-win-amd64.exe' --version
 ```
 
-该资产 SHA-256 为 `0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16`，先核对再运行。当前管理脚本版本为 `1.9.0`，客户端发行资产沿用 `reality-site-v1.7.0`，客户端自身版本为 `1.0.0`，测试协议为 `1`；独立发行标签 `reality-site-v1.7.0` 不替换 OpenList Lite 的 `latest`。
+该资产 SHA-256 为 `0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16`，先核对再运行。当前管理脚本版本为 `1.9.1`，客户端发行资产沿用 `reality-site-v1.7.0`，客户端自身版本为 `1.0.0`，测试协议为 `1`；独立发行标签 `reality-site-v1.7.0` 不替换 OpenList Lite 的 `latest`。
 
 然后在 VPS 用 root 运行脚本、选择 **`15. 一键测试与调优`**，或直接执行：
 
