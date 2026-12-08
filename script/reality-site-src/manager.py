@@ -41,12 +41,16 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 # 维护源码保持可直接解析；生成器把独立助手完整注入各自的字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
 ROUTE_GUARD_SOURCE = ""
 NETWORK_TUNE_SOURCE = ""
+SOCKS_SOURCE = ""
+YOUTUBE_SOURCE = ""
+# SOCKS 凭据不放在命令行；这里只传播与本项有关的监听、名称和私有文件路径。
+SOCKS_ARGUMENTS = ("socks_listen", "socks_port", "socks_tag", "socks_username", "socks_server", "socks_password_file")
 # 数值参数以 None 表示未显式提供，由网络助手在独立流程内选择默认值。
 # 这样即使手工填入默认秒数，也能阻止调优参数误传到其他业务动作。
 TUNE_VALUE_ARGUMENTS = ("tune_vps_mbps", "tune_down_mbps", "tune_up_mbps", "tune_devices",
@@ -147,6 +151,23 @@ def ask(prompt, default=""):
     except (EOFError, OSError) as error:
         raise TerminalInputError("终端输入已结束；非交互运行请提供具体动作和参数，使用 --help 查看。") from error
     return result or str(default)
+
+
+def confirm_yes_no(prompt, *, asker=None):
+    """仅解析操作确认；普通域名、日期、密码、列表选择仍由 ask 处理。
+
+    用户明确要求所有确认只使用 y/n，直接回车为 n。保持 EOF 和控制
+    终端异常向上传递，不能把失效终端当成拒绝后反复刷菜单。非 y/n
+    输入明确拒绝本次操作，也不能把旧版 APPLY 等关键字视作同意。
+    asker 用于已有内核管理器的测试注入，不改变该边界的调用方式。
+    """
+    response = (asker or ask)(prompt + "（y/n，回车默认 n）")
+    value = str(response).strip().lower()
+    if value in ("", "n"):
+        return False
+    if value == "y":
+        return True
+    raise ValueError("操作确认只接受 y 或 n；本次未执行，请重新选择。")
 
 
 def domain(value):
@@ -1368,9 +1389,10 @@ class Deployment:
         interfaces = self.paths.at("/proc/net/if_inet6")
         settings.ipv6 = observed.get("ipv6", socket.has_ipv6 and interfaces.is_file() and
                                      bool(interfaces.read_text().strip()))
-        needs_domain = args.action not in ("site", "status", "ports", "sui-route", "sui-panel-off", "sui-panel-on",
+        needs_domain = args.action not in ("site", "status", "ports", "sui-route", "sui-route-remove",
+                "sui-youtube", "sui-youtube-remove", "sui-panel-off", "sui-panel-on",
                 "sui-monthly-menu", "sui-monthly-setup", "sui-monthly-status",
-                "sui-monthly-stop", "sui-monthly-acknowledge")
+                "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks")
         if needs_domain and args.action == "acme" and interactive and getattr(args, "domain", None) is None:
             # 每次菜单申请都展示保存的域名并重新确认；不能因上次失败已保存
             # bootstrap 状态，就跳过本次输入。命令行显式 --domain 继续可复用。
@@ -2168,10 +2190,13 @@ class SuiBinder:
                 endpoint = self._saved_endpoint(record.get(key))
                 if endpoint:
                     return endpoint
-        record = self._private_record(self.paths.at("/var/lib/reality-site/s-ui-route-guard.json"))
-        if (self._record_matches(record, service) and record.get("schema") == 1 and
-                record.get("status") in ("active", "pending", "rollback-unconfirmed")):
-            return self._saved_endpoint(record.get("endpoint"))
+        for name in ("s-ui-route-guard.json", "s-ui-youtube.json"):
+            record = self._private_record(self.paths.at("/var/lib/reality-site/" + name))
+            if (self._record_matches(record, service) and record.get("schema") == 1 and
+                    record.get("status") in ("active", "removed", "pending", "rollback-unconfirmed")):
+                endpoint = self._saved_endpoint(record.get("endpoint"))
+                if endpoint:
+                    return endpoint
         return None
 
     def panel_endpoint(self, args, service, fallback=None):
@@ -3098,7 +3123,7 @@ WantedBy=timers.target
         say("完整令牌将仅写入独立 root/0600 文件：" + str(self.paths.sui_monthly_token))
 
     def current_selection(self, args, api, old_config=None):
-        """每次进入菜单读取实时库存；已保存 ID 只作为仍存在的默认选择。"""
+        """每次进入菜单读取实时库存；回车全选本次显示的用户，不沿用旧子集。"""
         rows = api.clients()
         if not isinstance(rows, list):
             raise RuntimeError("S-UI 用户列表不兼容。")
@@ -3118,9 +3143,15 @@ WantedBy=timers.target
         missing = [value for value in previous_ids if value not in available]
         if missing:
             say("旧计划用户已不在当前面板中：" + ",".join(map(str, missing)) + "；请按上面的实时库存重新选择。")
-        default = ",".join(str(value) for value in previous_ids if value in available)
-        ids = monthly_ids(getattr(args, "sui_client_ids", None) or ask(
-            "选择用户 ID，多个用逗号分隔（回车采用仍有效的默认选择）", default))
+        default = ",".join(str(row["id"]) for row in rows)
+        entered = getattr(args, "sui_client_ids", None)
+        if entered is None:
+            entered = ask("选择用户 ID，多个用逗号分隔（回车全选上面实时列出的用户）", default)
+            # ask 正常会应用默认；显式补足空输入，使调用边界与直接回车
+            # 一致，也不让旧回执中已经消失的 ID 重新进入候选。
+            if not str(entered).strip():
+                entered = default
+        ids = monthly_ids(entered)
         if set(ids) - available:
             raise RuntimeError("选择包含当前不存在的用户 ID；未更新旧计划或发送修改请求。")
         selected = self.selected(api, ids)
@@ -3189,9 +3220,8 @@ WantedBy=timers.target
         day = getattr(args, "sui_anchor_day", None) or int(ask("原始账单日号（1–31）", str(default_day)))
         choice = getattr(args, "sui_reenable", None)
         if choice is None:
-            say("重新启用策略：yes 推荐用于所选自用用户，会连同手动停用账号一起重新启用；no 保留禁用。")
-            previous_choice = "yes" if not old_config or old_config["reenable_disabled"] else "no"
-            choice = ask("账单重置后重新启用所选停用用户 yes/no", previous_choice).lower()
+            say("重新启用策略：y 会连同手动停用账号一起重新启用；n 保留禁用。")
+            choice = "yes" if confirm_yes_no("账单重置后是否重新启用所选停用用户") else "no"
         if choice not in ("yes", "no"):
             raise ValueError("重新启用策略只接受 yes 或 no。")
         config = self.module.validate_config({
@@ -3302,10 +3332,10 @@ WantedBy=timers.target
             say("安装后 timer 状态：" + ("启用。" if should_enable else "保留停用，不自动恢复。"))
             if old_config and replace:
                 say("这是明确更新月度计划；已完成记录及周期水位保留，旧配置和完整账本另存 root 私有备份。")
-                if ask("确认新计划后输入 REPLACE，其他输入取消") != "REPLACE":
+                if not confirm_yes_no("确认替换为以上新计划"):
                     say("已取消，原计划保持原样。")
                     return
-            elif ask("确认以上所选用户和账单计划后输入 INSTALL，其他输入取消") != "INSTALL":
+            elif not confirm_yes_no("确认以上所选用户和账单计划"):
                 say("已取消，没有发送用户修改请求。")
                 return
             for path in (self.paths.sui_monthly_helper, self.paths.sui_monthly_service,
@@ -3362,7 +3392,7 @@ WantedBy=timers.target
                     "updated_at": self.clock().isoformat()})
                 self.deployment.persist(settings, "s-ui-monthly")
                 self.run(["systemctl", "daemon-reload"], quiet=True)
-                # 初次 INSTALL 启用；更新连接/Token 或 REPLACE 均保留原停用状态。
+                # 首次确认安装时启用；更新连接/Token 或更换计划均保留原停用状态。
                 # 锁释放后才安排一次受账本守卫保护的补查，不能在本锁内清零。
                 self.run(["systemctl", "enable" if should_enable else "disable", "--now", self.TIMER],
                          quiet=True)
@@ -3452,7 +3482,7 @@ WantedBy=timers.target
             raise ValueError("该用户不在此月度计划中。")
         if not getattr(args, "sui_confirm_core_applied", False):
             say("请先在面板与实际节点核实这次请求已清零、延期并应用到核心；本动作只记录确认，不再次清零。")
-            if ask("已完成上述人工核查后输入 CONFIRM，其他输入取消") != "CONFIRM":
+            if not confirm_yes_no("确认已完成上述人工核查"):
                 say("已取消，未改账本。")
                 return
         self.run(["python3", self.paths.sui_monthly_helper, "--config", self.paths.sui_monthly_config,
@@ -3925,7 +3955,7 @@ except Exception as error:
             if check_only or not apply:
                 say("已完成查询与模拟。实际安装请运行 kernel-upgrade --apply。")
                 return False
-            if self.confirm("确认以上完整计划后输入 UPGRADE，其他输入取消") != "UPGRADE":
+            if not confirm_yes_no("确认执行以上完整内核升级计划", asker=self.confirm):
                 say("已取消内核升级。")
                 return False
             # 确认后再次获取 dpkg 状态；若别的包管理进程改变了状态，重新审阅而非追赶执行。
@@ -4020,7 +4050,7 @@ except Exception as error:
         if not apply:
             say("这是预演。实际删除请运行 kernel-cleanup --apply，并审阅后确认。")
             return False
-        if self.confirm("确认以上完整包列表后输入 PURGE，其他输入取消") != "PURGE":
+        if not confirm_yes_no("确认清理以上完整旧内核包列表", asker=self.confirm):
             say("已取消旧内核清理。")
             return False
         refreshed = self.environment()
@@ -4067,8 +4097,9 @@ def parser():
     result.add_argument("action", nargs="?", default="menu", choices=[
         "menu", "site", "acme", "nginx", "status", "ports", "hostname", "timezone-shanghai",
         "kernel-check", "kernel-upgrade", "kernel-cleanup",
-        "sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
-        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "network-tune"])
+        "sui-route", "sui-route-remove", "sui-youtube", "sui-youtube-remove",
+        "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
+        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks", "network-tune"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--hostname", type=system_hostname, help="新静态/瞬态主机名；仅用于 hostname 动作，未提供时交互输入")
@@ -4087,18 +4118,26 @@ def parser():
     result.add_argument("--sui-new-token", action="store_true", help="跳过已保存令牌和环境令牌，重新隐藏输入；不与 --sui-token-file 混用")
     result.add_argument("--sui-ca-file", help="仅用于验证现有 S-UI API HTTPS 的 CA 文件；新证书始终验证系统 CA")
     result.add_argument("--sui-api-insecure", action="store_true", help="明确允许本机旧 API 自签名/过期证书；不用于新 HTTPS 验收")
-    result.add_argument("--sui-client-ids", help="月度计划所选用户 ID，例如 1,3；必须明确选择")
+    result.add_argument("--sui-client-ids", help="月度计划所选用户 ID，例如 1,3；未提供时交互，回车全选实时列表")
     result.add_argument("--sui-first-reset", help="本期已付截至日/首次重置时间，例如 2026-12-20T00:00:00")
     result.add_argument("--sui-timezone", help="自然月账单的 IANA 时区，交互默认 Asia/Shanghai")
     result.add_argument("--sui-anchor-day", type=int, help="原始账单日号 1–31，短月取月底但保持原号")
     result.add_argument("--sui-reenable", choices=["yes", "no"], help="到期后是否重新启用所选停用用户；yes 包括手动停用")
-    result.add_argument("--sui-new-plan", action="store_true", help="明确重新审核月度日历，保留并备份旧账本，要求 REPLACE 确认")
+    result.add_argument("--sui-new-plan", action="store_true", help="明确重新审核月度日历，保留并备份旧账本，最后使用 y/n 确认")
     result.add_argument("--sui-ack-client", type=int, help="人工核查后确认一个已观察到提交的月度未决用户 ID")
     result.add_argument("--sui-confirm-core-applied", action="store_true", help="明确表示已人工核实本次月度请求及核心状态")
-    result.add_argument("--sui-inbound-tags", help="回国流量屏蔽的代理入站 tag，多个用逗号分隔；未提供时交互选择")
+    result.add_argument("--sui-inbound-tags", help="回国屏蔽或 YouTube 路由的代理入站 tag；未提供时交互，回车全选实时列表")
     result.add_argument("--sui-probe-outbound", help="连通性检测使用的现有 direct 出站 tag")
     result.add_argument("--sui-probe-domains", help="额外允许的精确检测域名，多个用逗号分隔；不接受整个域名后缀")
     result.add_argument("--sui-route-checker", help="可选已安装的同版本 sing-box 绝对路径，用于新增规则片段语法检查")
+    result.add_argument("--sui-music-outbound", help="YouTube 配置中 Music 使用的现有无 detour direct 出站 tag")
+    result.add_argument("--sui-youtube-outbound", help="YouTube 使用的现有澳门代理出站 tag；不能凭名称自动认定出口位置")
+    result.add_argument("--socks-listen", help="SOCKS5 本机监听 IP；未提供时交互，默认 127.0.0.1")
+    result.add_argument("--socks-port", type=port, help="SOCKS5 独立 TCP 端口；未提供时交互，默认 1080")
+    result.add_argument("--socks-tag", help="新 SOCKS5 入站唯一标签；未提供时交互")
+    result.add_argument("--socks-username", help="新专用 S-UI 用户名，同时作为 SOCKS5 认证用户名")
+    result.add_argument("--socks-server", help="SOCKS5 客户端连接地址，填写域名或 IP；未提供时交互")
+    result.add_argument("--socks-password-file", help="新 SOCKS5 密码的 root/0600 普通私有文件；未提供时隐藏输入两次")
     result.add_argument("--tune-vps-mbps", type=float, help="VPS 带宽上限，单位 Mbps；仅用于 network-tune")
     result.add_argument("--tune-down-mbps", type=float, help="本地宽带下行上限，单位 Mbps；仅用于 network-tune")
     result.add_argument("--tune-up-mbps", type=float, help="本地宽带上行上限，单位 Mbps；仅用于 network-tune")
@@ -4138,6 +4177,25 @@ def install_sui_route_guard(deployment, settings, args):
     return route_guard_module().RouteGuard(deployment, sys.modules[__name__]).setup(settings, args)
 
 
+def youtube_module():
+    """完整加载媒体路由助手，并显式注入同版本的事务/回执实现。"""
+    source = YOUTUBE_SOURCE or Path(__file__).with_name("sui-youtube.py").read_text("utf-8")
+    if not source.strip():
+        raise RuntimeError("YouTube 路由助手源码为空，未修改配置。")
+    name = "reality_site_youtube_" + hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    if name not in sys.modules:
+        module = types.ModuleType(name)
+        module.__file__ = str(Path(__file__).with_name("sui-youtube.py"))
+        module.__dict__["GUARD_MODULE"] = route_guard_module()
+        sys.modules[name] = module
+        try:
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def network_tune_module():
     """加载完整网络助手定义，不执行独立 CLI；按源码指纹缓存维护更新。"""
     source = NETWORK_TUNE_SOURCE or Path(__file__).with_name("network-tune.py").read_text("utf-8")
@@ -4164,20 +4222,41 @@ def tuning_arguments_supplied(args):
             any(getattr(args, key, False) for key in TUNE_FLAG_ARGUMENTS))
 
 
+def socks_module():
+    """从单文件内嵌源码加载 SOCKS 管理助手，维护运行时才读取同目录源码。"""
+    name = "reality_site_socks"
+    if name in sys.modules:
+        return sys.modules[name]
+    source = SOCKS_SOURCE or Path(__file__).with_name("sui-socks.py").read_text("utf-8")
+    module = types.ModuleType(name)
+    module.__file__ = str(Path(__file__).with_name("sui-socks.py"))
+    sys.modules[name] = module
+    try:
+        exec(compile(source, module.__file__, "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
 def execute_action(args, *, interactive=False):
     """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
     if args.action != "network-tune" and tuning_arguments_supplied(args):
         raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
     if getattr(args, "hostname", None) is not None and args.action != "hostname":
         raise ValueError("--hostname 只用于 hostname 动作。")
-    sui_actions = ("sui-route", "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
-                   "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge")
+    if args.action != "sui-socks" and any(getattr(args, key, None) is not None for key in SOCKS_ARGUMENTS):
+        raise ValueError("--socks-* 参数只用于独立 sui-socks 动作。")
+    sui_actions = ("sui-route", "sui-route-remove", "sui-youtube", "sui-youtube-remove",
+                   "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
+                   "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks")
     sui_keys = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure",
                 "sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable",
                 "sui_new_plan", "sui_ack_client", "sui_confirm_core_applied", "sui_inbound_tags",
-                "sui_probe_outbound", "sui_probe_domains", "sui_route_checker")
+                "sui_probe_outbound", "sui_probe_domains", "sui_route_checker",
+                "sui_music_outbound", "sui_youtube_outbound")
     if args.action not in sui_actions and any(getattr(args, key) for key in sui_keys):
-        raise ValueError("--sui-* 参数只用于独立 S-UI 路由、面板开关或自然月动作。")
+        raise ValueError("--sui-* 参数只用于独立 S-UI 路由、面板开关、自然月或 SOCKS5 动作。")
     if args.sui_new_token and args.sui_token_file:
         raise ValueError("--sui-new-token 与 --sui-token-file 不能同时使用。")
     if args.action != "sui-monthly-setup" and any(getattr(args, key) is not None for key in
@@ -4187,9 +4266,15 @@ def execute_action(args, *, interactive=False):
         raise ValueError("--sui-new-plan 只用于 sui-monthly-setup。")
     if args.action != "sui-monthly-acknowledge" and (args.sui_ack_client is not None or args.sui_confirm_core_applied):
         raise ValueError("月度人工确认参数只用于 sui-monthly-acknowledge。")
+    if args.action not in ("sui-route", "sui-youtube") and any(getattr(args, key) is not None for key in
+            ("sui_inbound_tags", "sui_route_checker")):
+        raise ValueError("入站选择和规则检查参数只用于 sui-route / sui-youtube 安装动作。")
     if args.action != "sui-route" and any(getattr(args, key) is not None for key in
-            ("sui_inbound_tags", "sui_probe_outbound", "sui_probe_domains", "sui_route_checker")):
-        raise ValueError("入站、检测例外和规则检查参数只用于 sui-route。")
+            ("sui_probe_outbound", "sui_probe_domains")):
+        raise ValueError("连通性检测参数只用于 sui-route。")
+    if args.action != "sui-youtube" and any(getattr(args, key) is not None for key in
+            ("sui_music_outbound", "sui_youtube_outbound")):
+        raise ValueError("Music/YouTube 出站参数只用于 sui-youtube 安装动作。")
     if args.action == "network-tune":
         if args.apply or args.kernel_package:
             raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
@@ -4219,6 +4304,24 @@ def execute_action(args, *, interactive=False):
             manager.hostname(getattr(args, "hostname", None))
         else:
             manager.timezone_shanghai()
+        say("本项操作已结束。")
+        return 0
+    if args.action == "sui-socks":
+        # 独立 SOCKS 管理直接定位已运行的面板；不读取无关网站/证书的旧状态，
+        # 不因为 Nginx 或 OpenList 配置问题要求填写网站域名。
+        deployment = Deployment()
+        socks_module().SocksInstaller(deployment, sys.modules[__name__]).install(args)
+        say("本项操作已结束。")
+        return 0
+    if args.action in ("sui-route-remove", "sui-youtube", "sui-youtube-remove"):
+        # 这些菜单只操作已运行 S-UI 的原生 base config；不能被无关网站
+        # 域名、证书或 Nginx 的历史状态阻断，也不加载未使用的站点设置。
+        deployment = Deployment()
+        if args.action == "sui-route-remove":
+            route_guard_module().RouteGuard(deployment, sys.modules[__name__]).remove(Settings(), args)
+        else:
+            youtube_module().YouTubeRouter(deployment, sys.modules[__name__]).setup(
+                Settings(), args, remove=args.action == "sui-youtube-remove")
         say("本项操作已结束。")
         return 0
     deployment = Deployment()
@@ -4266,7 +4369,8 @@ def menu_arguments(base, action):
     common = ("domain", "email", "site_port", "reality_port", "tls_port", "legacy_port",
               "sni_backend", "remove_sni_backend")
     sui = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure")
-    keys = [] if action == "network-tune" else list(common)
+    keys = [] if action in ("network-tune", "sui-socks", "sui-route-remove",
+                            "sui-youtube", "sui-youtube-remove") else list(common)
     if action == "network-tune":
         keys.extend(TUNE_VALUE_ARGUMENTS + TUNE_FLAG_ARGUMENTS)
     if action.startswith("sui-"):
@@ -4282,6 +4386,10 @@ def menu_arguments(base, action):
         keys.extend(("sui_ack_client", "sui_confirm_core_applied"))
     if action == "sui-route":
         keys.extend(("sui_inbound_tags", "sui_probe_outbound", "sui_probe_domains", "sui_route_checker"))
+    if action == "sui-youtube":
+        keys.extend(("sui_inbound_tags", "sui_music_outbound", "sui_youtube_outbound", "sui_route_checker"))
+    if action == "sui-socks":
+        keys.extend(SOCKS_ARGUMENTS)
     for key in keys:
         setattr(args, key, copy.deepcopy(getattr(base, key)))
     # 交互内核动作仍先预演并由原生确认流程决定是否修改；不向后续动作传播 apply。
@@ -4330,6 +4438,8 @@ def main():
     # 必须在请求输入或实例化业务管理器之前拒绝不属于当前动作的调优选项。
     if base.action not in ("menu", "network-tune") and tuning_arguments_supplied(base):
         raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
+    if base.action != "sui-socks" and any(getattr(base, key, None) is not None for key in SOCKS_ARGUMENTS):
+        raise ValueError("--socks-* 参数只用于独立 sui-socks 动作。")
     require_system()
     if base.action == "sui-monthly-menu":
         return monthly_menu(base)
@@ -4339,9 +4449,10 @@ def main():
     choices = {"1": "site", "2": "acme", "3": "nginx", "5": "status",
                "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup",
                "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports",
-               "14": "hostname", "15": "timezone-shanghai", "16": "network-tune"}
+               "14": "hostname", "15": "timezone-shanghai", "16": "network-tune",
+               "17": "sui-route-remove", "18": "sui-youtube", "19": "sui-youtube-remove"}
     while True:
-        say("\nReality Site 管理\n1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n5. 查看状态\n6. 检查内核更新\n7. 升级内核\n8. 清理旧内核\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板\n11. 恢复公网面板\n12. S-UI 自然月计划\n13. 检查在用端口\n14. 修改主机名\n15. 设置上海时区（UTC+8）\n16. 一键测试与调优\n0. 退出\n")
+        say("\nReality Site 管理\n1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n5. 查看状态\n6. 检查内核更新\n7. 升级内核\n8. 清理旧内核\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板\n11. 恢复公网面板\n12. S-UI 自然月计划\n13. 检查在用端口\n14. 修改主机名\n15. 设置上海时区（UTC+8）\n16. 一键测试与调优\n17. S-UI 取消屏蔽代理回国流量\n18. S-UI YouTube Music 直连、YouTube 澳门\n19. S-UI 取消 YouTube 配置\n0. 退出\n")
         try:
             selected = ask("请选择")
         except KeyboardInterrupt:

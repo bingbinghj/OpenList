@@ -90,13 +90,10 @@ class MonthlySetupTests(unittest.TestCase):
                 side_effect=lambda value: m.write(self.paths.sui_monthly_token, value + "\n", 0o600)))
 
     def answer(self, prompt, default=""):
-        # 实际 ask 的回车会采用 default；不能把 INSTALL 当成用户 ID、
-        # 日期或时区，只有明确的提交确认才回答对应确认词。
+        # 只有最终 y/n 确认才回答 y；不能把 y 当成用户 ID、日期或时区。
         self.prompts.append((prompt, default))
-        if "REPLACE" in prompt:
-            return "REPLACE"
-        if "INSTALL" in prompt:
-            return "INSTALL"
+        if "y/n" in prompt:
+            return "y"
         return default
 
     @contextlib.contextmanager
@@ -266,6 +263,7 @@ class MonthlySetupTests(unittest.TestCase):
                 self.seed(state=state)
                 before = copy.deepcopy(state)
                 self.clear_plan_args()
+                self.args.sui_client_ids = "1"  # 此用例只测试旧用户账本，显式选择旧子集。
                 self.install()
                 self.assertEqual(m.read_json(self.paths.sui_monthly_state), before)
                 self.assertEqual(self.api.saves, [])
@@ -302,7 +300,7 @@ class MonthlySetupTests(unittest.TestCase):
                 return PurePosixPath(path.as_posix())
             return original_resolve(path, *args, **kwargs)
 
-        with patch.object(m, "ask", return_value="REPLACE"), patch.object(Path, "resolve", resolve):
+        with patch.object(m, "ask", return_value="y"), patch.object(Path, "resolve", resolve):
             self.install()
         self.assertEqual(m.read_json(self.paths.sui_monthly_config)["endpoint"]["ca_file"], "/etc/s-ui/old-ca.pem")
         self.assertEqual(self.factories[0][2]["ca_file"], "/etc/s-ui/old-ca.pem")
@@ -455,6 +453,7 @@ class MonthlySetupTests(unittest.TestCase):
     def test_token_refresh_catches_only_latest_period_once(self):
         config, _ = self.seed()
         self.clear_plan_args()
+        self.args.sui_client_ids = "1"  # 不把令牌刷新用例变成扩展到第二个用户的计划。
         self.now = monthly.instant("2027-01-25T12:00:00+08:00")
         self.execute_catchup = True
         self.install()

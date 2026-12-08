@@ -136,7 +136,7 @@ class KernelTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.paths = m.Paths(Path(self.temp.name))
         self.fake = FakeDebian(self.paths)
-        self.manager = m.KernelManager(self.paths, runner=self.fake, confirmer=lambda prompt: "UPGRADE")
+        self.manager = m.KernelManager(self.paths, runner=self.fake, confirmer=lambda prompt: "y")
         self.output = io.StringIO()
         self.redirect = redirect_stdout(self.output)
         self.redirect.__enter__()
@@ -272,14 +272,14 @@ class KernelTests(unittest.TestCase):
     def test_confirmation_state_change_stops_upgrade(self):
         def confirm(prompt):
             self.fake.add("openssh-server", "1.1")
-            return "UPGRADE"
+            return "y"
         self.manager.confirm = confirm
         with self.assertRaisesRegex(RuntimeError, "状态已改变"):
             self.manager.upgrade(apply=True)
         self.assertEqual(self.mutating_apt_calls(), [])
 
     def test_cancellation_stops_upgrade(self):
-        self.manager.confirm = lambda prompt: "no"
+        self.manager.confirm = lambda prompt: "n"
         self.assertFalse(self.manager.upgrade(apply=True))
         self.assertEqual(self.mutating_apt_calls(), [])
 
@@ -331,9 +331,10 @@ class KernelTests(unittest.TestCase):
         self.assertFalse(self.manager.cleanup())
         self.assertEqual(self.mutating_apt_calls(), [])
         self.manager.confirm = lambda prompt: "yes"
-        self.assertFalse(self.manager.cleanup(apply=True))
+        with self.assertRaisesRegex(ValueError, "y.*n"):
+            self.manager.cleanup(apply=True)
         self.assertEqual(self.mutating_apt_calls(), [])
-        self.manager.confirm = lambda prompt: "PURGE"
+        self.manager.confirm = lambda prompt: "y"
         self.assertTrue(self.manager.cleanup(apply=True))
         self.assertIn("linux-image-amd64", self.fake.records)
         self.assertIn("linux-image-6.1.0-7-amd64", self.fake.records)

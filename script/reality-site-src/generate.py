@@ -43,7 +43,9 @@ def render():
     lines = source.splitlines(keepends=True)
     for constant, filename in (("MONTHLY_RESET_SOURCE", "sui-monthly-reset.py"),
                                ("ROUTE_GUARD_SOURCE", "sui-route-guard.py"),
-                               ("NETWORK_TUNE_SOURCE", "network-tune.py")):
+                               ("NETWORK_TUNE_SOURCE", "network-tune.py"),
+                               ("SOCKS_SOURCE", "sui-socks.py"),
+                               ("YOUTUBE_SOURCE", "sui-youtube.py")):
         declaration = helper_placeholder(tree, constant)
         helper = (ROOT / filename).read_text("utf-8")
         if not helper.strip():
@@ -51,7 +53,7 @@ def render():
         ast.parse(helper)
         start = source_offset(lines, declaration.lineno, declaration.col_offset)
         end = source_offset(lines, declaration.end_lineno, declaration.end_col_offset)
-        # 在原管理器的 AST 中定位三个唯一占位，然后由后向前替换。助手自己的
+        # 在原管理器的 AST 中定位各个唯一占位，然后由后向前替换。助手自己的
         # 注释或字符串即使包含另一助手的占位文字，也不能参与下一次匹配。
         # 用 Python 字符串字面量完整嵌入，不执行助手、也不需要部署时下载。
         # 网络助手内嵌的 C shim 也作为原始源码字符串保留，不在打包机执行。

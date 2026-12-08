@@ -44,6 +44,9 @@ class MonthlyLiveStateTests(unittest.TestCase):
         receipt["endpoint"] = config["endpoint"]
         m.save_json(self.paths.sui_monthly_receipt, receipt)
         self.clear_plan_args()
+        # 日历/账本用例明确保留所测的旧子集；真正测试“回车全选”的用例
+        # 会显式设为 None，不能用旧夹具默认值掩盖新的交互选择语义。
+        self.args.sui_client_ids = ",".join(map(str, config["client_ids"]))
         return config, state
 
     def files_before(self):
@@ -60,18 +63,34 @@ class MonthlyLiveStateTests(unittest.TestCase):
         self.assertEqual(self.api.saves, [])
         self.assertEqual(self.catchups(), [])
 
-    def test_deleted_old_id_does_not_select_new_user_on_empty_enter(self):
-        self.seed_plan(anchor_day=26, first_reset="2026-12-26T00:00:00")
+    def test_deleted_old_id_enter_selects_live_list_but_selection_alone_does_not_write(self):
+        config, _ = self.seed_plan(anchor_day=26, first_reset="2026-12-26T00:00:00")
         self.api.data = {2: monthly.client(2, enable=False,
             expiry=int(monthly.instant("2026-12-07T00:00:00+08:00").timestamp()))}
+        self.args.sui_client_ids = None
         previous = self.files_before()
-        with self.assertRaises(ValueError):
-            self.install()
+        ids, selected = self.manager.current_selection(self.args, self.api, config)
+        self.assertEqual(ids, [2])
+        self.assertEqual([row["id"] for row in selected], [2])
         self.assert_no_write_or_catchup(previous)
         self.assertIn("旧计划用户已不在当前面板中：1", self.output.getvalue())
         self.assertIn("2: user-2", self.output.getvalue())
         selection = [default for prompt, default in self.prompts if prompt.startswith("选择用户 ID")]
-        self.assertEqual(selection, [""])
+        self.assertEqual(selection, ["2"])
+
+    def test_enter_selects_all_current_users_including_new_user_and_explicit_subset_remains_valid(self):
+        config, _ = self.seed_plan()
+        self.api.data[3] = monthly.client(3, name="新用户")
+        self.args.sui_client_ids = None
+        previous = self.files_before()
+        with patch.object(m, "ask", return_value=""):
+            ids, selected = self.manager.current_selection(self.args, self.api, config)
+        self.assertEqual(ids, [1, 2, 3])
+        self.assertEqual([row["id"] for row in selected], [1, 2, 3])
+        self.args.sui_client_ids = "3,1"
+        ids, _ = self.manager.current_selection(self.args, self.api, config)
+        self.assertEqual(ids, [1, 3])
+        self.assert_no_write_or_catchup(previous)
 
     def test_explicit_new_id_repairs_today_boundary_and_catches_up_only_once(self):
         _, state = self.seed_plan(anchor_day=26, first_reset="2026-12-26T00:00:00",
@@ -142,7 +161,7 @@ class MonthlyLiveStateTests(unittest.TestCase):
         current = copy.deepcopy(self.api.data)
 
         def crossing(prompt, default=""):
-            if "INSTALL" in prompt:
+            if "确认以上所选用户和账单计划" in prompt:
                 self.now = monthly.instant("2026-12-20T00:00:00+08:00")
             return self.answer(prompt, default)
 
@@ -221,7 +240,7 @@ class MonthlyLiveStateTests(unittest.TestCase):
         previous = self.files_before()
 
         def enable_native(prompt, default=""):
-            if "INSTALL" in prompt:
+            if "确认以上所选用户和账单计划" in prompt:
                 self.api.data[1].update(autoReset=True, delayStart=True)
             return self.answer(prompt, default)
 
@@ -238,7 +257,7 @@ class MonthlyLiveStateTests(unittest.TestCase):
         expiry = int(monthly.instant("2026-12-25T00:00:00+08:00").timestamp())
 
         def change_expiry(prompt, default=""):
-            if "INSTALL" in prompt:
+            if "确认以上所选用户和账单计划" in prompt:
                 self.api.data[1]["expiry"] = expiry
             return self.answer(prompt, default)
 
@@ -254,7 +273,7 @@ class MonthlyLiveStateTests(unittest.TestCase):
         current = copy.deepcopy(self.api.data[1])
 
         def change_static(prompt, default=""):
-            if "INSTALL" in prompt:
+            if "确认以上所选用户和账单计划" in prompt:
                 self.api.data[1].update(name="确认期间的新名字", volume=1024 ** 4)
             return self.answer(prompt, default)
 
@@ -304,7 +323,7 @@ class MonthlyLiveStateTests(unittest.TestCase):
         previous = self.files_before()
 
         def cancel(prompt, default=""):
-            return "cancel" if "INSTALL" in prompt else self.answer(prompt, default)
+            return "n" if "确认以上所选用户和账单计划" in prompt else self.answer(prompt, default)
 
         with patch.object(m, "ask", side_effect=cancel):
             self.install()

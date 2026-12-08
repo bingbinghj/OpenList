@@ -39,6 +39,8 @@ class MenuFlowTests(unittest.TestCase):
         self.tune_settings = []
         self.tune_contexts = []
         self.tune_effect = None
+        self.socks_arguments = []
+        self.socks_effect = None
         self.status_effect = None
         self.settings_effect = None
         self.original_deployment = m.Deployment
@@ -52,6 +54,19 @@ class MenuFlowTests(unittest.TestCase):
         self.stack.enter_context(patch.object(m, "SuiMonthlyManager", return_value=monthly))
         self.tune_loader = self.stack.enter_context(patch.object(m, "network_tune_module",
             return_value=SimpleNamespace(NetworkTuner=self.network_tuner)))
+        self.socks_loader = self.stack.enter_context(patch.object(m, "socks_module",
+            return_value=SimpleNamespace(SocksInstaller=self.socks_installer)))
+
+    def socks_installer(self, deployment, host_module):
+        self.assertIs(host_module, m)
+        return SimpleNamespace(install=self.socks_setup)
+
+    def socks_setup(self, args):
+        # 只替换面板写入边界，保留实际主菜单/参数隔离与独立入口。
+        self.socks_arguments.append(args)
+        self.events.append("sui-socks")
+        if self.socks_effect:
+            self.socks_effect(args)
 
     def network_tuner(self, deployment, host_module):
         self.assertIs(host_module, m)
@@ -188,6 +203,7 @@ class MenuFlowTests(unittest.TestCase):
         shown = self.stdout.getvalue()
         self.assertIn("2. 申请/安装证书", shown)
         self.assertIn("16. 一键测试与调优", shown)
+        self.assertNotIn("S-UI 新建 SOCKS5", shown)
         self.assertNotIn("HTTP-01", shown)
         self.assertNotIn("预演后确认", shown)
         self.assertNotIn("原始账单日号", shown)
@@ -195,6 +211,93 @@ class MenuFlowTests(unittest.TestCase):
         self.assertNotIn("Windows 客户端", shown)
         self.assertNotIn("UDP 测试", shown)
         self.tune_loader.assert_not_called()
+        self.socks_loader.assert_not_called()
+
+    def test_new_route_menus_repeat_and_isolate_their_arguments_without_loading_website_state(self):
+        observed = []
+
+        def remove(deployment, host_module):
+            self.assertIs(host_module, m)
+            return SimpleNamespace(remove=lambda settings, args: observed.append((args.action, settings, args)))
+
+        def router(deployment, host_module):
+            self.assertIs(host_module, m)
+            return SimpleNamespace(setup=lambda settings, args, remove=False:
+                observed.append((args.action, settings, args)))
+
+        m.write(self.paths.state, "{unrelated broken website state")
+        options = ["--sui-inbound-tags", "vless-v4", "--sui-music-outbound", "current-direct",
+                   "--sui-youtube-outbound", "macau-proxy", "--sui-probe-domains", "probe.example.com",
+                   "--sui-new-token"]
+        with patch.object(m, "route_guard_module", return_value=SimpleNamespace(RouteGuard=remove)), \
+                patch.object(m, "youtube_module", return_value=SimpleNamespace(YouTubeRouter=router)):
+            result, ask = self.invoke(["17", "18", "19", "18", "0"], options)
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 5)
+        self.assertEqual([action for action, _, _ in observed],
+                         ["sui-route-remove", "sui-youtube", "sui-youtube-remove", "sui-youtube"])
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.audit_scopes, [])
+        self.socks_loader.assert_not_called()
+        self.assertNotIn("S-UI 新建 SOCKS5", self.stdout.getvalue())
+        for action, settings, args in observed:
+            self.assertEqual(settings, m.Settings())
+            self.assertIsNone(args.domain)
+            self.assertTrue(args.sui_new_token)
+            self.assertIsNone(args.sui_probe_domains)
+            if action == "sui-youtube":
+                self.assertEqual(args.sui_inbound_tags, "vless-v4")
+                self.assertEqual(args.sui_music_outbound, "current-direct")
+                self.assertEqual(args.sui_youtube_outbound, "macau-proxy")
+            else:
+                self.assertIsNone(args.sui_inbound_tags)
+                self.assertIsNone(args.sui_music_outbound)
+                self.assertIsNone(args.sui_youtube_outbound)
+        self.assertIsNot(observed[1][2], observed[3][2])
+        self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_media_route_arguments_cannot_leak_to_unrelated_direct_actions(self):
+        options = ("--sui-music-outbound", "--sui-youtube-outbound")
+        for action in ("sui-route", "sui-route-remove", "sui-youtube-remove", "sui-panel-off", "site"):
+            for option in options:
+                with self.subTest(action=action, option=option), \
+                        patch.object(sys, "argv", ["manager.py", action, option, "tag"]), \
+                        patch.object(m, "ask", side_effect=AssertionError("不得先询问无关设置")):
+                    with self.assertRaisesRegex(ValueError, "sui-|Music/YouTube"):
+                        m.main()
+        self.assertEqual(self.deployments, [])
+
+    def test_socks_is_a_direct_command_and_does_not_open_the_main_menu(self):
+        with patch.object(sys, "argv", ["manager.py", "sui-socks", "--socks-port", "1081",
+            "--socks-server", "proxy.example.com", "--socks-username", "dedicated-socks"]), \
+                patch.object(m, "ask", side_effect=AssertionError("模拟助手无需进入主菜单")):
+            self.assertEqual(m.main(), 0)
+        self.assertEqual(self.events, ["sui-socks"])
+        self.assertEqual(self.socks_arguments[0].socks_port, 1081)
+        self.assertEqual(self.socks_arguments[0].socks_username, "dedicated-socks")
+        self.assertIsNone(self.socks_arguments[0].domain)
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.audit_scopes, [])
+        self.assertNotIn("完整 API 令牌", self.stdout.getvalue())
+
+    def test_socks_direct_action_ignores_broken_website_state_and_preserves_api_failure(self):
+        m.write(self.paths.state, "{broken website state")
+        self.socks_effect = Mock(side_effect=RuntimeError("SOCKS fixture API failure"))
+        with patch.object(sys, "argv", ["manager.py", "sui-socks"]):
+            with self.assertRaisesRegex(RuntimeError, "SOCKS fixture API failure"):
+                m.main()
+        self.assertEqual(self.events, ["sui-socks"])
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.paths.state.read_text("utf-8"), "{broken website state")
+
+    def test_socks_parameters_are_rejected_by_unrelated_direct_actions_before_input(self):
+        for action in ("menu", "site", "sui-route", "sui-monthly-menu", "network-tune"):
+            with self.subTest(action=action), patch.object(sys, "argv", ["manager.py", action, "--socks-port", "1080"]), \
+                    patch.object(m, "ask", side_effect=AssertionError("不得请求无关功能输入")):
+                with self.assertRaisesRegex(ValueError, "--socks-"):
+                    m.main()
+        self.assertEqual(self.deployments, [])
+        self.socks_loader.assert_not_called()
 
     def test_network_menu_can_repeat_then_run_status_with_isolated_parameters(self):
         observed = []

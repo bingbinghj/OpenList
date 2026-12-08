@@ -343,6 +343,94 @@ def live_managed_block(config, previous):
             "rule_set_indices": set_indices, "dns_servers": copy.deepcopy(managed["dns_servers"])}
 
 
+def build_removal_plan(config, previous, core_version):
+    """从本轮实时配置撤销自有五规则，不回放历史完整配置。
+
+    规则集与 DNS 只有在去掉自身定义后不再被整个 base 引用时才移除。
+    保留依赖会随 removed 回执继续记载，供下一次安装证明归属；物理
+    initial_path 种子和私有备份始终保留，其他 tag 可能复用同一文件。
+    """
+    parse_version(core_version)
+    result = copy.deepcopy(config)
+    current = live_managed_block(result, previous)
+    route = _section(result, "route")
+    indices = set(current["rule_indices"])
+    route["rules"] = [rule for index, rule in enumerate(_array(route, "rules")) if index not in indices]
+    result["route"] = route
+    retained = {"rules": [], "rule_sets": [], "dns_servers": []}
+    for section, array, label, values in (
+            ("route", "rule_set", "rule-set", current["rule_sets"]),
+            ("dns", "servers", "DNS server", current["dns_servers"])):
+        for item in values:
+            candidate = copy.deepcopy(result)
+            target = _section(candidate, section)
+            target[array] = _remove_owned_items(_array(target, array), [item], label=label)
+            candidate[section] = target
+            tags = _tags(item)
+            if any(_contains_reference(candidate, tag) for tag in tags):
+                retained["rule_sets" if section == "route" else "dns_servers"].append(copy.deepcopy(item))
+            else:
+                result = candidate
+    parameters = copy.deepcopy(previous.get("parameters", {}))
+    parameters["core_version"] = str(core_version).lstrip("v")
+    canonical(result)
+    return {"config": result, "managed": retained, "parameters": parameters,
+            "former_managed": {key: copy.deepcopy(current[key]) for key in
+                               ("rules", "rule_sets", "dns_servers")},
+            "operation": "remove", "final_status": "removed"}
+
+
+def reactivated_receipt(config, previous):
+    """取消后若管理员恢复了旧完整块，按实时证据恢复归属视图。
+
+    返回的是内存视图，原私有回执仍用于提交前 CAS；不能直接改旧回执。
+    部分恢复或同时改形状无法证明完整所有权时停止，避免忽略实际块，
+    然后重复添加，或把“回执 removed”误报为真实规则已取消。
+    """
+    if not previous or previous.get("status") != "removed":
+        return previous
+    former = previous.get("former_managed")
+    feature = previous.get("feature", "cn-route")
+    count = 5 if feature == "cn-route" else 4 if feature == "youtube" else 0
+    if (not isinstance(former, dict) or not isinstance(former.get("rules"), list) or
+            len(former["rules"]) != count or not count or
+            not all(isinstance(rule, dict) for rule in former["rules"])):
+        raise RuntimeError("已取消回执缺少完整的历史归属块，不能同步实际状态。")
+    rules = _array(_section(config, "route"), "rules")
+    expected = former["rules"]
+    starts = [index for index in range(max(0, len(rules) - count + 1)) if rules[index:index + count] == expected]
+    if len(starts) > 1:
+        raise RuntimeError("取消后发现多个恢复的旧完整块，归属歧义，未修改规则。")
+    if starts:
+        active = copy.deepcopy(previous)
+        active.update(status="active", managed=copy.deepcopy(former))
+        return active
+    markers = [expected[2], expected[4]] if feature == "cn-route" else expected[1:]
+    identity_keys = ("inbound", "domain", "domain_suffix", "rule_set", "action")
+    identity = lambda value: {key: value[key] for key in identity_keys if key in value}
+    if any(identity(rule) == identity(marker) for rule in rules for marker in markers):
+        raise RuntimeError("取消后发现部分恢复或编辑的历史规则，无法证明完整归属；未重复安装或误报已取消。")
+    return previous
+
+
+def removed_dependencies(config, previous):
+    """只复用已取消回执保留的完整依赖；不按固定 tag 接管陌生对象。"""
+    managed = previous.get("managed")
+    if not isinstance(managed, dict) or managed.get("rules") != []:
+        raise RuntimeError("已取消回执缺少明确的空规则块，未接管依赖。")
+    sets, servers = managed.get("rule_sets"), managed.get("dns_servers")
+    if (not isinstance(sets, list) or not isinstance(servers, list) or
+            any(not isinstance(item, dict) or item.get("tag") not in RULE_URLS or
+                item.get("type") != "remote" or item.get("url") != RULE_URLS[item["tag"]]
+                for item in sets) or len({item["tag"] for item in sets}) != len(sets) or
+            servers not in ([], [{"type": "local", "tag": DNS_TAG}])):
+        raise RuntimeError("已取消回执的保留规则集或 DNS 归属不兼容，未接管。")
+    route, dns = _section(config, "route"), _section(config, "dns")
+    _remove_owned_items(_array(route, "rule_set"), sets, label="保留 rule-set")
+    _remove_owned_items(_array(dns, "servers"), servers, label="保留 DNS server")
+    return copy.deepcopy(managed)
+
+
 def build_plan(config, inbound_tags, probe_outbound, core_version, *, previous=None,
                probe_domains=PROBE_DOMAINS, initial_paths=None):
     """纯函数：保留完整 base JSON、原规则及顺序，只在前面加入托管块。
@@ -368,10 +456,19 @@ def build_plan(config, inbound_tags, probe_outbound, core_version, *, previous=N
     if set(initial_paths) != set(RULE_URLS) or not all(str(value).startswith("/") for value in initial_paths.values()):
         raise ValueError("必须提供两份已校验规则集的本机绝对 initial_path。")
     result = copy.deepcopy(config)
+    previous = reactivated_receipt(result, previous)
     route, dns = _section(result, "route"), _section(result, "dns")
     old_rules, rule_sets, dns_servers = (_array(route, "rules"), _array(route, "rule_set"),
                                          _array(dns, "servers"))
-    if previous is not None:
+    retained_dns = []
+    if previous is not None and previous.get("status") == "removed":
+        managed = removed_dependencies(result, previous)
+        rule_sets = _remove_owned_items(rule_sets, managed["rule_sets"], label="保留 rule-set")
+        dns_servers = _remove_owned_items(dns_servers, managed["dns_servers"], label="保留 DNS server")
+        # 保留的 local DNS 可能被外来规则引用，重新安装时用完全相同的
+        # 定义再次加入候选；最终配置始终有该 tag，不能留下悬空依赖。
+        retained_dns = managed["dns_servers"]
+    elif previous is not None:
         managed = live_managed_block(result, previous)
         indices = set(managed["rule_indices"])
         old_rules = [rule for index, rule in enumerate(old_rules) if index not in indices]
@@ -397,8 +494,10 @@ def build_plan(config, inbound_tags, probe_outbound, core_version, *, previous=N
              {"inbound": tags, "action": "sniff", "sniffer": ["http", "tls", "quic"]},
              {"inbound": tags, "rule_set": [DOMAIN_TAG], "action": "reject"}]
     resolve = {"inbound": tags, "action": "resolve"}
-    owned_dns = []
-    if not dns_servers:
+    owned_dns = retained_dns
+    if retained_dns and not dns_servers:
+        resolve["server"] = DNS_TAG
+    elif not dns_servers:
         # 有自定义 DNS 策略而没有任何 server 时不强行绕开它。默认空 DNS
         # 才补 local server，为域名请求的后续中国 IP 规则提供解析结果。
         if dns.get("rules") or dns.get("final"):
@@ -557,6 +656,7 @@ def install_seed(folder, tag, data):
 
 class RouteGuard:
     """manager 调用的安装入口；所有修改在共享 S-UI 月度 flock 内完成。"""
+    feature = "cn-route"
     def __init__(self, deployment, host, *, binder=None, checker=None, sleeper=None, clock=None,
                  monotonic=None, downloader=None, monthly=None, boot_id=None):
         self.deployment, self.host = deployment, host
@@ -593,9 +693,38 @@ class RouteGuard:
         receipt = private_read(self.receipt_path)
         if (not isinstance(receipt, dict) or receipt.get("owner") != OWNER or
                 receipt.get("schema") != SCHEMA or receipt.get("status") not in
-                ("active", "pending", "rollback-unconfirmed")):
+                ("active", "removed", "pending", "rollback-unconfirmed") or
+                receipt.get("feature", "cn-route") != self.feature):
             raise RuntimeError("现有路由回执格式、状态或所有权异常，未接管。")
         return receipt
+
+    def other_pending(self, service):
+        """合作功能共享一份 base，未知提交不能被另一个菜单的保存掩盖。"""
+        for name in ("s-ui-route-guard.json", "s-ui-youtube.json"):
+            path = self.paths.at("/var/lib/reality-site/" + name)
+            if path == self.receipt_path or (not path.exists() and not path.is_symlink()):
+                continue
+            receipt = private_read(path)
+            if (not isinstance(receipt, dict) or receipt.get("owner") != OWNER or
+                    receipt.get("schema") != SCHEMA or receipt.get("status") not in
+                    ("active", "removed", "pending", "rollback-unconfirmed")):
+                raise RuntimeError("另一路由功能回执异常，未覆盖未知操作：" + str(path))
+            if (receipt.get("service") == service.unit and receipt.get("db_folder") == str(service.db_folder) and
+                    receipt["status"] in ("pending", "rollback-unconfirmed")):
+                raise RuntimeError("另一路由功能仍有未决保存/恢复，请先核验原操作；未提交新配置：" + str(path))
+
+    def connect(self, args):
+        """实时发现服务、入口与令牌；回执只用于同实例归属和审计。"""
+        previous = self.existing()
+        service = self.binder.discover_service(getattr(args, "sui_service", None))
+        if previous and (previous.get("service") != service.unit or
+                         previous.get("db_folder") != str(service.db_folder)):
+            raise RuntimeError("现有回执属于另一个 S-UI 服务/数据库，未接管。")
+        endpoint = self.endpoint(args, service, previous)
+        token = self.binder.access_token(args, service)
+        api = self.binder.api_factory(endpoint, token,
+            ca_file=getattr(args, "sui_ca_file", None), insecure=getattr(args, "sui_api_insecure", False))
+        return previous, service, endpoint, api
 
     @contextmanager
     def shared_lock(self):
@@ -637,6 +766,8 @@ class RouteGuard:
             # 输入序号仍可选子集。停用或非代理入站不属于 selectable。
             default = ",".join(str(index) for index in range(1, len(selectable) + 1))
             selected = self.host.ask("选择入站序号（回车全选，多个用逗号分隔）", default)
+            if not str(selected).strip():
+                selected = default
             if not re.fullmatch(r"\d+(?:\s*,\s*\d+)*", selected):
                 raise ValueError("请明确输入有效的入站序号。")
             indices = list(dict.fromkeys(int(value.strip()) for value in selected.split(",")))
@@ -872,11 +1003,15 @@ class RouteGuard:
 
     def complete(self, receipt, observation):
         receipt = copy.deepcopy(receipt)
-        receipt.update(status="active", verified_at=self.clock().isoformat(),
+        receipt.update(status=receipt.get("final_status", "active"), verified_at=self.clock().isoformat(),
                        observed_core=observation["status"])
         private_json(self.receipt_path, receipt)
-        self.say("S-UI base 配置已读回一致，并观察到核心重新启动；中国规则仅作用于所选代理入站。")
-        self.say("请用客户端分别验证一个中国域名、中国 IPv4/IPv6 与检测域名；真实访问结果尚未自动测验。")
+        if receipt["status"] == "removed":
+            self.say("已取消本脚本的中国目的地屏蔽；配置读回一致，并观察到核心重新启动。")
+            self.say("仍被外来配置引用的依赖、规则种子和私有审计备份已保留。")
+        else:
+            self.say("S-UI base 配置已读回一致，并观察到核心重新启动；中国规则仅作用于所选代理入站。")
+            self.say("请用客户端分别验证一个中国域名、中国 IPv4/IPv6 与检测域名；真实访问结果尚未自动测验。")
         return receipt
 
     def refresh_active(self, previous, plan, endpoint, service, api, snapshot, inventory, hashes):
@@ -885,7 +1020,7 @@ class RouteGuard:
         不发save、不强制核心重建。先再读实际配置、对象清单与运行状态，
         然后核对私有回执仍是本次读取的active版本，避免覆盖另一个intent。
         """
-        if not previous or previous.get("status") != "active":
+        if not previous or previous.get("status") not in ("active", "removed"):
             raise RuntimeError("无变更元数据同步仅适用于同实例的 active 回执，不能改写未决 intent。")
         latest, current_inventory, current_core = load_snapshot(api), load_inventory(api), core_status(api)
         if (latest.config != snapshot.config or latest.stamp != snapshot.stamp or
@@ -893,7 +1028,7 @@ class RouteGuard:
                 current_core["core_version"] != plan["parameters"]["core_version"]):
             raise RuntimeError("无变更复核时 S-UI 配置、对象或核心状态已改变，未同步旧元数据。")
         receipt = self.existing()
-        if (receipt != previous or receipt.get("status") != "active" or receipt.get("service") != service.unit or
+        if (receipt != previous or receipt.get("status") != previous["status"] or receipt.get("service") != service.unit or
                 receipt.get("db_folder") != str(service.db_folder)):
             raise RuntimeError("路由回执已改变或属于另一实例，未覆盖新回执或未决 intent。")
         updated = copy.deepcopy(receipt)
@@ -906,6 +1041,9 @@ class RouteGuard:
         updated.update(endpoint=asdict(endpoint), binary=str(service.binary), parameters=parameters,
                        managed=managed, seed_sha256=copy.deepcopy(hashes), target_hash=fingerprint(latest.config),
                        observed_core=current_core, verified_at=self.clock().isoformat())
+        if "final_status" in plan:
+            updated.update(status=plan["final_status"], final_status=plan["final_status"],
+                           operation=plan.get("operation", "install"))
         private_json(self.receipt_path, updated)
         self.say("现有配置与计划完全相同，已同步当前入口、核心版本和核验元数据；无需保存或重建核心。")
         return updated
@@ -979,31 +1117,105 @@ class RouteGuard:
             self.rollback(api, receipt)
         raise RuntimeError("上次保存/重建仍未确认或配置已改变；未重发。请核对核心日志与私有候选：" + receipt["backup"])
 
+    def submit_plan(self, api, snapshot, inventory, initial, plan, previous, folder, service, endpoint,
+                    *, hashes=None, prompt="确认保存以上路由配置"):
+        """共用单次保存事务：具体候选先备份，确认默认 n，intent 早于 POST。
+
+        安装、撤销与 YouTube 配置共用同一套 CAS、库存及回执复核和
+        核心重建观察；请求结果未知只读重查，不把未知当作失败后重发。
+        """
+        if not self.host.confirm_yes_no(prompt):
+            self.say("已保留可审核的私有候选和备份，尚未保存 S-UI 配置。")
+            return None
+        baseline = self.baseline(api)
+        if baseline["core_version"] != initial["core_version"]:
+            raise RuntimeError("核心版本在候选校验后改变，未保存旧版本计划。")
+        latest = load_snapshot(api)
+        if latest.config != snapshot.config or latest.stamp != snapshot.stamp or load_inventory(api) != inventory:
+            raise RuntimeError("S-UI 配置或入站/出站已被并发修改，未提交旧计划。")
+        self.other_pending(service)
+        receipt = {"owner": OWNER, "schema": SCHEMA, "status": "pending", "feature": self.feature,
+                   "operation": plan.get("operation", "install"), "final_status": plan.get("final_status", "active"),
+                   "service": service.unit, "binary": str(service.binary), "db_folder": str(service.db_folder),
+                   "endpoint": asdict(endpoint), "backup": str(folder),
+                   "before_hash": fingerprint(snapshot.config), "target_hash": fingerprint(plan["config"]),
+                   "baseline": baseline, "parameters": plan["parameters"], "managed": plan["managed"],
+                   "seed_sha256": hashes or {}, "created_at": self.clock().isoformat()}
+        if "former_managed" in plan:
+            receipt["former_managed"] = copy.deepcopy(plan["former_managed"])
+        if self.existing() != previous:
+            raise RuntimeError("路由回执已被并发修改，未覆盖新回执或未决 intent，也未提交旧计划。")
+        private_json(self.receipt_path, receipt)
+        self.say("正在原生保存 base config，并等待核心重新启动的可观察证据…")
+        response_unknown = False
+        try:
+            self._save(api, plan["config"], latest.stamp)
+        except NETWORK_ERRORS:
+            response_unknown = True
+            self.say("保存响应未确认；正在只读核验，未重发请求。")
+        observed = self.observe(api, receipt)
+        if observed["kind"] == "confirmed":
+            result = self.complete(receipt, observed)
+            if response_unknown:
+                self.say("虽然保存响应未收到，配置回读和核心重建证据已确认。")
+            return result
+        if observed["kind"] == "stopped":
+            self.rollback(api, receipt)
+        raise RuntimeError("配置保存或核心重建未能确认；保留 pending 回执，不重发、不重启整个面板。核对：" + str(folder))
+
+    def remove(self, settings, args):
+        """撤销仅本功能的当前托管块；后续手工配置和 YouTube 块均保留。"""
+        with self.shared_lock():
+            previous, service, endpoint, api = self.connect(args)
+            if previous and previous["status"] not in ("active", "removed"):
+                return self.resume_pending(api, previous)
+            self.other_pending(service)
+            snapshot, inventory, initial = load_snapshot(api), load_inventory(api), core_status(api)
+            if not initial["running"] or initial["maintenance"]:
+                raise RuntimeError("核心未运行或处于维护模式，尚未撤销任何规则。")
+            if not previous:
+                self.say("未找到本脚本的回国屏蔽回执；未删除可能由管理员创建的规则。")
+                return None
+            ownership_previous = reactivated_receipt(snapshot.config, previous)
+            if ownership_previous["status"] == "removed":
+                managed = removed_dependencies(snapshot.config, previous)
+                plan = {"config": snapshot.config, "managed": managed,
+                        "parameters": dict(previous["parameters"], core_version=initial["core_version"])}
+                return self.refresh_active(previous, plan, endpoint, service, api, snapshot, inventory,
+                                           previous.get("seed_sha256", {}))
+            plan = build_removal_plan(snapshot.config, ownership_previous, initial["core_version"])
+            folder = self.folder()
+            private_json(folder / "base-before.json", snapshot.config)
+            private_json(folder / "receipt-before.json", previous)
+            private_json(folder / "base-candidate.json", plan["config"])
+            private_json(folder / "managed-block.json", plan["managed"])
+            self.binder.official_backup(service, folder)
+            self.say("即将取消当前可证明归属的五条中国目的地屏蔽规则，保留全部外来规则及其顺序。")
+            if plan["managed"]["rule_sets"] or plan["managed"]["dns_servers"]:
+                self.say("仍被其他配置引用的自有规则集或 local DNS 将保留。")
+            self.say("完整候选与原生数据库备份：" + str(folder))
+            return self.submit_plan(api, snapshot, inventory, initial, plan, previous, folder, service, endpoint,
+                                    hashes=previous.get("seed_sha256", {}), prompt="确认取消本脚本的回国流量屏蔽")
+
     def setup(self, settings, args):
         """完成计划、规则数据校验及私有备份后，交互确认是最后一步。"""
         with self.shared_lock():
-            previous = self.existing()
-            service = self.binder.discover_service(getattr(args, "sui_service", None))
-            if previous and (previous.get("service") != service.unit or
-                             previous.get("db_folder") != str(service.db_folder)):
-                raise RuntimeError("现有回执属于另一个 S-UI 服务/数据库，未接管。")
-            endpoint = self.endpoint(args, service, previous)
-            token = self.binder.access_token(args, service)
-            api = self.binder.api_factory(endpoint, token,
-                ca_file=getattr(args, "sui_ca_file", None), insecure=getattr(args, "sui_api_insecure", False))
-            if previous and previous["status"] != "active":
+            previous, service, endpoint, api = self.connect(args)
+            if previous and previous["status"] not in ("active", "removed"):
                 return self.resume_pending(api, previous)
+            self.other_pending(service)
             snapshot, inventory = load_snapshot(api), load_inventory(api)
             initial = core_status(api)
             if not initial["running"] or initial["maintenance"]:
                 raise RuntimeError("核心未运行或处于维护模式；尚未写入配置。")
-            preferences = previous
-            if previous:
+            ownership_previous = reactivated_receipt(snapshot.config, previous)
+            preferences = ownership_previous
+            if ownership_previous and ownership_previous["status"] == "active":
                 # 交互默认值来自当前可证明的块；回执只提供历史所有权，
                 # 不让旧出站tag或旧检测域名覆盖管理员已经修改的实际值。
-                current = live_managed_block(snapshot.config, previous)
+                current = live_managed_block(snapshot.config, ownership_previous)
                 probe = current["rules"][0]
-                preferences = copy.deepcopy(previous)
+                preferences = copy.deepcopy(ownership_previous)
                 values = copy.deepcopy(preferences.get("parameters", {}))
                 if not isinstance(values, dict):
                     raise RuntimeError("active 回执参数格式异常，未生成更新候选。")
@@ -1030,8 +1242,10 @@ class RouteGuard:
                 # 隔离测试 root 路径不能写入生产配置；生产 root=/ 时一致。
                 relative = seed.relative_to(self.paths.root)
                 initial_paths[tag] = "/" + relative.as_posix()
-            plan = build_plan(snapshot.config, tags, outbound, initial["core_version"], previous=previous,
+            plan = build_plan(snapshot.config, tags, outbound, initial["core_version"], previous=ownership_previous,
                               probe_domains=domains, initial_paths=initial_paths)
+            if previous and previous["status"] == "removed" and ownership_previous["status"] == "active":
+                plan["final_status"] = "active"
             private_json(folder / "base-candidate.json", plan["config"])
             private_json(folder / "managed-block.json", plan["managed"])
             # 隔离测试中仅片段的 initial_path 指向测试根，实际候选仍是Linux绝对路径。
@@ -1043,45 +1257,5 @@ class RouteGuard:
             self.show_plan(plan, folder, snapshot.stamp)
             if plan["config"] == snapshot.config:
                 return self.refresh_active(previous, plan, endpoint, service, api, snapshot, inventory, hashes)
-            # 一键菜单仍展示具体可审核的候选文件；环境/参数已授权的读取与
-            # 备份都完成之后才要求 APPLY，不在此前打断成一串确认问题。
-            answer = self.host.ask("确认保存以上路由配置，输入 APPLY（其他输入返回菜单）")
-            if answer != "APPLY":
-                self.say("已保留可审核的私有候选和备份，尚未保存 S-UI 配置。")
-                return None
-            baseline = self.baseline(api)
-            if baseline["core_version"] != initial["core_version"]:
-                raise RuntimeError("核心版本在候选校验后改变，未保存旧版本计划。")
-            latest = load_snapshot(api)
-            # 新面板 CAS 会保护 POST；旧面板只有这一保存前比对，无法消除
-            # 不合作的远程管理员在 GET→POST之间写入的竞态，已明确提示。
-            if latest.config != snapshot.config or latest.stamp != snapshot.stamp or load_inventory(api) != inventory:
-                raise RuntimeError("S-UI 配置或入站/出站已被并发修改，未提交旧计划。")
-            receipt = {"owner": OWNER, "schema": SCHEMA, "status": "pending",
-                       "service": service.unit, "binary": str(service.binary), "db_folder": str(service.db_folder),
-                       "endpoint": asdict(endpoint), "backup": str(folder),
-                       "before_hash": fingerprint(snapshot.config), "target_hash": fingerprint(plan["config"]),
-                       "baseline": baseline, "parameters": plan["parameters"], "managed": plan["managed"],
-                       "seed_sha256": hashes, "created_at": self.clock().isoformat()}
-            # 共享锁约束本脚本的合作进程，不能假定外部程序也持有它。候选
-            # 展示和确认期间若回执被换成另一个未决 intent，必须保留那个
-            # 原操作，不能只复核 API 配置后覆盖回执并提交第二次保存。
-            if self.existing() != previous:
-                raise RuntimeError("路由回执已被并发修改，未覆盖新回执或未决 intent，也未提交旧计划。")
-            private_json(self.receipt_path, receipt)  # durable intent 必须早于 POST。
-            self.say("正在原生保存 base config，并等待核心重新启动的可观察证据…")
-            response_unknown = False
-            try:
-                self._save(api, plan["config"], latest.stamp)
-            except NETWORK_ERRORS:
-                response_unknown = True
-                self.say("保存响应未确认；正在只读核验，未重发请求。")
-            observed = self.observe(api, receipt)
-            if observed["kind"] == "confirmed":
-                result = self.complete(receipt, observed)
-                if response_unknown:
-                    self.say("虽然保存响应未收到，配置回读和核心重建证据已确认。")
-                return result
-            if observed["kind"] == "stopped":
-                self.rollback(api, receipt)
-            raise RuntimeError("配置保存或核心重建未能确认；保留 pending 回执，不重发、不重启整个面板。核对：" + str(folder))
+            return self.submit_plan(api, snapshot, inventory, initial, plan, previous, folder, service, endpoint,
+                                    hashes=hashes)

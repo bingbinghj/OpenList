@@ -561,7 +561,7 @@ class InstallationTests(unittest.TestCase):
         self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(patch.dict(os.environ, {"SUI_API_TOKEN": "route-fixture-token"}))
         self.real_ask = host.ask
-        self.answer = self.stack.enter_context(patch.object(host, "ask", return_value="APPLY"))
+        self.answer = self.stack.enter_context(patch.object(host, "ask", return_value="y"))
         if os.name != "posix":
             # Windows NTFS没有0600语义；其余文件类型/链接/内容检查保留。
             self.stack.enter_context(patch.object(guard.stat, "S_IMODE", return_value=0o600))
@@ -753,7 +753,7 @@ class InstallationTests(unittest.TestCase):
         def answer(prompt, default=""):
             self.api.config["log"]["level"] = "info"
             self.api.stamp += 1
-            return "APPLY"
+            return "y"
         self.answer.side_effect = answer
         with self.assertRaisesRegex(RuntimeError, "并发修改"):
             self.install()
@@ -771,7 +771,7 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(self.api.saves, [])
 
     def test_cancelling_review_keeps_candidate_but_does_not_submit(self):
-        self.answer.return_value = "0"
+        self.answer.return_value = "n"
         self.assertIsNone(self.install())
         self.assertEqual(self.api.saves, [])
         self.assertEqual(len(list(self.paths.backups.glob("*/base-candidate.json"))), 1)
@@ -788,7 +788,7 @@ class InstallationTests(unittest.TestCase):
             {"id": 99, "type": "tun", "tag": "unrelated-tun", "enable": True})
         self.args.sui_inbound_tags = None
         expected = ["vless-v4", "tuic-v6"] + [kind + "-extra" for kind in extra_types]
-        with self.keyboard(["", "APPLY"]) as keyboard:
+        with self.keyboard(["", "y"]) as keyboard:
             result = self.install()
         self.assertEqual(result["parameters"]["inbound_tags"], expected)
         self.assertEqual(result["managed"]["rules"][0]["inbound"], expected)
@@ -806,7 +806,7 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(first["parameters"]["inbound_tags"], ["vless-v4"])
         # 真实写入旧子集回执后重新安装；回车不能继承上次子集而漏掉 TUIC。
         self.args.sui_inbound_tags = None
-        with self.keyboard(["", "APPLY"]):
+        with self.keyboard(["", "y"]):
             repeated = self.install()
         self.assertEqual(repeated["parameters"]["inbound_tags"], ["vless-v4", "tuic-v6"])
         self.assertEqual(guard.private_read(self.manager.receipt_path)["parameters"]["inbound_tags"],
@@ -815,7 +815,7 @@ class InstallationTests(unittest.TestCase):
 
     def test_keyboard_manual_subset_remains_selectable_and_deduplicated(self):
         self.args.sui_inbound_tags = None
-        with self.keyboard([" 2, 2 ", "APPLY"]):
+        with self.keyboard([" 2, 2 ", "y"]):
             result = self.install()
         self.assertEqual(result["parameters"]["inbound_tags"], ["tuic-v6"])
         self.assertEqual(result["managed"]["rules"][0]["inbound"], ["tuic-v6"])
@@ -827,7 +827,7 @@ class InstallationTests(unittest.TestCase):
             with self.subTest(value=value), self.keyboard([value]) as keyboard:
                 with self.assertRaisesRegex(ValueError, "有效的入站序号|超出列表"):
                     self.install()
-                self.assertEqual(keyboard.call_count, 1, "无效选择不能进入 APPLY 确认")
+                self.assertEqual(keyboard.call_count, 1, "无效选择不能进入 y/n 确认")
             self.assertEqual(self.api.saves, [])
             self.assertEqual(self.backups, [])
             self.assertFalse(self.manager.receipt_path.exists())
@@ -837,7 +837,7 @@ class InstallationTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result["parameters"]["inbound_tags"], ["tuic-v6"])
         self.assertEqual(len(self.api.saves), 1)
-        self.assertEqual(self.answer.call_count, 1, "显式 tag 仍需最终 APPLY 确认")
+        self.assertEqual(self.answer.call_count, 1, "显式 tag 仍需最终 y/n 确认")
         self.assertNotIn("选择入站序号", self.answer.call_args.args[0])
 
     def test_nonproxy_disabled_or_unknown_inbound_cannot_be_selected(self):
@@ -897,7 +897,7 @@ class InstallationTests(unittest.TestCase):
             item["http_client"]["detour"] = "current-direct"
         frozen = copy.deepcopy(self.api.config)
         self.args.sui_probe_outbound, self.args.sui_probe_domains = None, None
-        self.answer.side_effect = lambda prompt, default="": default or "APPLY"
+        self.answer.side_effect = lambda prompt, default="": default or "y"
         repeated = self.install()
         self.assertEqual(len(self.api.saves), 1)
         self.assertEqual(self.api.config, frozen)
