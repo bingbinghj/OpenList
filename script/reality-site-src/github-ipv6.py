@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""在真实配置来源中为三个 GitHub 主机名添加有限 IPv6 映射。
+
+这里不安装代理软件、不改 WARP、不改全局 DNS，也不关闭 HTTPS 校验。
+地址是 Danwin 官方发布的 TCP 透传入口与 GitHub 官方资产 IPv6；静态
+地址本身不证明可用。修改前必须完成 API、官方 raw 脚本和 SHA256SUMS
+的正常 TLS 验证，修改后再通过系统 NSS 验证同一链路。
+
+备份只包含这三个域名的有限映射和本功能的取消状态。恢复重新读取
+当前 hosts/Cloud-init 模板，保留其他域名、主机名、注释及管理员编辑；
+绝不把旧的 /etc/hosts 整文件覆盖回去。
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager, nullcontext
+import copy
+from dataclasses import dataclass
+import datetime
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+from urllib.parse import urlsplit
+
+BACKUP_MODULE = globals().get("BACKUP_MODULE")
+FEATURE = "github-ipv6"
+OWNER = "reality-site-setup-github-ipv6"
+SCHEMA = 1
+MAX_FILE = 1024 * 1024
+DOMAINS = ("api.github.com", "github.com", "release-assets.githubusercontent.com")
+MAPPINGS = (
+    ("api.github.com", "2a01:4f8:c010:d56::3"),
+    ("github.com", "2a01:4f8:c010:d56::2"),
+    ("release-assets.githubusercontent.com", "2606:50c0:8000::133"),
+)
+API = "https://api.github.com/repos/alireza0/s-ui/releases/latest"
+RAW = "https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh"
+MARKER = "__REALITY_GITHUB_CURL_RESULT_4ab1893e__"
+PRIVATE_STATUSES = frozenset(("active", "disabled", "pending", "failed"))
+
+
+class GitHubIPv6Error(RuntimeError):
+    """配置身份或连通性未确认；调用方应保留原配置，不猜测成功。"""
+
+
+def _canonical(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _hash(value):
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def _name(value):
+    return value.lower().rstrip(".") if isinstance(value, str) else ""
+
+
+def _rows(text):
+    """仅识别 hosts 的地址和域名字段；不解析或执行模板中的其他内容。"""
+    if not isinstance(text, str) or "\x00" in text:
+        raise GitHubIPv6Error("hosts 来源必须为无 NUL 的 UTF-8 文本。")
+    result = []
+    for line in text.splitlines(keepends=True):
+        body = line.split("#", 1)[0]
+        tokens = list(re.finditer(r"\S+", body))
+        selected = [token for token in tokens[1:] if _name(token.group()) in DOMAINS]
+        if not selected:
+            result.append((line, tokens, ()))
+            continue
+        try:
+            address = str(ipaddress.ip_address(tokens[0].group()))
+        except (IndexError, ValueError) as error:
+            raise GitHubIPv6Error("GitHub 域名所在 hosts 行的 IP 格式错误，未覆盖。") from error
+        result.append((line, tokens, tuple((token, address) for token in selected)))
+    return result
+
+
+def projection(text):
+    """保存每行的有限地址/域名关系及顺序，不保存可回放的任意路径。"""
+    entries = []
+    for _, _, selected in _rows(text):
+        if selected:
+            entries.append({"address": selected[0][1],
+                            "hosts": [_name(token.group()) for token, _ in selected]})
+    return entries
+
+
+def validate_entries(entries):
+    if not isinstance(entries, list) or len(entries) > 128:
+        raise GitHubIPv6Error("GitHub 映射备份结构或数量无效。")
+    for row in entries:
+        if not isinstance(row, dict) or set(row) != {"address", "hosts"}:
+            raise GitHubIPv6Error("GitHub 映射只允许 address/hosts 字段。")
+        try:
+            address = str(ipaddress.ip_address(row["address"]))
+        except (ValueError, TypeError) as error:
+            raise GitHubIPv6Error("备份地址不是有效 IP。") from error
+        if address != row["address"] or (not isinstance(row["hosts"], list) or
+                not 1 <= len(row["hosts"]) <= 16 or
+                any(name not in DOMAINS for name in row["hosts"])):
+            raise GitHubIPv6Error("备份只允许三个明确 GitHub 主机名及规范 IP。")
+    return copy.deepcopy(entries)
+
+
+def enabled_entries():
+    return [{"address": address, "hosts": [name]} for name, address in MAPPINGS]
+
+
+def patch_projection(text, entries):
+    """从当前文件移走三个受管域名，再追加有限候选，其他别名原位保留。
+
+    同一行若包含主机名或其他别名，只移除目标域名的 token；若一行仅
+    包含目标域名则保留它的注释。取消和恢复不需要原文件仍保持相同
+    格式，也不会把管理员后来添加的普通域名删除。
+    """
+    entries = validate_entries(entries)
+    if projection(text) == entries:
+        return text
+    output = []
+    for line, tokens, selected in _rows(text):
+        if not selected:
+            output.append(line)
+            continue
+        indices = {token.start() for token, _ in selected}
+        other_hosts = [token for token in tokens[1:] if token.start() not in indices]
+        if not other_hosts:
+            comment_at = line.find("#")
+            if comment_at >= 0:
+                output.append(line[:len(line) - len(line.lstrip())] + line[comment_at:])
+            continue
+        # 删除每个目标 token 以及紧随它的空白；倒序编辑不移动前方索引。
+        edits = []
+        body_end = line.find("#")
+        if body_end < 0:
+            body_end = len(line.rstrip("\r\n"))
+        for token, _ in selected:
+            end = token.end()
+            while end < body_end and line[end] in " \t":
+                end += 1
+            start = token.start()
+            if end == token.end() and start > 0 and line[start - 1] in " \t":
+                start -= 1
+            edits.append((start, end))
+        for start, end in sorted(edits, reverse=True):
+            line = line[:start] + line[end:]
+        output.append(line)
+    base = "".join(output)
+    if entries and base and not base.endswith(("\n", "\r")):
+        base += "\n"
+    base += "".join(row["address"] + " " + " ".join(row["hosts"]) + "\n" for row in entries)
+    if projection(base) != entries:
+        raise GitHubIPv6Error("有限 hosts 候选的域名关系未读回一致。")
+    return base
+
+
+def read_source(path, *, optional=False, private=False):
+    """不跟随链接，有限读取；身份含 inode、原始字节 SHA 和权限，供 CAS。"""
+    path = Path(path)
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise GitHubIPv6Error("GitHub 配置来源的父目录包含符号链接。")
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return None, {"absent": True}
+        raise GitHubIPv6Error("GitHub 配置来源不存在：" + str(path))
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_uid != 0 or
+            before.st_size > MAX_FILE or (os.name != "nt" and
+            (stat.S_IMODE(before.st_mode) & 0o022 or
+             (private and stat.S_IMODE(before.st_mode) != 0o600)))):
+        raise GitHubIPv6Error("GitHub 配置来源须为 root 管理的受限普通文件。")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise GitHubIPv6Error("GitHub 来源在打开期间改变。")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(MAX_FILE + 1)
+        after = path.lstat()
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_size,
+                                  value.st_mtime_ns, value.st_ctime_ns,
+                                  value.st_uid, value.st_gid, stat.S_IMODE(value.st_mode))
+        if len(raw) > MAX_FILE or identity(before) != identity(after):
+            raise GitHubIPv6Error("GitHub 来源在读取期间改变。")
+    finally:
+        os.close(descriptor)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise GitHubIPv6Error("GitHub 配置来源不是 UTF-8。") from error
+    return text, {"device": before.st_dev, "inode": before.st_ino,
+                  "bytes": len(raw), "mtime_ns": before.st_mtime_ns,
+                  "ctime_ns": before.st_ctime_ns, "uid": before.st_uid,
+                  "gid": before.st_gid, "mode": stat.S_IMODE(before.st_mode),
+                  "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _cloud_option(text):
+    """Cloud-init 的根级标量按配置文件顺序合并；复杂表达式明确拒绝。"""
+    if re.search(r"^<<:", text, re.M):
+        raise GitHubIPv6Error("Cloud-init 根级 YAML 合并会隐藏 hosts 来源，未猜测。")
+    pattern = r"""^(?:manage_etc_hosts|'manage_etc_hosts'|"manage_etc_hosts")[ \t]*:[ \t]*([^#\r\n]*)(?:#.*)?$"""
+    matches = re.findall(pattern, text, re.M)
+    if len(matches) > 1:
+        raise GitHubIPv6Error("Cloud-init 的 manage_etc_hosts 根键重复。")
+    if not matches:
+        # YAML 流式根、嵌套或其他不支持表达不能被当作“没有来源”。
+        uncommented = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        if re.search(r"""(?:manage_etc_hosts|'manage_etc_hosts'|"manage_etc_hosts")[ \t]*:""", uncommented):
+            raise GitHubIPv6Error("Cloud-init hosts 键不在明确的根级标量格式，未猜测。")
+        return None
+    value = matches[0].strip().lower()
+    if value in ("'localhost'", '"localhost"'):
+        return "localhost"
+    if value in ("false", "no", "off", "0"):
+        return False
+    if value in ("true", "yes", "on", "1"):
+        return True
+    if value == "localhost":
+        return "localhost"
+    raise GitHubIPv6Error("Cloud-init hosts 来源不是受支持的明确标量，未猜测。")
+
+
+def validate_receipt_state(value, roles):
+    if not isinstance(value, dict) or set(value) != {"enabled", "before"} or type(value["enabled"]) is not bool:
+        raise GitHubIPv6Error("GitHub 取消状态结构不兼容。")
+    if value["enabled"]:
+        if not isinstance(value["before"], dict) or set(value["before"]) != set(roles):
+            raise GitHubIPv6Error("GitHub 取消状态的来源集合不一致。")
+        before = {role: validate_entries(entries) for role, entries in value["before"].items()}
+    elif value["before"] is None:
+        before = None
+    else:
+        raise GitHubIPv6Error("关闭状态不得带入旧取消目标。")
+    return {"enabled": value["enabled"], "before": before}
+
+
+def canonical_enabled(payload):
+    return payload["state"]["enabled"] and all(
+        rows == enabled_entries() for rows in payload["mappings"].values())
+
+
+@dataclass
+class Plan:
+    before: dict
+    candidate: dict
+    sources: dict
+    identity: dict
+    receipt_before: dict | None
+
+    def fingerprint(self):
+        return _hash({"before": self.before, "candidate": self.candidate,
+                      "identity": self.identity, "receipt_before": self.receipt_before})
+
+
+class GitHubIPv6Manager:
+    def __init__(self, deployment, host, *, backup_store=None):
+        self.deployment, self.host = deployment, host
+        self.paths, self.run = deployment.paths, deployment.run
+        self.store = backup_store
+        self.receipt = self.paths.at("/var/lib/reality-site/github-ipv6.json")
+        self.lock_path = self.paths.at("/run/lock/reality-site-github-ipv6.lock")
+
+    def say(self, value):
+        self.host.say(value)
+
+    @contextmanager
+    def lock(self):
+        if self.host.fcntl is None:
+            raise GitHubIPv6Error("正式 GitHub 配置需要 Linux flock。")
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        for parent in self.lock_path.parents:
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                raise GitHubIPv6Error("GitHub 锁路径经过链接或非目录。")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(self.lock_path, flags, 0o600)
+        try:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                    info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600):
+                raise GitHubIPv6Error("GitHub 锁须为 root 的 0600 普通单链接文件。")
+            self.host.fcntl.flock(descriptor, self.host.fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def bindings(self):
+        """Cloud-init 重生成 hosts 时同时修改模板，避免只改生成结果。
+
+        默认 Debian 模板属于明确白名单。若用户改用了复杂 Cloud-init
+        模板选择或不支持的发行版，不把任意配置路径当作写入目标。
+        """
+        hosts = self.paths.at("/etc/hosts")
+        text, identity = read_source(hosts)
+        sources = {"hosts": (hosts, text, identity)}
+        evidence = {}
+        machine, machine_info = read_source(self.paths.at("/etc/machine-id"))
+        machine_value = machine.strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", machine_value) or machine_value == "0" * 32:
+            raise GitHubIPv6Error("本机 machine-id 缺失或无效，无法绑定有限备份。")
+        evidence["machine"] = hashlib.sha256(machine_value.encode("ascii")).hexdigest()
+        evidence["machine_source"] = machine_info
+        cloud = self.paths.at("/etc/cloud")
+        paths = [cloud / "cloud.cfg"]
+        folder = cloud / "cloud.cfg.d"
+        if folder.is_symlink():
+            raise GitHubIPv6Error("Cloud-init 配置目录经过符号链接。")
+        if folder.exists():
+            paths += sorted(folder.glob("*.cfg"))
+        value = False
+        known_cloud_source = False
+        distros = []
+        custom_template = False
+        for path in paths:
+            content, info = read_source(path, optional=True)
+            evidence[str(path)] = info
+            if content is not None:
+                known_cloud_source = True
+                result = _cloud_option(content)
+                if result is not None:
+                    value = result
+                if re.search(r"^\s*hosts_template:\s*\S", content, re.M):
+                    custom_template = True
+                distros += re.findall(r"^\s+distro:[ \t]*([^#\r\n]+)", content, re.M)
+        # 保存来源集合，后续 CAS 还会比较新增或删除的 Cloud-init 配置。
+        evidence["cloud_paths"] = [str(path) for path in paths]
+        evidence["manage_etc_hosts"] = value
+        if value is True and custom_template:
+            raise GitHubIPv6Error("检测到自定义 hosts_template，未向默认模板写入。")
+        if value is True and any(part.strip().strip("'\"") != "debian" for part in distros):
+            raise GitHubIPv6Error("Cloud-init distro 与 Debian 模板不一致，未猜测。")
+        nss = self.paths.at("/etc/nsswitch.conf")
+        nss_text, nss_info = read_source(nss)
+        lines = re.findall(r"^\s*hosts:\s*([^#\r\n]+)", nss_text, re.M)
+        if len(lines) != 1:
+            raise GitHubIPv6Error("NSS hosts 查询顺序不明确，未修改。")
+        first = lines[0].split()[0] if lines[0].split() else ""
+        if first != "files":
+            raise GitHubIPv6Error("NSS hosts 首个来源不是 files，有限 hosts 映射无法保证生效。")
+        evidence["nss"] = nss_info
+        if value is True:
+            release, release_info = read_source(self.paths.at("/etc/os-release"))
+            if not re.search(r'^ID=(?:"debian"|debian)\s*$', release, re.M):
+                raise GitHubIPv6Error("当前 Cloud-init hosts 模板只支持明确的 Debian 来源。")
+            evidence["os_release"] = release_info
+            template = cloud / "templates" / "hosts.debian.tmpl"
+            template_text, template_info = read_source(template)
+            sources["cloud-template"] = (template, template_text, template_info)
+        elif "cloud-init" in text.lower() and value is False and not known_cloud_source:
+            raise GitHubIPv6Error("hosts 标明由 Cloud-init 生成，但缺少实际来源配置。")
+        return sources, evidence
+
+    def current_receipt(self, roles):
+        text, identity = read_source(self.receipt, optional=True, private=True)
+        if text is None:
+            return None, identity
+        try:
+            value = json.loads(text)
+        except ValueError as error:
+            raise GitHubIPv6Error("GitHub 私有回执不是 JSON。") from error
+        if (not isinstance(value, dict) or value.get("owner") != OWNER or value.get("schema") != SCHEMA or
+                value.get("status") not in PRIVATE_STATUSES or set(value) !=
+                {"owner", "schema", "status", "state", "created_at", "machine"}):
+            raise GitHubIPv6Error("GitHub 回执归属、结构或状态异常，未覆盖。")
+        machine = read_source(self.paths.at("/etc/machine-id"))[0].strip()
+        if value["machine"] != hashlib.sha256(machine.encode("ascii")).hexdigest():
+            raise GitHubIPv6Error("GitHub 回执属于不同的 machine-id，未应用旧取消目标。")
+        value["state"] = validate_receipt_state(value["state"], roles)
+        if value["status"] == "pending":
+            raise GitHubIPv6Error("GitHub 上次操作仍未决；需先手动核对私有回执和来源，暂不自动重发或恢复。")
+        return value, identity
+
+    def capture(self):
+        sources, evidence = self.bindings()
+        roles = tuple(sources)
+        receipt, receipt_identity = self.current_receipt(roles)
+        state = receipt["state"] if receipt else {"enabled": False, "before": None}
+        payload = {"owner": OWNER, "schema": SCHEMA, "kind": "github-hosts",
+                   "machine": evidence["machine"], "roles": list(roles),
+                   "mappings": {role: projection(value[1]) for role, value in sources.items()},
+                   "state": copy.deepcopy(state)}
+        identity = {"sources": {role: value[2] for role, value in sources.items()},
+                    "binding": evidence, "receipt": receipt_identity}
+        return payload, sources, identity, receipt
+
+    def validate_payload(self, payload):
+        if (not isinstance(payload, dict) or set(payload) !=
+                {"owner", "schema", "kind", "machine", "roles", "mappings", "state"} or
+                payload["owner"] != OWNER or payload["schema"] != SCHEMA or payload["kind"] != "github-hosts" or
+                payload["roles"] not in (["hosts"], ["hosts", "cloud-template"]) or
+                not isinstance(payload.get("machine"), str) or
+                not re.fullmatch(r"[0-9a-f]{64}", payload["machine"]) or
+                not isinstance(payload["mappings"], dict) or
+                set(payload["mappings"]) != set(payload["roles"])):
+            raise GitHubIPv6Error("GitHub 有限备份的来源或字段不兼容。")
+        result = copy.deepcopy(payload)
+        result["mappings"] = {role: validate_entries(rows) for role, rows in payload["mappings"].items()}
+        result["state"] = validate_receipt_state(payload["state"], payload["roles"])
+        # 管理员可能改过已开启实例的映射。历史须能恢复这个真实局部
+        # 状态；它仍不能扩大域名白名单，也不会被称为连通性已经验证。
+        return result
+
+    def prepare(self, *, enable=None, restore=None):
+        before, sources, identity, receipt = self.capture()
+        if restore is not None:
+            candidate = self.validate_payload(restore)
+            if candidate["machine"] != before["machine"]:
+                raise GitHubIPv6Error("GitHub 备份的 machine-id 与当前 VPS 不同，未回放。")
+            if candidate["roles"] != before["roles"]:
+                raise GitHubIPv6Error("hosts 实际来源集合已改变，未恢复到另一配置后端。")
+        elif enable is True:
+            candidate = copy.deepcopy(before)
+            candidate["mappings"] = {role: enabled_entries() for role in before["roles"]}
+            current_is_owned = (before["state"]["enabled"] and
+                all(rows == enabled_entries() for rows in before["mappings"].values()))
+            candidate["state"] = (copy.deepcopy(before["state"]) if current_is_owned else
+                {"enabled": True, "before": copy.deepcopy(before["mappings"])})
+        elif enable is False:
+            candidate = copy.deepcopy(before)
+            if before["state"]["enabled"]:
+                if any(rows != enabled_entries() for rows in before["mappings"].values()):
+                    raise GitHubIPv6Error("受管 GitHub 映射已被修改，取消不会覆盖管理员的新映射。")
+                candidate["mappings"] = copy.deepcopy(before["state"]["before"])
+                candidate["state"] = {"enabled": False, "before": None}
+        else:
+            raise GitHubIPv6Error("需要明确开启、取消或受控恢复。")
+        self.validate_payload(candidate)
+        return Plan(before, candidate, sources, identity, receipt)
+
+    def assert_current(self, plan):
+        current = self.capture()
+        if (current[0] != plan.before or current[2] != plan.identity or current[3] != plan.receipt_before):
+            raise GitHubIPv6Error("确认期间 hosts 实际来源或回执已经改变，未覆盖新配置。")
+
+    def curl(self, url, *, direct=True, redirects=0):
+        """只请求代码内固定官方 URL；代理、curlrc 和 HTTPS 降级均禁用。"""
+        args = ["curl", "-q", "-6", "--noproxy", "*", "--proxy", "", "--fail",
+                "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "25",
+                "--max-filesize", str(MAX_FILE), "--proto", "=https", "--proto-redir", "=https",
+                "--max-redirs", str(redirects), "--cacert",
+                str(self.paths.at("/etc/ssl/certs/ca-certificates.crt"))]
+        if redirects:
+            args.append("--location")
+        if direct:
+            for name, address in MAPPINGS:
+                args += ["--resolve", name + ":443:[" + address + "]"]
+        args += ["--write-out", "\n" + MARKER +
+                 "%{http_code}\t%{url_effective}\t%{remote_ip}\t%{num_redirects}\t%{ssl_verify_result}", url]
+        result = self.run(args, check=False, quiet=True, timeout=30)
+        if result.returncode != 0:
+            # 不把 stdout/stderr 写入回执；其中可能有临时资产签名 URL。
+            raise GitHubIPv6Error("官方 GitHub IPv6 HTTPS 验证失败（curl 状态 " +
+                                  str(result.returncode) + "），原配置保持。")
+        output = result.stdout
+        if not isinstance(output, str) or len(output.encode("utf-8")) > MAX_FILE + 8192:
+            raise GitHubIPv6Error("GitHub 验证输出缺失或超出有限预算。")
+        body, separator, trailer = output.rpartition("\n" + MARKER)
+        fields = trailer.split("\t")
+        if not separator or len(fields) != 5:
+            raise GitHubIPv6Error("GitHub TLS 验证没有完整的 HTTP 回执。")
+        code, effective, remote, count, ssl = fields
+        try:
+            remote_ip = ipaddress.ip_address(remote)
+            redirect_count = int(count)
+        except ValueError as error:
+            raise GitHubIPv6Error("GitHub TLS 回执中的 IPv6 或重定向计数无效。") from error
+        effective_url = urlsplit(effective)
+        if (code != "200" or ssl != "0" or remote_ip.version != 6 or effective_url.scheme != "https" or
+                effective_url.username or effective_url.password or
+                effective_url.port not in (None, 443) or
+                effective_url.hostname not in (*DOMAINS, "raw.githubusercontent.com") or
+                redirect_count < 0 or redirect_count > redirects):
+            raise GitHubIPv6Error("GitHub HTTPS 未到达允许的官方主机或未返回 HTTP 200。")
+        return body, {"http": 200, "host": effective_url.hostname, "ipv6": str(remote_ip),
+                      "redirects": redirect_count}
+
+    def health(self, *, direct=True):
+        metadata, api = self.curl(API, direct=direct)
+        if api["host"] != "api.github.com":
+            raise GitHubIPv6Error("GitHub API 未返回官方 API 主机。")
+        try:
+            release = json.loads(metadata)
+        except ValueError as error:
+            raise GitHubIPv6Error("官方 S-UI API 未返回发布 JSON，不能把限流提示当版本。") from error
+        tag = release.get("tag_name") if isinstance(release, dict) else None
+        if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9][A-Za-z0-9._-]{0,79}", tag):
+            raise GitHubIPv6Error("S-UI 发布 tag 无效。")
+        expected = "https://github.com/alireza0/s-ui/releases/download/" + tag + "/SHA256SUMS"
+        assets = release.get("assets")
+        if (not isinstance(assets, list) or len(assets) > 128 or
+                not any(isinstance(row, dict) and row.get("name") == "SHA256SUMS" and
+                        row.get("browser_download_url") == expected for row in assets)):
+            raise GitHubIPv6Error("官方发布未包含明确的 SHA256SUMS，未请求未知下载地址。")
+        checksums, download = self.curl(expected, direct=direct, redirects=3)
+        if download["host"] != "release-assets.githubusercontent.com":
+            raise GitHubIPv6Error("S-UI 下载未完成 github.com 到官方资产主机的验证。")
+        if not re.search(r"(?m)^[0-9a-fA-F]{64}\s+\*?s-ui-linux-amd64\.tar\.gz\s*$", checksums):
+            raise GitHubIPv6Error("SHA256SUMS 缺少正式 Linux amd64 包条目。")
+        script, raw = self.curl(RAW, direct=direct)
+        if raw["host"] != "raw.githubusercontent.com" or "github.com/alireza0/s-ui/releases/download" not in script:
+            raise GitHubIPv6Error("官方 raw 安装脚本未通过原生 IPv6 验证。")
+        return {"tls_verified": True, "release_tag": tag, "api": api,
+                "download": download, "raw": raw, "source_resolution": not direct}
+
+    def write_source(self, path, text, identity):
+        """准备原子候选后再次 CAS，保留原文件权限和 owner，不改变目录权限。"""
+        if read_source(path)[1] != identity:
+            raise GitHubIPv6Error("GitHub 来源在写入前被修改，未覆盖。")
+        descriptor, temporary = tempfile.mkstemp(prefix=".reality-github-", dir=Path(path).parent)
+        temporary = Path(temporary)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(descriptor, identity["mode"])
+            if hasattr(os, "fchown"):
+                os.fchown(descriptor, identity["uid"], identity["gid"])
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(text.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if read_source(path)[1] != identity:
+                raise GitHubIPv6Error("GitHub 来源在提交期间改变，未覆盖。")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        actual_text, actual_identity = read_source(path)
+        if (actual_text != text or actual_identity["mode"] != identity["mode"] or
+                actual_identity["uid"] != identity["uid"] or actual_identity["gid"] != identity["gid"]):
+            raise GitHubIPv6Error("GitHub 来源在提交后改变，未把外部版本认作本轮候选。")
+        return actual_text, actual_identity
+
+    def save_receipt(self, state, status, *, expected):
+        value = {"owner": OWNER, "schema": SCHEMA, "status": status,
+                 "state": copy.deepcopy(state),
+                 "machine": hashlib.sha256(
+                     read_source(self.paths.at("/etc/machine-id"))[0].strip().encode("ascii")).hexdigest(),
+                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        # 不能借 manager 的通用 write 覆盖确认期间出现的另一份回执。
+        # 新文件和旧文件都以原子替换写入，并在替换前再次核对身份。
+        self.receipt.parent.mkdir(parents=True, exist_ok=True)
+        if read_source(self.receipt, optional=True, private=True)[1] != expected:
+            raise GitHubIPv6Error("GitHub 私有回执在写入前改变，未覆盖。")
+        descriptor, temporary = tempfile.mkstemp(prefix=".reality-github-state-", dir=self.receipt.parent)
+        temporary = Path(temporary)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(descriptor, 0o600)
+            else:
+                temporary.chmod(0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(_canonical(value))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if read_source(self.receipt, optional=True, private=True)[1] != expected:
+                raise GitHubIPv6Error("GitHub 私有回执在提交期间改变，未覆盖。")
+            os.replace(temporary, self.receipt)
+        finally:
+            temporary.unlink(missing_ok=True)
+        actual_text, actual_identity = read_source(self.receipt, private=True)
+        if actual_text != _canonical(value).decode("utf-8"):
+            raise GitHubIPv6Error("GitHub 回执提交后改变，未把外部版本认作本轮候选。")
+        return actual_identity
+
+    def assert_batch(self, plan, written):
+        """每个文件提交前复核来源集合和已写入成员，防止批次中迁移。"""
+        current_sources, binding = self.bindings()
+        if binding != plan.identity["binding"] or list(current_sources) != plan.before["roles"]:
+            raise GitHubIPv6Error("GitHub 批次期间的实际配置来源已经迁移。")
+        for role, (_, text, identity) in current_sources.items():
+            if role in written:
+                if (text, identity) != written[role]:
+                    raise GitHubIPv6Error("已提交的 GitHub 来源被并发修改，停止后续写入。")
+            elif identity != plan.sources[role][2]:
+                raise GitHubIPv6Error("尚未提交的 GitHub 来源被并发修改，停止写入。")
+        return current_sources
+
+    def verify(self, plan, *, health=True):
+        sources, binding = self.bindings()
+        if binding != plan.identity["binding"] or list(sources) != plan.candidate["roles"]:
+            raise GitHubIPv6Error("GitHub 验证期间实际配置来源已经迁移。")
+        for role, (_, text, _) in sources.items():
+            if projection(text) != plan.candidate["mappings"][role]:
+                raise GitHubIPv6Error("GitHub 映射未从实际配置来源读回一致。")
+        receipt, _ = self.current_receipt(plan.candidate["roles"])
+        if receipt is None or receipt["state"] != plan.candidate["state"]:
+            raise GitHubIPv6Error("GitHub 取消状态未读回一致。")
+        result = self.health(direct=False) if health and canonical_enabled(plan.candidate) else {
+            "mappings_verified": True}
+        # HTTPS 验证可能持续几十秒，不能把验证开始时的来源快照当作
+        # 最终状态。重新读取有限映射、来源集合及取消状态再报告成功。
+        final_sources, final_binding = self.bindings()
+        final_receipt, _ = self.current_receipt(plan.candidate["roles"])
+        if (final_binding != plan.identity["binding"] or
+                list(final_sources) != plan.candidate["roles"] or
+                any(projection(text) != plan.candidate["mappings"][role]
+                    for role, (_, text, _) in final_sources.items()) or
+                final_receipt is None or final_receipt["state"] != plan.candidate["state"]):
+            raise GitHubIPv6Error("HTTPS 验证期间 GitHub 来源或取消状态改变，未报告成功。")
+        return result
+
+    def apply(self, plan, *, approved=False, operation="enable"):
+        if approved is not True:
+            return {"status": "cancelled", "unchanged": True}
+        self.assert_current(plan)
+        if plan.before == plan.candidate:
+            return {"status": "unchanged", "unchanged": True}
+        if canonical_enabled(plan.candidate):
+            self.health(direct=True)
+        self.assert_current(plan)
+        history = None
+        if self.store is not None:
+            history = self.store.create(FEATURE, plan.before,
+                summary=("有限 GitHub hosts 映射；其他主机名/DNS 保留。",), operation=operation)
+        scope_context = self.store.native_operation(history) if history else nullcontext()
+        written = {}
+        receipt_identity = plan.identity["receipt"]
+        receipt_written = False
+        with scope_context as scope:
+            try:
+                self.assert_batch(plan, written)
+                receipt_identity = self.save_receipt(plan.candidate["state"], "pending",
+                                                     expected=receipt_identity)
+                receipt_written = True
+                # 模板先写，runtime hosts 后写。逐个 CAS；已经提交的文件
+                # 不参与后续的旧身份复核，尚未提交的文件始终重新检查。
+                for role in reversed(plan.candidate["roles"]):
+                    self.assert_batch(plan, written)
+                    path, text, identity = plan.sources[role]
+                    candidate_text = patch_projection(text, plan.candidate["mappings"][role])
+                    if candidate_text != text:
+                        written[role] = self.write_source(path, candidate_text, identity)
+                receipt_identity = self.save_receipt(plan.candidate["state"],
+                    "active" if plan.candidate["state"]["enabled"] else "disabled",
+                    expected=receipt_identity)
+                result = self.verify(plan)
+            except BaseException as error:
+                # 失败只回撤本轮仍与写入候选完全一致的文件。若管理员在
+                # 此期间改了任何受影响文件，不覆盖，保留未决状态和备份。
+                try:
+                    current_sources, binding = self.bindings()
+                    if binding != plan.identity["binding"]:
+                        raise GitHubIPv6Error("失败期间配置来源迁移。")
+                    for role in written:
+                        if current_sources[role][1:] != written[role]:
+                            raise GitHubIPv6Error("失败期间管理员编辑了 GitHub 来源。")
+                    for role in written:
+                        path, text, identity = current_sources[role]
+                        reverted = patch_projection(text, plan.before["mappings"][role])
+                        self.write_source(path, reverted, identity)
+                    if receipt_written:
+                        receipt_identity = self.save_receipt(plan.before["state"],
+                            "active" if plan.before["state"]["enabled"] else "disabled",
+                            expected=receipt_identity)
+                    if self.capture()[0] != plan.before:
+                        raise GitHubIPv6Error("GitHub 局部回撤未读回一致。")
+                except BaseException as rollback_error:
+                    if history:
+                        self.store.finish(scope.record, status="recovery_pending",
+                            result={"verified": False, "error_type": type(error).__name__})
+                    if receipt_written:
+                        try:
+                            self.save_receipt(plan.candidate["state"], "pending", expected=receipt_identity)
+                        except GitHubIPv6Error:
+                            # 管理员已编辑的回执同样不能覆盖；历史中的
+                            # recovery_pending 仍保护当前 before 和原材料。
+                            pass
+                    raise GitHubIPv6Error("GitHub 失败回撤尚未确认；保留备份，未覆盖新来源。") from rollback_error
+                if history:
+                    self.store.finish(scope.record, status="failed", result={"rolled_back": True})
+                raise
+            if history:
+                self.store.finish(scope.record, status="complete",
+                    result={"mappings_verified": True, "tls_verified": bool(result.get("tls_verified"))})
+        return {"status": "active" if plan.candidate["state"]["enabled"] else "disabled",
+                "verified": True, "changes": result}
+
+    def setup(self, args=None, *, enable):
+        with self.lock():
+            plan = self.prepare(enable=enable)
+            self.say("实际 GitHub hosts 来源：" + ", ".join(plan.before["roles"]))
+            if plan.before == plan.candidate:
+                if enable:
+                    self.health(direct=False)
+                self.say("当前映射与本次目标一致；未修改配置，未创建备份。")
+                return {"status": "unchanged", "unchanged": True}
+            if enable:
+                self.health(direct=True)
+            self.say("仅处理 api.github.com、github.com、release-assets.githubusercontent.com；保留 HTTPS 校验。")
+            if not self.host.confirm_yes_no("确认" + ("解决 GitHub IPv6 连通" if enable else "取消本功能的 GitHub IPv6 映射")):
+                self.say("已取消；未修改 hosts、模板或普通 DNS，未创建操作备份。")
+                return {"status": "cancelled", "unchanged": True}
+            return self.apply(plan, approved=True, operation="enable" if enable else "disable")
+
+
+def register_handlers(registry, deployment, host, args=None):
+    """受控恢复只采用有限映射；来源迁移和确认期间变更均停止。"""
+    if BACKUP_MODULE is None:
+        raise GitHubIPv6Error("GitHub 恢复缺少备份协议模块。")
+    manager = GitHubIPv6Manager(deployment, host)
+    applied = {}
+
+    def prepare(payload):
+        current = manager.prepare(restore=payload)
+        if canonical_enabled(current.candidate) and current.before != current.candidate:
+            manager.health(direct=True)
+        return BACKUP_MODULE.RestorePlan(current.before, current.candidate,
+            ("仅恢复三个 GitHub 主机名映射与本功能取消状态。",
+             "其他 hosts 别名、主机名、DNS、WARP 和用户数据保留。"), current.identity)
+
+    def apply(plan):
+        current = manager.prepare(restore=plan.candidate)
+        fresh = BACKUP_MODULE.RestorePlan(current.before, current.candidate, plan.summary, current.identity)
+        if fresh.fingerprint() != plan.fingerprint():
+            raise GitHubIPv6Error("GitHub 恢复前的来源或回执已改变。")
+        result = manager.apply(current, approved=True, operation="restore")
+        applied.update(plan_hash=plan.fingerprint(), current=current)
+        return result
+
+    def verify(plan, result):
+        if (not isinstance(result, dict) or result.get("verified") is not True or
+                applied.get("plan_hash") != plan.fingerprint()):
+            return False
+        manager.verify(applied["current"], health=False)
+        return True
+
+    registry.register(FEATURE, BACKUP_MODULE.RestoreHandler(prepare, apply, verify, manager.lock))

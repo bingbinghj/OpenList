@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 精简 OpenList / acme.sh / Nginx / S-UI 中国与 YouTube 路由、自然月账单 / Debian 内核及基础设置；MIT 许可证。
+# 精简 OpenList / acme.sh / Nginx / S-UI 路由及账单 / DNS 与 GitHub IPv6 / 内核、调优及功能恢复；MIT 许可证。
 # Python 引擎维护在 manager.py 中，generate.py 将其完整嵌入此启动模板。
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -Eeuo pipefail
@@ -9,7 +9,7 @@ if [[ "${1:-}" == --version ]]; then
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     if ! command -v python3 >/dev/null; then
-        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。无参数进入持续菜单，输入 0 退出。动作：site/acme/nginx/status/ports/sui-route/sui-route-remove/sui-youtube/sui-youtube-remove/sui-panel-off/sui-panel-on/sui-socks；系统设置：hostname（可用 --hostname）/timezone-shanghai；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup；双栈测绘与调优：network-tune（需 Win11 配套程序）。确认仅 y/n，回车 n；多选列表回车全选当前列表。'
+        printf '%s\n' '支持 systemd Debian/Ubuntu；以 root 执行。无参数进入 23 项持续菜单，输入 0 退出。动作：site/acme/nginx/status/ports/sui-route/sui-route-remove/sui-youtube/sui-youtube-remove/sui-panel-off/sui-panel-on；DNS：dns-unlock/dns-normal；GitHub IPv6：github-ipv6-enable/github-ipv6-disable；功能恢复：backup-restore；系统设置：hostname（可用 --hostname）/timezone-shanghai；自然月：sui-monthly-menu/setup/status/stop/acknowledge（各项使用 sui-monthly- 前缀）；Debian 内核：kernel-check/kernel-upgrade/kernel-cleanup；双栈测绘与调优：network-tune（需 Win11 配套程序）。确认仅 y/n，回车 n；多选列表回车全选当前列表。'
         exit 0
     fi
 else

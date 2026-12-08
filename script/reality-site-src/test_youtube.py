@@ -205,6 +205,63 @@ class RouteOwnershipTests(unittest.TestCase):
         cancelled = youtube.build_removal_plan(live, receipt(plan, feature="youtube"), "1.14.7")
         self.assertEqual(cancelled["config"]["route"]["rules"][-1], manual)
 
+    def test_select_youtube_keeps_live_music_shared_and_sniff_in_place(self):
+        first = yt_plan()
+        live = copy.deepcopy(first["config"])
+        start = first["managed"]["rule_start"]
+        live["route"]["rules"][start]["timeout"] = "700ms"
+        live["route"]["rules"][start + 1]["outbound"] = "manual-music-direct"
+        live["route"]["rules"][start + 2]["outbound"] = "manual-shared-direct"
+        live["route"]["rules"].append({"domain": ["admin.example.com"], "action": "route", "outbound": "admin-exit"})
+        live["log"]["level"] = "debug"
+        frozen = copy.deepcopy(live)
+        updated = youtube.build_app_update_plan(live, receipt(first, feature="youtube"),
+                                                "youtube", "new-macau", "1.14.8")
+        expected = copy.deepcopy(frozen)
+        expected["route"]["rules"][start + 3]["outbound"] = "new-macau"
+        self.assertEqual(live, frozen, "局部计划不得原地修改当前配置")
+        self.assertEqual(updated["config"], expected)
+        self.assertEqual(updated["parameters"]["direct_outbound"], "manual-music-direct")
+        self.assertEqual(media_outbound(updated, "music.youtube.com"), "manual-music-direct")
+        self.assertEqual(media_outbound(updated, "rr1.googlevideo.com"), "manual-shared-direct")
+        self.assertEqual(media_outbound(updated, "www.youtube.com"), "new-macau")
+
+    def test_select_music_keeps_live_youtube_and_updates_shared_media_with_music(self):
+        first = yt_plan()
+        live = copy.deepcopy(first["config"])
+        start = first["managed"]["rule_start"]
+        live["route"]["rules"][start + 3]["outbound"] = "admin-youtube-exit"
+        frozen = copy.deepcopy(live)
+        updated = youtube.build_app_update_plan(live, receipt(first, feature="youtube"),
+                                                "music", "new-music-direct", "1.14.7")
+        expected = copy.deepcopy(frozen)
+        for index in (1, 2):
+            expected["route"]["rules"][start + index]["outbound"] = "new-music-direct"
+        self.assertEqual(updated["config"], expected)
+        self.assertEqual(updated["parameters"]["youtube_outbound"], "admin-youtube-exit")
+        self.assertEqual(media_outbound(updated, "rr1.googlevideo.com"), "new-music-direct")
+        self.assertEqual(media_outbound(updated, "www.youtube.com"), "admin-youtube-exit")
+        self.assertEqual(live, frozen)
+
+    def test_select_one_app_preserves_complete_block_manually_moved_after_new_rule(self):
+        first = yt_plan()
+        live = copy.deepcopy(first["config"])
+        manual = {"domain": ["admin.example.com"], "action": "route", "outbound": "admin-exit"}
+        live["route"]["rules"].insert(0, manual)
+        updated = youtube.build_app_update_plan(live, receipt(first, feature="youtube"),
+                                                "youtube", "new-macau", "1.14.7")
+        self.assertEqual(updated["managed"]["rule_start"], first["managed"]["rule_start"] + 1)
+        self.assertEqual(updated["config"]["route"]["rules"][0], manual)
+        self.assertEqual(updated["managed"]["rules"][:3], first["managed"]["rules"][:3])
+
+    def test_single_app_update_rejects_unknown_application_without_changing_input(self):
+        first = yt_plan()
+        frozen = copy.deepcopy(first["config"])
+        with self.assertRaisesRegex(ValueError, "youtube.*music"):
+            youtube.build_app_update_plan(first["config"], receipt(first, feature="youtube"),
+                                           "other", "new-macau", "1.14.7")
+        self.assertEqual(first["config"], frozen)
+
     def test_interleaved_or_duplicate_youtube_blocks_are_not_guessed(self):
         plan = yt_plan()
         for duplicate in (True, False):
@@ -248,6 +305,172 @@ class InstallFixture:
 
 @unittest.skipUnless(os.name != "posix" or os.geteuid() == 0, "Linux 私有文件夹具需 root")
 class RouteOperationTests(InstallFixture, unittest.TestCase):
+    def test_youtube_submenu_update_keeps_existing_scope_when_live_inventory_grows(self):
+        first = self.install()
+        self.api.inventory["inbounds"].append({"id": 5, "type": "socks", "tag": "new-relay", "enable": True})
+        self.api.inventory["outbounds"] += [
+            {"id": 3, "type": "direct", "tag": "admin-shared-direct"},
+            {"id": 4, "type": "vless", "tag": "new-macau"}]
+        start = first["managed"]["rule_start"]
+        self.api.config["route"]["rules"][start + 2]["outbound"] = "admin-shared-direct"
+        self.api.config["route"]["rules"][start]["timeout"] = "700ms"
+        self.api.config["log"]["level"] = "debug"
+        self.api.stamp += 1
+        frozen = copy.deepcopy(self.api.config)
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_inbound_tags = None
+        self.args.sui_youtube_outbound = None
+        self.args.sui_music_outbound = "must-not-replace-music"
+        with self.keyboard(["new-macau", "y"]) as keyboard:
+            updated = self.install()
+        expected = copy.deepcopy(frozen)
+        expected["route"]["rules"][start + 3]["outbound"] = "new-macau"
+        self.assertEqual(self.api.config, expected)
+        self.assertEqual(updated["parameters"]["inbound_tags"], list(TAGS))
+        self.assertEqual(len(self.api.saves), 2)
+        self.assertEqual(keyboard.call_count, 2, "已有块的单应用更新只询问本应用出站及y/n确认")
+        self.assertFalse(any("入站序号" in call.args[0] for call in keyboard.call_args_list))
+        self.assertIn("本次仅修改 YouTube 出站", self.output.getvalue())
+
+    def test_music_submenu_update_preserves_manual_live_youtube_value_instead_of_old_receipt(self):
+        first = self.install()
+        self.api.inventory["outbounds"] += [
+            {"id": 3, "type": "direct", "tag": "new-music-direct"},
+            {"id": 4, "type": "vless", "tag": "admin-youtube-exit"}]
+        start = first["managed"]["rule_start"]
+        self.api.config["route"]["rules"][start + 3]["outbound"] = "admin-youtube-exit"
+        self.api.stamp += 1
+        frozen = copy.deepcopy(self.api.config)
+        self.args.sui_youtube_app = "music"
+        self.args.sui_inbound_tags = None
+        self.args.sui_youtube_outbound = "must-not-replace-youtube"
+        self.args.sui_music_outbound = None
+        with self.keyboard(["new-music-direct", "y"]) as keyboard:
+            updated = self.install()
+        expected = copy.deepcopy(frozen)
+        for index in (1, 2):
+            expected["route"]["rules"][start + index]["outbound"] = "new-music-direct"
+        self.assertEqual(self.api.config, expected)
+        self.assertEqual(updated["parameters"]["youtube_outbound"], "admin-youtube-exit")
+        self.assertEqual(len(self.api.saves), 2)
+        self.assertEqual(keyboard.call_count, 2)
+
+    def test_single_app_noop_reads_live_other_routes_without_backup_or_rebuilding(self):
+        self.install()
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "admin-shared-direct"})
+        current = guard.private_read(self.manager.receipt_path)
+        start = current["managed"]["rule_start"]
+        self.api.config["route"]["rules"][start + 2]["outbound"] = "admin-shared-direct"
+        self.api.stamp += 1
+        frozen = copy.deepcopy(self.api.config)
+        count = len(self.backups)
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_inbound_tags = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard([""]) as keyboard:
+            refreshed = self.install()
+        self.assertEqual(self.api.config, frozen)
+        self.assertEqual(refreshed["managed"]["rules"][2]["outbound"], "admin-shared-direct")
+        self.assertEqual(refreshed["backup"], current["backup"])
+        self.assertEqual(len(self.backups), count)
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(keyboard.call_count, 1)
+
+    def test_single_app_confirmation_enter_cancels_without_changing_other_routes_or_receipt(self):
+        self.install()
+        self.api.inventory["outbounds"].append({"id": 3, "type": "vless", "tag": "new-macau"})
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_youtube_outbound = "new-macau"
+        frozen = copy.deepcopy(self.api.config)
+        saved_receipt = self.manager.receipt_path.read_bytes()
+        with self.keyboard([""]):
+            self.assertIsNone(self.install())
+        self.assertEqual(self.api.config, frozen)
+        self.assertEqual(self.manager.receipt_path.read_bytes(), saved_receipt)
+        self.assertEqual(len(self.api.saves), 1)
+
+    def test_single_app_update_stops_when_other_application_live_outbound_is_no_longer_valid(self):
+        first = self.install()
+        self.args.sui_youtube_app = "music"
+        self.api.inventory["outbounds"] = [row for row in self.api.inventory["outbounds"]
+                                           if row["tag"] != "normal-outbound"]
+        frozen = copy.deepcopy(self.api.config)
+        old_receipt = self.manager.receipt_path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "另一应用 YouTube.*失效"):
+            self.install()
+        self.assertEqual(self.api.config, frozen)
+        self.assertEqual(self.manager.receipt_path.read_bytes(), old_receipt)
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(first["status"], "active")
+
+    def test_youtube_single_update_stops_when_music_direct_acquires_detour(self):
+        self.install()
+        self.api.inventory["outbounds"][0]["detour"] = "normal-outbound"
+        self.args.sui_youtube_app = "youtube"
+        frozen = copy.deepcopy(self.api.config)
+        with self.assertRaisesRegex(RuntimeError, "另一应用 Music.*失效"):
+            self.install()
+        self.assertEqual(self.api.config, frozen)
+        self.assertEqual(len(self.api.saves), 1)
+
+    def test_single_app_update_does_not_apply_explicit_new_scope_to_other_application(self):
+        self.install()
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_inbound_tags = "vless-v4"
+        with self.assertRaisesRegex(ValueError, "另一应用.*入站范围"):
+            self.install()
+        self.assertEqual(len(self.api.saves), 1)
+
+    def test_first_youtube_configuration_uses_unique_live_direct_without_asking_for_music(self):
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["normal-outbound", "y"]) as keyboard:
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["direct_outbound"], "existing-direct")
+        self.assertEqual(configured["parameters"]["youtube_outbound"], "normal-outbound")
+        self.assertEqual(keyboard.call_count, 2)
+        self.assertIn("本轮唯一无 detour 的 Direct", self.output.getvalue())
+
+    def test_first_youtube_configuration_requires_music_default_selection_when_multiple_directs_exist(self):
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "second-direct"})
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["second-direct", "normal-outbound", "y"]) as keyboard:
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["direct_outbound"], "second-direct")
+        self.assertEqual(keyboard.call_count, 3)
+        self.assertNotIn("本轮唯一无 detour 的 Direct", self.output.getvalue())
+
+    def test_first_music_configuration_explains_initial_youtube_default_and_uses_only_live_final(self):
+        self.api.config["route"]["final"] = "normal-outbound"
+        self.args.sui_youtube_app = "music"
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["", "y"]) as keyboard:
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["youtube_outbound"], "normal-outbound")
+        self.assertEqual(keyboard.call_count, 2)
+        self.assertIn("YouTube 首次默认需要选择一个实际现有出站", self.output.getvalue())
+        self.assertIn("normal-outbound", keyboard.call_args_list[0].args[0])
+
+    def test_first_music_configuration_never_guesses_missing_youtube_default_or_macau_label(self):
+        self.api.inventory["outbounds"][1]["tag"] = "澳门自动标签"
+        self.api.config["route"]["final"] = "missing-default"
+        self.args.sui_youtube_app = "music"
+        self.args.sui_youtube_outbound = None
+        with self.keyboard([""]):
+            with self.assertRaisesRegex(ValueError, "明确选择"):
+                self.install()
+        self.assertEqual(self.api.saves, [])
+        self.assertFalse(self.manager.receipt_path.exists())
+
+    def test_unknown_application_is_rejected_before_remote_api(self):
+        self.args.sui_youtube_app = "other"
+        with self.assertRaisesRegex(ValueError, "youtube.*music"):
+            self.install()
+        self.assertEqual(self.api.calls, [])
+
     def test_youtube_success_and_cancel_use_separate_receipts_and_keep_china(self):
         cr = self.china_manager.setup(self.settings, self.args)
         cn_config = copy.deepcopy(self.api.config)

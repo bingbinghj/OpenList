@@ -1099,6 +1099,53 @@ def safe_directory(path, mode=0o700):
     return path
 
 
+def operation_history_host(deployment):
+    """仅接受调用者明确挂载的历史接口；直接隔离夹具保持原有行为。
+
+    独立 Persistence/Swap 单元测试通常没有 history_host，此时不导入管理器，
+    不创建新的永久历史。正式入口一旦挂载接口，就必须完整可用；不能因为
+    缺少备份核心而静默继续真正的持久修改。
+    """
+    host = getattr(deployment, "history_host", None)
+    if host is None:
+        return None
+    if any(not callable(getattr(host, name, None)) for name in
+           ("prepare_network_operation", "begin_host_operation", "backup_module")):
+        raise TuneError("网络操作历史接口不完整，未继续持久修改。")
+    return host
+
+
+def begin_network_history(deployment):
+    """最早持久修改边界惰性落盘；同一轮的 sysctl/Swap 共用一条记录。"""
+    host = operation_history_host(deployment)
+    return host.begin_host_operation(deployment.paths) if host is not None else None
+
+
+def new_native_backup(deployment, folder):
+    """只创建直属新空目录，立即认领后再写材料，不接管已有空目录。
+
+    claim_current_artifact 使用统一备份核心的当前操作 ContextVar。没有该
+    上下文时保持原生备份行为；有上下文而认领失败则停止，不能回退成未
+    受保护的材料目录。父路径检查先于 mkdir，拒绝沿链接创建文件。
+    """
+    folder = Path(folder)
+    host = operation_history_host(deployment)
+    claim = None
+    if host is not None:
+        module = host.backup_module()
+        claim = getattr(module, "claim_current_artifact", None)
+        if not callable(claim):
+            raise TuneError("备份核心缺少原生材料认领接口，未创建备份目录。")
+    for ancestor in (*reversed(folder.parents), folder):
+        if ancestor.is_symlink() or (ancestor.exists() and not ancestor.is_dir()):
+            raise TuneError("原生备份路径存在链接或非目录，未创建材料。")
+    folder.mkdir(parents=True, mode=0o700, exist_ok=False)
+    folder.chmod(0o700)
+    if claim is not None:
+        claim(folder)
+    return folder
+
+
 def file_version(path, maximum=1024 * 1024):
     """在同一 fd 上获取字节与元数据，再复核路径仍指向同一版本。"""
     path = Path(path)
@@ -1672,6 +1719,7 @@ def merge_sysctl_content(content, candidate, note=""):
 class SysctlPersistence:
     """只管理固定文件；备份、并发复核后原子写入，不执行 sysctl --system。"""
     def __init__(self, deployment):
+        self.deployment = deployment
         self.paths = deployment.paths
         self.path = self.paths.at("/etc/sysctl.d/99-bbr-direct.conf")
         self.original = None
@@ -1725,9 +1773,12 @@ class SysctlPersistence:
         after = merge_sysctl_content(content, values, note).encode("utf-8")
         if after == self.original:
             return None
+        # 候选真正通过复测且持久文件有变化后，才保存试验前已在内存捕获
+        # 的状态。guard.apply 的临时试验或无变化候选不会走到这里。
+        begin_network_history(self.deployment)
         folder = self.paths.at("/var/lib/reality-site/backups") / (
             datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-network-tune")
-        safe_directory(folder)
+        new_native_backup(self.deployment, folder)
         if self.original is not None:
             atomic_bytes(folder / "99-bbr-direct.conf.backup", self.original)
         private_json(folder / "manifest.json", {"path": str(self.path), "absent": self.original is None,
@@ -1846,6 +1897,9 @@ class SwapAllocator:
         path = self.folder / ("swap-" + session_id + ".swap")
         if path.exists() or path.is_symlink():
             raise TuneError("本轮 Swap 文件名已存在，未覆盖。")
+        # 文件系统、磁盘、现有 Swap 与新文件名都通过预检后，在第一次
+        # O_EXCL 分配之前落操作前备份；失败也保留该记录，不重发分配。
+        begin_network_history(self.deployment)
         # O_EXCL 明确取得本轮文件所有权；清理时还会核实 inode 与活动状态。
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         created = os.fstat(fd)
@@ -1904,7 +1958,7 @@ class SwapAllocator:
                 return drift_receipt()
             backup = self.paths.at("/var/lib/reality-site/backups") / (
                 datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-swap")
-            safe_directory(backup)
+            new_native_backup(self.deployment, backup)
             atomic_bytes(backup / "fstab.backup", before)
             text = before.decode("utf-8")
             if text and not text.endswith("\n"):
@@ -1936,6 +1990,12 @@ class NetworkTuner:
     def __init__(self, deployment, host_module, *, backend_factory=NativeBackend,
                  transaction_factory=RuntimeTransaction):
         self.deployment, self.host = deployment, host_module
+        # 正式管理器/独立 CLI 提供完整历史接口时挂载；普通隔离 fixture
+        # 的 say/ask 不被推断成历史后端，也不改变它们的旧测试流程。
+        if getattr(deployment, "history_host", None) is None and any(
+                callable(getattr(host_module, name, None)) for name in
+                ("prepare_network_operation", "begin_host_operation", "backup_module")):
+            deployment.history_host = host_module
         self.paths = deployment.paths
         self.backend_factory, self.transaction_factory = backend_factory, transaction_factory
         self.case_number = 0
@@ -2146,6 +2206,11 @@ class NetworkTuner:
         del settings  # 网络调优不从网站/S-UI 缓存补造环境。
         self.require_native()
         self.dependencies(bool(self.arg(args, "tune_skip_compare", False)))
+        history = operation_history_host(self.deployment)
+        if history is not None:
+            # 这里只缓存有限原状态，不创建永久历史。必须早于本轮临时目录
+            # 和 RuntimeTransaction，以免恢复预检把本轮账本当成并发事务。
+            history.prepare_network_operation(self.deployment)
         run_folder = safe_directory(self.paths.at("/run/reality-site"))
         folder = Path(tempfile.mkdtemp(prefix="network-tune-", dir=run_folder))
         folder.chmod(0o700)

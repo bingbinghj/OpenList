@@ -10,6 +10,7 @@
 import contextlib
 import io
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -179,7 +180,7 @@ class MenuFlowTests(unittest.TestCase):
     def test_changing_saved_domain_is_rejected_and_returns_to_menu(self):
         m.save_json(self.paths.state, {"owner": "reality-site-setup",
             "settings": {"domain": "files.example.com"}})
-        result, read = self.invoke_input(["2", "other.example.com", "5", "0"])
+        result, read = self.invoke_input(["2", "other.example.com", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(read.call_count, 4)
         self.assertEqual(self.events, ["status"])
@@ -188,7 +189,7 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(self.loaded_settings[0].domain, "files.example.com")
 
     def test_status_can_run_twice_before_explicit_zero(self):
-        result, ask = self.invoke(["5", "5", "0"])
+        result, ask = self.invoke(["22", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["status", "status"])
         self.assertEqual(ask.call_count, 3)
@@ -202,7 +203,7 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(self.deployments, [])
         shown = self.stdout.getvalue()
         self.assertIn("2. 申请/安装证书", shown)
-        self.assertIn("16. 一键测试与调优", shown)
+        self.assertIn("15. 测试与调优", shown)
         self.assertNotIn("S-UI 新建 SOCKS5", shown)
         self.assertNotIn("HTTP-01", shown)
         self.assertNotIn("预演后确认", shown)
@@ -210,6 +211,8 @@ class MenuFlowTests(unittest.TestCase):
         self.assertNotIn("完整 API 令牌", shown)
         self.assertNotIn("Windows 客户端", shown)
         self.assertNotIn("UDP 测试", shown)
+        self.assertEqual(re.findall(r"^(\d+)\. ", shown, re.MULTILINE),
+                         [str(number) for number in range(1, 24)] + ["0"])
         self.tune_loader.assert_not_called()
         self.socks_loader.assert_not_called()
 
@@ -231,9 +234,9 @@ class MenuFlowTests(unittest.TestCase):
                    "--sui-new-token"]
         with patch.object(m, "route_guard_module", return_value=SimpleNamespace(RouteGuard=remove)), \
                 patch.object(m, "youtube_module", return_value=SimpleNamespace(YouTubeRouter=router)):
-            result, ask = self.invoke(["17", "18", "19", "18", "0"], options)
+            result, ask = self.invoke(["5", "6", "1", "0", "7", "6", "2", "0", "0"], options)
         self.assertEqual(result, 0)
-        self.assertEqual(ask.call_count, 5)
+        self.assertEqual(ask.call_count, 9)
         self.assertEqual([action for action, _, _ in observed],
                          ["sui-route-remove", "sui-youtube", "sui-youtube-remove", "sui-youtube"])
         self.assertEqual(self.loaded_settings, [])
@@ -254,7 +257,101 @@ class MenuFlowTests(unittest.TestCase):
                 self.assertIsNone(args.sui_music_outbound)
                 self.assertIsNone(args.sui_youtube_outbound)
         self.assertIsNot(observed[1][2], observed[3][2])
+        self.assertEqual(observed[1][2].sui_youtube_app, "youtube")
+        self.assertEqual(observed[3][2].sui_youtube_app, "music")
+        self.assertIsNone(observed[0][2].sui_youtube_app)
+        self.assertIsNone(observed[2][2].sui_youtube_app)
         self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_youtube_zero_returns_to_main_without_executing_an_action(self):
+        result, ask = self.invoke(["6", "99", "", "0", "22", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 6)
+        self.assertEqual(self.events, ["status"])
+        self.assertEqual(len(self.loaded_settings), 1)
+        self.assertEqual(self.loaded_settings[0].domain, "")
+
+    def test_dns_and_restore_menu_arguments_are_isolated_from_other_features(self):
+        base = m.parser().parse_args(["--domain", "files.example.com", "--sui-new-token",
+            "--sui-inbound-tags", "vless-v4", "--sui-music-outbound", "current-direct",
+            "--sui-youtube-app", "music", "--dns-servers", "1.1.1.1,8.8.8.8",
+            "--dns-interface", "ens3", "--dns-sui-tags", "system-resolver",
+            "--sui-route-checker", "/usr/bin/sing-box", "--tune-no-swap"])
+        for action in ("dns-unlock", "dns-normal", "backup-restore"):
+            with self.subTest(action=action):
+                args = m.menu_arguments(base, action)
+                self.assertIsNone(args.domain)
+                self.assertTrue(args.sui_new_token)
+                self.assertEqual(args.sui_route_checker, "/usr/bin/sing-box")
+                self.assertIsNone(args.sui_inbound_tags)
+                self.assertIsNone(args.sui_music_outbound)
+                self.assertIsNone(args.sui_youtube_app)
+                self.assertFalse(args.tune_no_swap)
+                if action == "backup-restore":
+                    self.assertIsNone(args.dns_servers)
+                    self.assertIsNone(args.dns_interface)
+                    self.assertIsNone(args.dns_sui_tags)
+                else:
+                    self.assertEqual(args.dns_servers, "1.1.1.1,8.8.8.8")
+                    self.assertEqual(args.dns_interface, "ens3")
+                    self.assertEqual(args.dns_sui_tags, "system-resolver")
+        for action in ("sui-route", "sui-youtube", "status", "network-tune"):
+            with self.subTest(action=action):
+                args = m.menu_arguments(base, action)
+                self.assertIsNone(args.dns_servers)
+                self.assertIsNone(args.dns_interface)
+                self.assertIsNone(args.dns_sui_tags)
+
+    def test_dns_and_restore_main_menu_dispatches_without_website_state(self):
+        observed = []
+        m.write(self.paths.state, "{unrelated broken website state")
+        dns = SimpleNamespace(DNSManager=lambda deployment, host, **kwargs:
+            SimpleNamespace(setup=lambda args, *, unlock: observed.append((args.action, unlock))))
+        with patch.object(m, "dns_module", return_value=dns), \
+                patch.object(m, "operation_backup_store", return_value=object()), \
+                patch.object(m, "restore_backups", side_effect=lambda deployment, args:
+                    observed.append((args.action, None))):
+            result, ask = self.invoke(["11", "12", "23", "0"])
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(observed, [("dns-unlock", True), ("dns-normal", False), ("backup-restore", None)])
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_github_ipv6_menu_dispatches_only_its_arguments_without_website_or_sui(self):
+        observed = []
+        m.write(self.paths.state, "{unrelated broken website state")
+        helper = SimpleNamespace(GitHubIPv6Manager=lambda deployment, host, **kwargs:
+            SimpleNamespace(setup=lambda args, *, enable: observed.append((args, enable))))
+        options = ["--domain", "files.example.com", "--sui-new-token", "--dns-servers", "8.8.8.8",
+                   "--sui-youtube-app", "music", "--tune-no-swap"]
+        with patch.object(m, "github_ipv6_module", return_value=helper), \
+                patch.object(m, "operation_backup_store", return_value=object()):
+            result, ask = self.invoke(["13", "14", "0"], options)
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 3)
+        self.assertEqual([(args.action, enable) for args, enable in observed],
+                         [("github-ipv6-enable", True), ("github-ipv6-disable", False)])
+        for args, _ in observed:
+            self.assertIsNone(args.domain)
+            self.assertFalse(args.sui_new_token)
+            self.assertIsNone(args.sui_youtube_app)
+            self.assertIsNone(args.dns_servers)
+            self.assertFalse(args.tune_no_swap)
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.audit_scopes, [])
+        self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_github_ipv6_direct_action_rejects_unrelated_options_before_loading_helper(self):
+        for action in ("github-ipv6-enable", "github-ipv6-disable"):
+            for option in (["--dns-servers", "8.8.8.8"], ["--sui-new-token"], ["--tune-no-swap"]):
+                with self.subTest(action=action, option=option), \
+                        patch.object(sys, "argv", ["manager.py", action, *option]), \
+                        patch.object(m, "github_ipv6_module") as helper:
+                    with self.assertRaises(ValueError):
+                        m.main()
+                    helper.assert_not_called()
+        self.assertEqual(self.deployments, [])
 
     def test_media_route_arguments_cannot_leak_to_unrelated_direct_actions(self):
         options = ("--sui-music-outbound", "--sui-youtube-outbound")
@@ -306,7 +403,7 @@ class MenuFlowTests(unittest.TestCase):
         options = ["--tune-vps-mbps", "2000", "--tune-down-mbps", "1000", "--tune-up-mbps", "200",
                    "--tune-devices", "10", "--tune-seconds", "10", "--tune-join-timeout", "300",
                    "--tune-no-swap", "--tune-dry-run"]
-        result, ask = self.invoke(["16", "16", "5", "0"], options)
+        result, ask = self.invoke(["15", "15", "22", "0"], options)
         self.assertEqual(result, 0)
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(self.events, ["network-tune", "network-tune", "status"])
@@ -335,7 +432,7 @@ class MenuFlowTests(unittest.TestCase):
                   self.paths.sui_monthly_state: "{bad ledger"}
         for path, content in broken.items():
             m.write(path, content)
-        result, _ = self.invoke(["16", "0"])
+        result, _ = self.invoke(["15", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["network-tune"])
         self.assertEqual(self.loaded_settings, [])
@@ -347,7 +444,7 @@ class MenuFlowTests(unittest.TestCase):
 
     def test_network_failure_finishes_then_returns_to_main_menu(self):
         self.tune_effect = Mock(side_effect=RuntimeError("network fixture failed"))
-        result, _ = self.invoke(["16", "5", "0"])
+        result, _ = self.invoke(["15", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["network-tune", "status"])
         self.assertIn("network fixture failed", self.stderr.getvalue())
@@ -416,7 +513,7 @@ class MenuFlowTests(unittest.TestCase):
         self.tune_loader.assert_not_called()
 
     def test_menu_actions_pass_only_their_port_prompt_scope(self):
-        result, read = self.invoke_input(["1", "2", "3", "", "13", "0"],
+        result, read = self.invoke_input(["1", "2", "3", "", "21", "0"],
                                          ["--domain", "files.example.com"])
         self.assertEqual(result, 0)
         self.assertEqual(self.audit_scopes, ["site", "acme", "nginx", None])
@@ -426,14 +523,14 @@ class MenuFlowTests(unittest.TestCase):
         self.assertNotIn("本项操作失败", self.stderr.getvalue())
 
     def test_cancelled_kernel_action_does_not_leak_apply_to_next_action(self):
-        result, _ = self.invoke(["7", "5", "6", "0"])
+        result, _ = self.invoke(["17", "22", "16", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, [("kernel-upgrade", True, None, False),
                                       "status", ("kernel-upgrade", False, None, True)])
         self.assertNotIn("本项操作失败", self.stderr.getvalue())
 
     def test_monthly_zero_returns_to_main_and_allows_another_action(self):
-        result, ask = self.invoke(["12", "2", "0", "5", "0"])
+        result, ask = self.invoke(["10", "2", "0", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["monthly-status", "status"])
         self.assertEqual(ask.call_count, 5)
@@ -467,7 +564,7 @@ class MenuFlowTests(unittest.TestCase):
             self.events.append("second-status")
 
         self.status_effect = failing_once
-        result, _ = self.invoke(["5", "5", "0"])
+        result, _ = self.invoke(["22", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["first-start", "first-finally", "second-status"])
         self.assertIn("fixture operation failed", self.stderr.getvalue())
@@ -486,7 +583,7 @@ class MenuFlowTests(unittest.TestCase):
             self.events.append("next-status")
 
         self.status_effect = interrupted_once
-        result, _ = self.invoke(["5", "5", "0"])
+        result, _ = self.invoke(["22", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["interrupted-start", "interrupted-finally", "next-status"])
 
@@ -524,7 +621,7 @@ class MenuFlowTests(unittest.TestCase):
         signal.signal(signal.SIGINT, prior_handler)
         try:
             self.status_effect = transactional_status
-            result, _ = self.invoke(["5", "5", "0"])
+            result, _ = self.invoke(["22", "22", "0"])
             self.assertEqual(result, 0)
             self.assertEqual(self.events, ["transaction-start", "exception-recovery",
                 "recovery-survived-repeat", "transaction-finally", "next-status"])
@@ -564,7 +661,7 @@ class MenuFlowTests(unittest.TestCase):
             real_signal(signal.SIGINT, previous)
 
     def test_empty_invalid_and_removed_four_never_start_deployment(self):
-        result, ask = self.invoke(["", "4", "not-a-choice", "0"])
+        result, ask = self.invoke(["", "99", "not-a-choice", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, [])
         self.assertEqual(self.deployments, [])
@@ -588,7 +685,7 @@ class MenuFlowTests(unittest.TestCase):
                     "settings": {"site_port": 6280}})
 
         self.status_effect = update_state_after_first_status
-        result, _ = self.invoke(["5", "5", "0"])
+        result, _ = self.invoke(["22", "22", "0"])
         self.assertEqual(result, 0)
         self.assertEqual([settings.site_port for settings in self.loaded_settings], [5244, 6280])
         self.assertIsNot(self.loaded_settings[0], self.loaded_settings[1])
@@ -602,7 +699,7 @@ class MenuFlowTests(unittest.TestCase):
 
         self.settings_effect = mutate_action_input
         mapping = "existing.example.com=127.0.0.1:9444"
-        result, _ = self.invoke(["5", "5", "0"], ["--sni-backend", mapping])
+        result, _ = self.invoke(["22", "22", "0"], ["--sni-backend", mapping])
         self.assertEqual(result, 0)
         self.assertEqual(observed, [[mapping], [mapping]])
 
@@ -613,7 +710,7 @@ class MenuFlowTests(unittest.TestCase):
         self.settings_effect = lambda args, settings: observed.append((args.action, args.sui_new_token))
         with patch.object(m, "install_sui_route_guard",
                           side_effect=lambda deployment, settings, args: self.events.append("sui-route")):
-            result, _ = self.invoke(["9", "1", "5", "6", "0"], ["--sui-new-token"])
+            result, _ = self.invoke(["4", "1", "22", "16", "0"], ["--sui-new-token"])
         self.assertEqual(result, 0)
         self.assertEqual(observed, [("sui-route", True), ("site", False), ("status", False)])
         self.assertEqual(self.events, ["sui-route", ("port-audit", ""), "site", "status",
@@ -693,7 +790,7 @@ class MenuFlowTests(unittest.TestCase):
     def test_terminal_failure_during_action_escapes_to_process_exit(self):
         self.status_effect = Mock(side_effect=m.TerminalInputError("terminal closed during action"))
         with patch.object(sys, "argv", ["manager.py"]), \
-                patch.object(m, "ask", side_effect=["5", "0"]) as ask:
+                patch.object(m, "ask", side_effect=["22", "0"]) as ask:
             with self.assertRaises(m.TerminalInputError):
                 m.main()
         self.assertEqual(ask.call_count, 1)

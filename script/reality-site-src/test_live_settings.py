@@ -32,6 +32,7 @@ class LiveSettingsTests(unittest.TestCase):
         self.saved_state = self.paths.state.read_bytes()
         self.commands = []
         self.pid = 0
+        self.openlist_active = False
         self.socket_output = ""
         self.output = io.StringIO()
         redirect = contextlib.redirect_stdout(self.output)
@@ -48,6 +49,11 @@ class LiveSettingsTests(unittest.TestCase):
             output = self.socket_output
         elif command[:2] == ["systemctl", "start"]:
             output = ""
+            if command[-1] == "openlist-lite":
+                self.openlist_active = True
+        elif command == ["systemctl", "is-active", "openlist-lite"]:
+            return subprocess.CompletedProcess(command, 0 if self.openlist_active else 3,
+                                               "active\n" if self.openlist_active else "inactive\n", "")
         else:
             raise AssertionError("不得执行非测试边界命令：" + repr(command))
         return subprocess.CompletedProcess(command, 0, output, "")
@@ -320,6 +326,19 @@ class LiveSettingsTests(unittest.TestCase):
         m.save_json(config, actual)
         self.assertEqual(self.deployment.settings(self.args("site")).site_port, 5444)
         self.assertEqual(m.read_json(config)["username"], "fixture-user")
+
+    def test_installed_active_openlist_is_not_started_again(self):
+        config = self.openlist(5344)
+        self.openlist_active = True
+        before = config.read_bytes()
+        result = self.deployment.settings(self.args("site"))
+        self.deployment.check_site = MagicMock()
+        self.deployment.persist = MagicMock()
+        with patch.object(m, "begin_host_operation", side_effect=AssertionError("无需启动不建历史")):
+            self.deployment.install_site(result)
+        self.assertEqual(config.read_bytes(), before)
+        self.assertNotIn(["systemctl", "start", "openlist-lite"], self.commands)
+        self.deployment.check_site.assert_called_once_with(result)
 
     def test_nginx_uses_actual_openlist_when_proxy_port_is_outdated(self):
         self.nginx(self.before)

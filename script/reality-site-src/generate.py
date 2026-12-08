@@ -7,6 +7,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 OUTPUTS = (ROOT.parent / "reality-site.sh",)
+HELPERS = (("MONTHLY_RESET_SOURCE", "sui-monthly-reset.py"),
+           ("ROUTE_GUARD_SOURCE", "sui-route-guard.py"),
+           ("NETWORK_TUNE_SOURCE", "network-tune.py"),
+           ("SOCKS_SOURCE", "sui-socks.py"),
+           ("YOUTUBE_SOURCE", "sui-youtube.py"),
+           ("DNS_UNLOCK_SOURCE", "dns-unlock.py"),
+           ("BACKUP_RESTORE_SOURCE", "backup-restore.py"),
+           ("SUI_RESTORE_SOURCE", "sui-restore.py"),
+           ("HOST_RESTORE_SOURCE", "host-restore.py"),
+           ("NETWORK_RESTORE_SOURCE", "network-restore.py"),
+           ("GITHUB_IPV6_SOURCE", "github-ipv6.py"))
 
 
 def helper_placeholder(tree, constant):
@@ -41,11 +52,7 @@ def render():
         raise ValueError("manager.py 必须包含唯一的字符串 VERSION 常量。")
     replacements = []
     lines = source.splitlines(keepends=True)
-    for constant, filename in (("MONTHLY_RESET_SOURCE", "sui-monthly-reset.py"),
-                               ("ROUTE_GUARD_SOURCE", "sui-route-guard.py"),
-                               ("NETWORK_TUNE_SOURCE", "network-tune.py"),
-                               ("SOCKS_SOURCE", "sui-socks.py"),
-                               ("YOUTUBE_SOURCE", "sui-youtube.py")):
+    for constant, filename in HELPERS:
         declaration = helper_placeholder(tree, constant)
         helper = (ROOT / filename).read_text("utf-8")
         if not helper.strip():

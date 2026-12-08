@@ -918,7 +918,9 @@ class WorkflowCleanupReview(unittest.TestCase):
                 return tuner.capacities, 10, 0
 
             tuner.inputs = inputs
-            tuner.report = lambda report: "fake-report"
+            # finally会更新已返回的报告路径；夹具必须指向自己的临时根，
+            # 不能把报告正文落到维护工作目录的相对 "fake-report"。
+            tuner.report = lambda report: str(root / "fake-report.json")
             with mock.patch.object(tune, "ControlServer", Server), mock.patch.object(tune.time, "sleep", return_value=None):
                 with self.assertRaises((tune.TuneError, RuntimeError)):
                     tuner.setup({}, SimpleNamespace(tune_skip_compare=True))
@@ -931,6 +933,296 @@ class WorkflowCleanupReview(unittest.TestCase):
 
     def test_server_shutdown_failure_does_not_skip_other_cleanup(self):
         self.exercise_cleanup_failure("server")
+
+
+class HistoryHost:
+    """真实 BackupStore、明确假 host 边界；不用 manager 或任何系统命令。
+
+    before 使用有限测试状态，网络 restore 自身的 schema 在独立测试验证。
+    本组只验证临时试验不落永久历史、持久写前备份与新材料认领/轮换时序。
+    """
+
+    def __init__(self, deployment, initial, backup, *, store=None):
+        self.deployment, self.initial, self.backup = deployment, initial, backup
+        self.events, self.prepared = [], None
+        self.scope = self.scope_context = None
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        self.store = store or backup.BackupStore(deployment.paths.at("/var/lib/reality-site/backup-history"),
+            native_root=deployment.paths.at("/var/lib/reality-site/backups"), expected_uid=uid)
+
+    def say(self, message):
+        pass
+
+    def ask(self, *args):
+        raise AssertionError("历史测试使用明确参数，不能等待用户输入")
+
+    def prepare_network_operation(self, deployment):
+        self.events.append("prepare")
+        # prepare 本身只缓存；store 构造和列表读取不会创建目录。
+        fstab = deployment.paths.at("/etc/fstab").read_text("utf-8")
+        self.prepared = {"kind": "network-history-test-before", "sysctl": copy.deepcopy(self.initial), "fstab": fstab}
+
+    def begin_host_operation(self, paths):
+        self.events.append("begin")
+        if self.scope is None:
+            if self.prepared is None:
+                raise AssertionError("临时试验前应先捕获有限 before")
+            record = self.store.create("network-tune", self.prepared, summary="网络修改前状态")
+            self.scope_context = self.store.native_operation(record)
+            self.scope = self.scope_context.__enter__()
+        return self.scope.record
+
+    def backup_module(self):
+        def claim(folder):
+            self.events.append("claim")
+            if list(Path(folder).iterdir()):
+                raise AssertionError("材料必须在新空目录时认领，不能先写备份后补标记")
+            return self.backup.claim_current_artifact(folder)
+        return SimpleNamespace(claim_current_artifact=claim)
+
+    def finish(self, status="complete"):
+        if self.scope is None:
+            return None
+        try:
+            result = self.store.finish(self.scope.record, status=status, result={"verified": status == "complete"})
+            if result["rotation_error"]:
+                raise AssertionError(result["rotation_error"])
+            return result["record"]
+        finally:
+            self.scope_context.__exit__(None, None, None)
+            self.scope = self.scope_context = None
+
+
+class HistoryReview(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 复用已存在的纯假双栈协议夹具；不修改原测试文件或其控制逻辑。
+        import test_network_tune as fixtures
+        cls.fixtures = fixtures
+        spec = importlib.util.spec_from_file_location("network_history_review_backup", Path(__file__).with_name("backup-restore.py"))
+        cls.backup = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.backup
+        spec.loader.exec_module(cls.backup)
+
+    def setup_workflow(self, root, *, factor=1.3, dry_run=False, ipv6=True):
+        fixtures = self.fixtures
+        deployment, _, _ = fixtures.fixture(root)
+        host = HistoryHost(deployment, fixtures.state()["sysctl"], self.backup)
+        # 不预先挂载，让 NetworkTuner 自己为完整 host 建立桥接。
+        factory = lambda backend, folder, baseline: tune.RuntimeTransaction(backend, folder, baseline, start_watchdog=False)
+        tuner = tune.NetworkTuner(deployment, host, backend_factory=fixtures.Backend, transaction_factory=factory)
+        tuner.require_native = lambda: None
+        tuner.dependencies = lambda skip: None
+        args = SimpleNamespace(tune_vps_mbps=1000, tune_down_mbps=1000, tune_up_mbps=200,
+            tune_devices=10, tune_seconds=5, tune_join_timeout=30, tune_no_swap=True,
+            tune_skip_compare=False, tune_dry_run=dry_run, tune_no_fallback=False,
+            tune_address4=None, tune_address6=None)
+        try:
+            with mock.patch.object(tune, "SessionController", fixtures.Controller), \
+                    mock.patch.object(tune, "ControlServer", fixtures.Server), \
+                    mock.patch.object(fixtures.Controller, "factor", factor), \
+                    mock.patch.object(fixtures.Controller, "ipv6", ipv6), \
+                    mock.patch.object(tune.time, "sleep", return_value=None):
+                result = tuner.setup(SimpleNamespace(), args)
+        except BaseException:
+            host.finish("recovery_pending")
+            self.assertEqual(host.store.list("network-tune"), [])
+            raise
+        host.finish()
+        return tuner, result, host
+
+    def persistence_fixture(self, root, *, store=None):
+        deployment, folder, backend = self.fixtures.fixture(root)
+        host = HistoryHost(deployment, backend.values, self.backup, store=store)
+        deployment.history_host = host
+        host.prepare_network_operation(deployment)
+        persistence = tune.SysctlPersistence(deployment).capture()
+        guard = tune.RuntimeTransaction(backend, folder, backend.baseline(), start_watchdog=False)
+        return deployment, backend, host, persistence, guard
+
+    def test_prepare_and_cancel_do_not_create_history_or_materials(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, _, host, _, guard = self.persistence_fixture(root)
+            try:
+                self.assertEqual(host.events, ["prepare"])
+                self.assertEqual(host.store.list("network-tune"), [])
+                self.assertFalse(deployment.paths.at("/var/lib/reality-site/backup-history").exists())
+                self.assertFalse(deployment.paths.at("/var/lib/reality-site/backups").exists())
+            finally:
+                guard.close()
+
+    def test_staged_candidate_and_failed_trial_never_make_permanent_backup(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, backend, host, _, guard = self.persistence_fixture(root)
+            try:
+                guard.apply({"vm.swappiness": "30"})
+                self.assertEqual(backend.values["vm.swappiness"], "30")
+                self.assertEqual(host.events, ["prepare"])
+                self.assertFalse(deployment.paths.at("/var/lib/reality-site/backups").exists())
+                guard.rollback()
+                self.assertEqual(host.store.list("network-tune"), [])
+            finally:
+                guard.close()
+
+    def test_persistence_noop_does_not_begin_or_claim(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, _, host, _, guard = self.persistence_fixture(root)
+            path = deployment.paths.at("/etc/sysctl.d/99-bbr-direct.conf")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(tune.MARKER + "\nvm.swappiness = 60\n", "utf-8")
+            persistence = tune.SysctlPersistence(deployment).capture()
+            try:
+                self.assertIsNone(persistence.write({"vm.swappiness": "60"}, guard))
+                self.assertEqual(host.events, ["prepare"])
+                self.assertEqual(host.store.list("network-tune"), [])
+            finally:
+                guard.close()
+
+    def test_accepted_persistence_backs_up_original_before_and_claims_before_material_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, backend, host, persistence, guard = self.persistence_fixture(root)
+            original = copy.deepcopy(backend.values)
+            try:
+                guard.apply({"vm.swappiness": "30"})
+                folder = Path(persistence.write({"vm.swappiness": "30"}, guard))
+                self.assertEqual(host.events, ["prepare", "begin", "claim"])
+                self.assertEqual(host.scope.record.payload["sysctl"], original)
+                self.assertTrue((folder / self.backup.NATIVE_MARKER).is_file())
+                self.assertTrue((folder / "manifest.json").is_file())
+                guard.commit()
+            finally:
+                guard.close()
+            record = host.finish()
+            self.assertEqual(record.manifest["status"], "complete")
+            self.assertEqual(record.manifest["native_artifacts"][0]["state"], "sealed")
+            self.assertEqual(deployment.paths.at("/etc/sysctl.d/99-bbr-direct.conf").read_text("utf-8").count("vm.swappiness = 30"), 1)
+
+    def test_full_success_attaches_host_and_uses_one_backup_after_dual_stack_retest(self):
+        with tempfile.TemporaryDirectory() as root:
+            tuner, report, host = self.setup_workflow(root)
+            self.assertTrue(report["applied"])
+            self.assertIs(tuner.deployment.history_host, host)
+            self.assertEqual(host.events, ["prepare", "begin", "claim"])
+            self.assertEqual(len(host.store.list("network-tune")), 1)
+            record = host.store.read(host.store.list("network-tune")[0].ref)
+            self.assertEqual(record.payload["sysctl"]["net.ipv4.tcp_congestion_control"], "cubic")
+            self.assertEqual(len(record.manifest["native_artifacts"]), 1)
+            self.assertFalse(tuner.paths.at("/etc/modules-load.d/bbr-direct.conf").exists())
+
+    def test_dry_run_and_rejected_candidate_keep_only_memory_preparation(self):
+        for arguments in ({"dry_run": True}, {"factor": 1.01}):
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as root:
+                _, report, host = self.setup_workflow(root, **arguments)
+                self.assertFalse(report["applied"])
+                self.assertEqual(host.events, ["prepare"])
+                self.assertFalse(host.store.root.exists())
+
+    def test_incomplete_client_has_no_permanent_operation_history(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(tune.TuneError):
+                self.setup_workflow(root, ipv6=False)
+
+    def test_six_real_persistence_operations_rotate_to_five_and_remove_owned_materials(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = None
+            artifacts = []
+            deployment, folder, backend = self.fixtures.fixture(root)
+            for number in range(6):
+                host = HistoryHost(deployment, backend.values, self.backup, store=store)
+                deployment.history_host = host
+                host.prepare_network_operation(deployment)
+                persistence = tune.SysctlPersistence(deployment).capture()
+                guard = tune.RuntimeTransaction(backend, folder, backend.baseline(), start_watchdog=False)
+                store = host.store
+                target = "30" if number % 2 == 0 else "40"
+                try:
+                    guard.apply({"vm.swappiness": target})
+                    artifacts.append(Path(persistence.write({"vm.swappiness": target}, guard)))
+                    guard.commit()
+                finally:
+                    guard.close()
+                host.finish()
+            self.assertEqual(len(store.list("network-tune")), 5)
+            self.assertFalse(artifacts[0].exists())
+            self.assertTrue(all(folder.exists() for folder in artifacts[1:]))
+
+    def test_missing_formal_history_interface_stops_before_persistent_mutation(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, _, _, persistence, guard = self.persistence_fixture(root)
+            deployment.history_host = SimpleNamespace(begin_host_operation=lambda paths: None)
+            try:
+                with self.assertRaisesRegex(tune.TuneError, "历史接口不完整"):
+                    persistence.write({"vm.swappiness": "30"}, guard)
+                self.assertFalse(deployment.paths.at("/etc/sysctl.d/99-bbr-direct.conf").exists())
+                self.assertFalse(deployment.paths.at("/var/lib/reality-site/backups").exists())
+            finally:
+                guard.close()
+
+    def test_existing_empty_native_directory_is_not_claimed_as_new(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, _, host, _, guard = self.persistence_fixture(root)
+            folder = deployment.paths.at("/var/lib/reality-site/backups/existing-empty")
+            folder.mkdir(parents=True)
+            try:
+                with self.assertRaises(FileExistsError):
+                    tune.new_native_backup(deployment, folder)
+                self.assertEqual(host.events, ["prepare"])
+                self.assertEqual(list(folder.iterdir()), [])
+            finally:
+                guard.close()
+
+    def test_swap_noop_never_begins_history(self):
+        with tempfile.TemporaryDirectory() as root:
+            deployment, _, host, _, guard = self.persistence_fixture(root)
+            try:
+                allocator = tune.SwapAllocator(deployment, activator=lambda path: None)
+                self.assertEqual(allocator.apply({"add_bytes": 0, "reason": "无需新增"}, "a" * 32)["added_bytes"], 0)
+                self.assertEqual(host.events, ["prepare"])
+                self.assertFalse(deployment.paths.at("/var/lib/reality-site/swap").exists())
+            finally:
+                guard.close()
+
+    def test_swap_backs_up_before_exclusive_creation_and_groups_sysctl_materials_in_one_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            # 已有 Swap 夹具只在临时文件 fd 上模拟 fallocate/mkswap/swapon，
+            # 它也明确模拟磁盘容量；这里不放宽任何产品预检或真实调用限制。
+            allocator, plan, session, swap_file, _ = self.fixtures.SwapTests().fake_allocator(root)
+            deployment = allocator.deployment
+            host = HistoryHost(deployment, self.fixtures.state()["sysctl"], self.backup)
+            deployment.history_host = host
+            host.prepare_network_operation(deployment)
+            fstab_before = deployment.paths.at("/etc/fstab").read_bytes()
+            native_open, observed = os.open, []
+            def checked_open(path, flags, *args, **kwargs):
+                if str(path).endswith(".swap") and flags & os.O_EXCL:
+                    self.assertIsNotNone(host.scope)
+                    self.assertEqual(host.scope.record.manifest["status"], "pending")
+                    observed.append("exclusive-swap-create-after-backup")
+                return native_open(path, flags, *args, **kwargs)
+            with mock.patch.object(os, "open", side_effect=checked_open):
+                result = allocator.apply(plan, session)
+            self.assertEqual(result["added_bytes"], tune.MiB)
+            self.assertEqual(observed, ["exclusive-swap-create-after-backup"])
+            self.assertTrue(swap_file.exists())
+            swap_backup = Path(result["backup"])
+            self.assertEqual((swap_backup / "fstab.backup").read_bytes(), fstab_before)
+            self.assertTrue((swap_backup / self.backup.NATIVE_MARKER).is_file())
+            # 第二个持久子修改复用同一 scope，不再创建独立历史额度。
+            folder = deployment.paths.at("/run/reality-site/network-tune-history-guard")
+            folder.mkdir(parents=True)
+            backend = FakeKernel(deployment.paths.root)
+            guard = tune.RuntimeTransaction(backend, folder, {"sysctl": copy.deepcopy(backend.state)}, start_watchdog=False)
+            persistence = tune.SysctlPersistence(deployment).capture()
+            try:
+                guard.apply({"vm.swappiness": "30"})
+                persistence.write({"vm.swappiness": "30"}, guard)
+                guard.commit()
+            finally:
+                guard.close()
+            record = host.finish()
+            self.assertEqual(len(host.store.list("network-tune")), 1)
+            self.assertEqual(len(record.manifest["native_artifacts"]), 2)
+            self.assertEqual(host.events, ["prepare", "begin", "claim", "begin", "claim"])
 
 
 if __name__ == "__main__":

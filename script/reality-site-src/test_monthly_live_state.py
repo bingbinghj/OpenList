@@ -128,6 +128,47 @@ class MonthlyLiveStateTests(unittest.TestCase):
         self.assertIn("额度 2048 GiB", self.output.getvalue())
         self.assertNotIn(self.secret, self.output.getvalue())
 
+    def test_verified_noop_keeps_all_files_and_backups_but_checks_after_unlock(self):
+        self.install()
+        self.clear_plan_args()
+        self.args.sui_client_ids = "1"
+        previous = self.files_before()
+        backups = sorted(path.name for path in self.paths.backups.iterdir())
+        self.api.saves.clear()
+        self.calls.clear()
+        with patch.object(m, "Snapshot", side_effect=AssertionError("无变化不建原生快照")), \
+                patch.object(m, "begin_sui_operation", side_effect=AssertionError("无变化不建历史")):
+            self.install()
+        for path, content in previous.items():
+            self.assertEqual(path.read_bytes(), content, str(path))
+        self.assertEqual(sorted(path.name for path in self.paths.backups.iterdir()), backups)
+        self.assertEqual(self.api.saves, [])
+        self.assertEqual(len(self.catchups()), 1)
+        self.assertTrue(self.enabled)
+        self.assertFalse(any(args[:2] in (["systemctl", "enable"], ["systemctl", "disable"])
+                             for args, _ in self.calls))
+
+    def test_noop_review_drift_stops_without_history_write_or_catchup(self):
+        self.install()
+        self.clear_plan_args()
+        self.args.sui_client_ids = "1"
+        previous = self.files_before()
+        self.api.saves.clear()
+        self.calls.clear()
+
+        def confirm(prompt):
+            self.api.data[1]["expiry"] = int(monthly.instant("2027-01-21T00:00:00+08:00").timestamp())
+            return True
+
+        with patch.object(m, "confirm_yes_no", side_effect=confirm), \
+                patch.object(m, "Snapshot", side_effect=AssertionError("漂移不建原生快照")), \
+                patch.object(m, "begin_sui_operation", side_effect=AssertionError("漂移不建历史")):
+            with self.assertRaisesRegex(RuntimeError, "确认期间用户实际到期或原生开关改变"):
+                self.install()
+        self.assert_no_write_or_catchup(previous)
+        self.assertEqual(self.api.data[1]["expiry"],
+                         int(monthly.instant("2027-01-21T00:00:00+08:00").timestamp()))
+
     def test_elapsed_repair_keeps_paused_timer_and_disabled_user(self):
         self.seed_plan(enabled=False, anchor_day=26, first_reset="2026-12-26T00:00:00",
                        reenable_disabled=True)

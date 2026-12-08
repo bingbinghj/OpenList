@@ -670,6 +670,7 @@ class RouteGuard:
         self.boot_id = boot_id or self.kernel_boot_id
         self.download = downloader or download
         self.receipt_path = self.paths.at("/var/lib/reality-site/s-ui-route-guard.json")
+        self._draft_contexts = []
         # /var/lib/reality-site 可能已被旧安装设为 0700；规则本身不是秘密，
         # 放在 share 下供非 root S-UI 服务读，同时只允许 root 写入。
         self.seed_folder = self.paths.at("/usr/local/share/reality-site/rule-sets")
@@ -700,7 +701,8 @@ class RouteGuard:
 
     def other_pending(self, service):
         """合作功能共享一份 base，未知提交不能被另一个菜单的保存掩盖。"""
-        for name in ("s-ui-route-guard.json", "s-ui-youtube.json"):
+        self.host.check_pending_sui_restores(self.paths, service)
+        for name in ("s-ui-route-guard.json", "s-ui-youtube.json", "s-ui-dns-unlock.json"):
             path = self.paths.at("/var/lib/reality-site/" + name)
             if path == self.receipt_path or (not path.exists() and not path.is_symlink()):
                 continue
@@ -797,6 +799,21 @@ class RouteGuard:
         return list(dict.fromkeys(tags)), outbound, list(dict.fromkeys(domains))
 
     def folder(self):
+        """候选预检使用临时草稿；取消/失败由入口finally清理，不占五份备份额度。"""
+        parent = self.paths.at("/run/reality-site-drafts")
+        _safe_parents(parent)
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        context = tempfile.TemporaryDirectory(prefix="route-", dir=parent)
+        self._draft_contexts.append(context)
+        path = Path(context.name)
+        path.chmod(0o700)
+        return path
+
+    def cleanup_drafts(self):
+        while self._draft_contexts:
+            self._draft_contexts.pop().cleanup()
+
+    def native_folder(self):
         name = self.clock().strftime("%Y%m%dT%H%M%S%fZ") + "-s-ui-route-guard"
         _safe_parents(self.paths.backups / "placeholder")
         self.paths.backups.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -805,7 +822,17 @@ class RouteGuard:
         path.chmod(0o700)
         if path.stat().st_uid != 0:
             raise RuntimeError("路由备份目录必须由 root 管理。")
+        self.host.backup_module().claim_current_artifact(path)
         return path
+
+    def promote_folder(self, draft):
+        """确认和CAS后才认领新的空原生目录，再搬入本轮审核材料。"""
+        folder = self.native_folder()
+        for item in Path(draft).rglob("*"):
+            if item.is_symlink():
+                raise RuntimeError("本轮临时审核材料含符号链接，未提交。")
+        shutil.copytree(draft, folder, dirs_exist_ok=True)
+        return folder
 
     def checker_version(self, binary, expected):
         result = self.run([binary, "version"], check=False, quiet=True, timeout=10)
@@ -1119,13 +1146,13 @@ class RouteGuard:
 
     def submit_plan(self, api, snapshot, inventory, initial, plan, previous, folder, service, endpoint,
                     *, hashes=None, prompt="确认保存以上路由配置"):
-        """共用单次保存事务：具体候选先备份，确认默认 n，intent 早于 POST。
+        """共用单次保存事务：候选先临时审核，确认默认 n，intent 早于 POST。
 
         安装、撤销与 YouTube 配置共用同一套 CAS、库存及回执复核和
         核心重建观察；请求结果未知只读重查，不把未知当作失败后重发。
         """
         if not self.host.confirm_yes_no(prompt):
-            self.say("已保留可审核的私有候选和备份，尚未保存 S-UI 配置。")
+            self.say("已取消；尚未保存 S-UI 配置，未创建操作备份，临时审核草稿随本项清理。")
             return None
         baseline = self.baseline(api)
         if baseline["core_version"] != initial["core_version"]:
@@ -1145,6 +1172,11 @@ class RouteGuard:
             receipt["former_managed"] = copy.deepcopy(plan["former_managed"])
         if self.existing() != previous:
             raise RuntimeError("路由回执已被并发修改，未覆盖新回执或未决 intent，也未提交旧计划。")
+        if not getattr(self.host, "SKIP_OPERATION_HISTORY", False):
+            self.host.begin_sui_operation(self.paths, self.feature, service,
+                                          config=snapshot.config, receipt=previous)
+        folder = self.promote_folder(folder)
+        receipt["backup"] = str(folder)
         private_json(self.receipt_path, receipt)
         self.say("正在原生保存 base config，并等待核心重新启动的可观察证据…")
         response_unknown = False
@@ -1164,6 +1196,12 @@ class RouteGuard:
         raise RuntimeError("配置保存或核心重建未能确认；保留 pending 回执，不重发、不重启整个面板。核对：" + str(folder))
 
     def remove(self, settings, args):
+        try:
+            return self._remove(settings, args)
+        finally:
+            self.cleanup_drafts()
+
+    def _remove(self, settings, args):
         """撤销仅本功能的当前托管块；后续手工配置和 YouTube 块均保留。"""
         with self.shared_lock():
             previous, service, endpoint, api = self.connect(args)
@@ -1198,6 +1236,12 @@ class RouteGuard:
                                     hashes=previous.get("seed_sha256", {}), prompt="确认取消本脚本的回国流量屏蔽")
 
     def setup(self, settings, args):
+        try:
+            return self._setup(settings, args)
+        finally:
+            self.cleanup_drafts()
+
+    def _setup(self, settings, args):
         """完成计划、规则数据校验及私有备份后，交互确认是最后一步。"""
         with self.shared_lock():
             previous, service, endpoint, api = self.connect(args)

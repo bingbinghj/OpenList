@@ -770,11 +770,12 @@ class InstallationTests(unittest.TestCase):
             self.install()
         self.assertEqual(self.api.saves, [])
 
-    def test_cancelling_review_keeps_candidate_but_does_not_submit(self):
+    def test_cancelling_review_cleans_drafts_without_backup_or_submit(self):
         self.answer.return_value = "n"
         self.assertIsNone(self.install())
         self.assertEqual(self.api.saves, [])
-        self.assertEqual(len(list(self.paths.backups.glob("*/base-candidate.json"))), 1)
+        self.assertEqual(len(list(self.paths.backups.glob("*/base-candidate.json"))), 0)
+        self.assertEqual(list(self.paths.at("/run/reality-site-drafts").glob("route-*")), [])
         self.assertFalse(self.manager.receipt_path.exists())
 
     def test_keyboard_enter_selects_every_enabled_proxy_type_and_excludes_other_inbounds(self):

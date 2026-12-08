@@ -353,6 +353,32 @@ class SystemSettingsTests(unittest.TestCase):
                         self.assertEqual(path.read_bytes(), content)
                     self.assertEqual(len(self.snapshots(paths)), 1)
 
+    def test_repeated_shanghai_action_does_not_write_or_create_another_snapshot(self):
+        paths, fake, settings = self.isolated()
+        self.assertTrue(settings.timezone_shanghai())
+        before = {path: path.read_bytes() for path in (fake.localtime, fake.timezone_file,
+                  paths.sui_monthly_config, paths.sui_monthly_state)}
+        fake.calls.clear()
+        with patch.object(m, "Snapshot", side_effect=AssertionError("已一致不创建快照")), \
+                patch.object(m, "begin_host_operation", side_effect=AssertionError("已一致不创建历史")):
+            self.assertFalse(settings.timezone_shanghai())
+        self.assertEqual([args for args, _ in fake.calls],
+                         [["timedatectl", "show", "--property=Timezone", "--value"]])
+        self.assertEqual(len(self.snapshots(paths)), 1)
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_missing_tzdata_begins_history_before_native_package_installation(self):
+        paths, fake, settings = self.isolated(have_zone=False)
+        history_events = []
+        def begin(current_paths):
+            self.assertIs(current_paths, paths)
+            history_events.append(list(fake.calls))
+        with patch.object(m, "begin_host_operation", side_effect=begin):
+            self.assertTrue(settings.timezone_shanghai())
+        self.assertEqual(len(history_events), 1)
+        self.assertFalse(any(args[0] == "apt-get" for args, _ in history_events[0]))
+
     def test_timezone_failure_restores_config_and_missing_database_stops_before_change(self):
         for fault in ("command", "state", "localtime", "interrupt", "missing-database"):
             with self.subTest(fault=fault):
@@ -372,7 +398,7 @@ class SystemSettingsTests(unittest.TestCase):
                 self.assertEqual(paths.sui_monthly_config.read_bytes(), monthly)
                 commands = [args for args, _ in fake.calls]
                 if fault == "missing-database":
-                    self.assertFalse(any(args[0] == "timedatectl" for args in commands))
+                    self.assertFalse(any(args[:2] == ["timedatectl", "set-timezone"] for args in commands))
                     self.assertEqual(self.snapshots(paths), [])
                 else:
                     self.assertEqual(commands[-1], ["timedatectl", "set-timezone", "Etc/UTC"])
@@ -398,7 +424,7 @@ class SystemMenuTests(unittest.TestCase):
         # 错误加载 Deployment 会立即失败，空 VPS 无站点域名也必须能使用两项。
         with patch.object(m, "Deployment", side_effect=AssertionError("不得加载站点状态")) as deployment, \
                 patch.object(sys, "argv", ["manager.py"]), \
-                patch.object(m, "ask", side_effect=["14", "15", "14", "0"]) as ask:
+                patch.object(m, "ask", side_effect=["19", "20", "19", "0"]) as ask:
             self.assertEqual(m.main(), 0)
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(self.system.hostname.call_args_list, [call(None), call(None)])
@@ -413,7 +439,7 @@ class SystemMenuTests(unittest.TestCase):
                                      status=Mock())
         with patch.object(m, "Deployment", return_value=deployment), \
                 patch.object(sys, "argv", ["manager.py", "--hostname", "DeBee"]), \
-                patch.object(m, "ask", side_effect=["14", "15", "5", "0"]) as ask:
+                patch.object(m, "ask", side_effect=["19", "20", "22", "0"]) as ask:
             self.assertEqual(m.main(), 0)
         self.system.hostname.assert_called_once_with("debee")
         self.system.timezone_shanghai.assert_called_once_with()

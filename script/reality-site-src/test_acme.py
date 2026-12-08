@@ -7,6 +7,7 @@
 """
 import io
 import json
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -117,8 +118,10 @@ class CertificateAddressTests(unittest.TestCase):
             deployment.validate_certificate, deployment.persist = Mock(), Mock()
             settings = m.Settings(domain="files.example.com", email="operator@example.com")
             with patch.object(m, "say"), patch.object(m.socket, "getaddrinfo",
-                    return_value=[address_record("2001:4860:4860::8888")]):
+                    return_value=[address_record("2001:4860:4860::8888")]), \
+                    patch.object(m, "begin_host_operation") as begin:
                 deployment.certificate(settings)
+            begin.assert_called_once_with(paths)
             issue, install = calls
             self.assertIn("--issue", issue)
             self.assertNotIn("--keylength", issue)
@@ -127,6 +130,112 @@ class CertificateAddressTests(unittest.TestCase):
             self.assertIn(paths.key, install)
             self.assertIn(paths.cert, install)
             deployment.persist.assert_called_once_with(settings, "certificate")
+
+
+class ACMEInstallBoundaryTests(unittest.TestCase):
+    """续期安装只作用于临时根；命令全部模拟，核对幂等和实际修改前的备份。"""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.paths = m.Paths(Path(self.temp.name))
+        self.settings = m.Settings(domain="files.example.com", email="operator@example.com")
+        self.events, self.cron = [], None
+        self.active, self.enabled = True, True
+        self.cron_error = None
+        m.write(self.paths.acme, "#!/bin/sh\n# fixture only; never execute\n")
+        self.deployment = m.Deployment(self.paths, runner=self.runner)
+        self.patches = [patch.object(m.shutil, "which", return_value="fixture-crontab"),
+            patch.object(m, "say"),
+            patch.object(m, "begin_host_operation", side_effect=lambda paths:
+                self.events.append(("backup", paths))),
+            # Windows chmod 不表达 POSIX 执行位；仅本 fixture 模拟已核验的 0755。
+            patch.object(m.stat, "S_IMODE", return_value=0o755)]
+        for item in self.patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def renewal_line(self, script=None, home=None):
+        return '17 0 * * * ' + shlex.quote(str(script or self.paths.acme)) + ' --cron --home ' + \
+            shlex.quote(str(home or self.paths.acme_home)) + ' > /dev/null\n'
+
+    def runner(self, command, **kwargs):
+        command = [str(item) for item in command]
+        self.events.append(("command", command))
+        if command == ["systemctl", "is-active", "--quiet", "cron"]:
+            return subprocess.CompletedProcess(command, 0 if self.active else 3, "", "")
+        if command == ["systemctl", "is-enabled", "--quiet", "cron"]:
+            return subprocess.CompletedProcess(command, 0 if self.enabled else 1, "", "")
+        if command == ["systemctl", "enable", "--now", "cron"]:
+            self.assertEqual(self.events[-2][0], "backup")
+            self.active = self.enabled = True
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command == ["crontab", "-l"]:
+            if self.cron_error:
+                return subprocess.CompletedProcess(command, 1, "", self.cron_error)
+            return subprocess.CompletedProcess(command, 1 if self.cron is None else 0,
+                self.cron or "", "no crontab for root" if self.cron is None else "")
+        if "--install-cronjob" in command:
+            self.assertEqual(self.events[-2][0], "backup")
+            self.cron = self.renewal_line()
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError("未模拟命令，禁止执行：" + repr(command))
+
+    def initialize(self):
+        self.deployment.install_acme(self.settings)
+        self.events.clear()
+
+    def test_repeated_install_keeps_active_service_crontab_and_hook_unchanged(self):
+        self.initialize()
+        hook, cron = self.paths.reload.read_bytes(), self.cron
+        with patch.object(m, "write", side_effect=AssertionError("无变化不能重写钩子")):
+            self.deployment.install_acme(self.settings)
+        self.assertEqual(self.paths.reload.read_bytes(), hook)
+        self.assertEqual(self.cron, cron)
+        self.assertFalse(any(kind == "backup" for kind, _ in self.events))
+        self.assertTrue(all(command in (["systemctl", "is-active", "--quiet", "cron"],
+            ["systemctl", "is-enabled", "--quiet", "cron"], ["crontab", "-l"])
+            for kind, command in self.events if kind == "command"))
+
+    def test_missing_job_has_one_backup_before_one_official_install(self):
+        self.initialize()
+        self.cron = None
+        self.deployment.install_acme(self.settings)
+        self.assertEqual(sum(kind == "backup" for kind, _ in self.events), 1)
+        self.assertEqual(sum("--install-cronjob" in command for kind, command in self.events
+                             if kind == "command"), 1)
+        self.assertEqual(self.cron, self.renewal_line())
+
+    def test_service_change_is_backed_up_and_current_job_is_not_reinstalled(self):
+        self.initialize()
+        self.active = False
+        self.deployment.install_acme(self.settings)
+        self.assertTrue(self.active and self.enabled)
+        self.assertEqual(sum(kind == "backup" for kind, _ in self.events), 1)
+        self.assertFalse(any("--install-cronjob" in command for kind, command in self.events
+                             if kind == "command"))
+
+    def test_hook_upgrade_is_backed_up_before_write(self):
+        self.initialize()
+        m.write(self.paths.reload, "#!/bin/sh\n" + m.MARKER + "\n# older owned hook\n")
+        self.deployment.install_acme(self.settings)
+        self.assertEqual(sum(kind == "backup" for kind, _ in self.events), 1)
+        self.assertIn("/usr/sbin/nginx -t", self.paths.reload.read_text("utf-8"))
+        self.assertFalse(any("--install-cronjob" in command for kind, command in self.events
+                             if kind == "command"))
+
+    def test_unknown_existing_job_or_query_failure_stops_without_backup(self):
+        self.initialize()
+        for cron, error in ((self.renewal_line(script="/other/acme.sh", home="/other"), None),
+                            (self.renewal_line() * 2, None),
+                            (None, "fixture crontab permission denied")):
+            with self.subTest(cron=cron, error=error):
+                self.cron, self.cron_error = cron, error
+                self.events.clear()
+                with self.assertRaises(RuntimeError):
+                    self.deployment.install_acme(self.settings)
+                self.assertFalse(any(kind == "backup" for kind, _ in self.events))
+                self.assertFalse(any("--install-cronjob" in command for kind, command in self.events
+                                     if kind == "command"))
 
 
 class DNSResponse(io.BytesIO):

@@ -6,6 +6,7 @@ import argparse
 import base64
 from contextlib import closing, contextmanager
 import copy
+import contextvars
 from dataclasses import asdict, dataclass, field
 import datetime
 from functools import cmp_to_key
@@ -41,7 +42,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 # 维护源码保持可直接解析；生成器把独立助手完整注入各自的字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
@@ -49,6 +50,13 @@ ROUTE_GUARD_SOURCE = ""
 NETWORK_TUNE_SOURCE = ""
 SOCKS_SOURCE = ""
 YOUTUBE_SOURCE = ""
+DNS_UNLOCK_SOURCE = ""
+BACKUP_RESTORE_SOURCE = ""
+SUI_RESTORE_SOURCE = ""
+HOST_RESTORE_SOURCE = ""
+NETWORK_RESTORE_SOURCE = ""
+GITHUB_IPV6_SOURCE = ""
+ACTIVE_OPERATION_HISTORY = contextvars.ContextVar("reality_site_operation_history", default=None)
 # SOCKS 凭据不放在命令行；这里只传播与本项有关的监听、名称和私有文件路径。
 SOCKS_ARGUMENTS = ("socks_listen", "socks_port", "socks_tag", "socks_username", "socks_server", "socks_password_file")
 # 数值参数以 None 表示未显式提供，由网络助手在独立流程内选择默认值。
@@ -405,6 +413,12 @@ class Snapshot:
             "%Y%m%dT%H%M%S%fZ") + "-" + label)
         self.folder.mkdir(parents=True, mode=0o700)
         self.folder.chmod(0o700)
+        # 普通菜单在真实修改边界才创建有限状态历史。恢复 Coordinator 已
+        # 建立当前 before 操作时，沿用它的 context，不另建重复历史。
+        current_history = ACTIVE_OPERATION_HISTORY.get()
+        if current_history is not None:
+            current_history.ensure(paths)
+        backup_module().claim_current_artifact(self.folder)
         self.entries = {}
 
     def capture(self, path):
@@ -573,20 +587,25 @@ class SystemSettingsManager:
         return True
 
     def timezone_shanghai(self):
+        previous = self.run(["timedatectl", "show", "--property=Timezone", "--value"], quiet=True).stdout.strip()
+        if not previous:
+            raise RuntimeError("无法读取当前系统时区，尚未修改配置。")
         zone = self.paths.at("/usr/share/zoneinfo/" + self.SHANGHAI)
         if not zone.is_file():
             # 最小化 Debian 镜像可能没有 tzdata，仅在缺失时安装原生时区数据库。
+            begin_host_operation(self.paths)
             self.run(["apt-get", "update"], timeout=600)
             self.run(["apt-get", "install", "-y", "--no-install-recommends", "tzdata"], timeout=600)
         if not zone.is_file():
             raise RuntimeError("tzdata 未提供 Asia/Shanghai，尚未修改时区。")
-        previous = self.run(["timedatectl", "show", "--property=Timezone", "--value"], quiet=True).stdout.strip()
-        if not previous:
-            raise RuntimeError("无法读取当前系统时区，尚未修改配置。")
         localtime = self.paths.at("/etc/localtime")
         timezone = self.paths.at("/etc/timezone")
         if timezone.is_symlink() or (timezone.exists() and not timezone.is_file()):
             raise RuntimeError("/etc/timezone 类型异常，请先核对。")
+        if (previous == self.SHANGHAI and localtime.is_file() and localtime.read_bytes() == zone.read_bytes() and
+                (not timezone.exists() or timezone.read_text("utf-8").strip() == self.SHANGHAI)):
+            say("当前已经是 Asia/Shanghai（UTC+8），原生配置一致；无需修改或创建备份。")
+            return False
         snapshot = Snapshot(self.paths, "timezone-shanghai")
         snapshot.capture(localtime)
         snapshot.capture(timezone)
@@ -1409,20 +1428,36 @@ class Deployment:
         for path in (self.paths.manager, self.paths.wrapper):
             guarded(path)
         old = read_json(self.paths.state, {})
-        stages = old.get("stages", [])
+        stages = list(old.get("stages", []))
         if stage not in stages:
             stages.append(stage)
         text = Path(__file__).read_text("utf-8")
         if MARKER not in text:
             text = MARKER + "\n" + text
-        write(self.paths.manager, text, 0o755)
-        write(self.paths.wrapper, "#!/bin/sh\n" + MARKER + "\nexec python3 " +
-              shlex.quote(str(self.paths.manager)) + ' "$@"\n', 0o755)
-        self.paths.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.paths.state.parent.chmod(0o700)
-        save_json(self.paths.state, {"owner": "reality-site-setup", "version": VERSION,
-                  "settings": asdict(settings), "stages": stages,
-                  "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        wrapper = "#!/bin/sh\n" + MARKER + "\nexec python3 " + shlex.quote(str(self.paths.manager)) + ' "$@"\n'
+        state = dict(old, owner="reality-site-setup", version=VERSION, settings=asdict(settings), stages=stages)
+        files = {self.paths.manager: (text, 0o755), self.paths.wrapper: (wrapper, 0o755)}
+        changes = {path: (content, mode) for path, (content, mode) in files.items()
+                   if not path.is_file() or path.read_text("utf-8") != content or
+                   stat.S_IMODE(path.stat().st_mode) != mode}
+        if state != old:
+            state["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            changes[self.paths.state] = (json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
+        if not changes:
+            return False
+        # 当前实例辅助文件需要实际升级时才备份；时间戳不用于制造无变化写入。
+        # 其来源仍由本轮动作捕获，保留旧 state 中管理员附加的未知元数据。
+        begin_host_operation(self.paths)
+        snapshot = Snapshot(self.paths, "manager-state")
+        try:
+            self.paths.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.paths.state.parent.chmod(0o700)
+            for path, (content, mode) in changes.items():
+                snapshot.replace(path, content, mode)
+        except Exception:
+            snapshot.restore()
+            raise
+        return True
 
     def active(self):
         return self.run(["systemctl", "is-active", "--quiet", "nginx"],
@@ -1522,6 +1557,7 @@ class Deployment:
         self.listener_preflight(settings, None if full else (settings.http_port,))
         if not shutil.which("nginx"):
             say("正在安装 Nginx 与 stream 模块……")
+            begin_host_operation(self.paths)
             self.packages(["nginx", "libnginx-mod-stream", "openssl", "curl", "ca-certificates"])
         else:
             version = self.run(["nginx", "-V"], quiet=True)
@@ -1529,6 +1565,7 @@ class Deployment:
             if "--with-stream" not in build:
                 raise RuntimeError("当前自编译 Nginx 没有 stream 功能；请先安装支持 stream 的版本。")
             if "--with-stream=dynamic" in build and not self.paths.at("/usr/lib/nginx/modules/ngx_stream_module.so").exists():
+                begin_host_operation(self.paths)
                 self.packages(["libnginx-mod-stream"])
         version = self.run(["nginx", "-v"], quiet=True)
         match = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", version.stdout + version.stderr)
@@ -1607,25 +1644,36 @@ class Deployment:
         managed = {self.paths.http.resolve(), self.paths.stream.resolve()}
         other_http = [node for server, children in graph.http_servers if server.path.resolve() not in managed
                       for node in children if listen_port(node) == settings.http_port]
-        self.paths.webroot.mkdir(parents=True, exist_ok=True)
-        self.paths.webroot.chmod(0o755)
         challenge = self.paths.webroot / ".well-known/acme-challenge"
-        challenge.mkdir(parents=True, exist_ok=True)
-        challenge.chmod(0o755)
         config = http_config(settings, self.paths, default=not other_http)
         if self.paths.http.is_file():
             previous = self.paths.http.read_text("utf-8")
             if "# BEGIN REALITY SITE HTTPS" in previous:
                 config += "\n# BEGIN REALITY SITE HTTPS" + previous.split("# BEGIN REALITY SITE HTTPS", 1)[1]
         was_active = self.active()
-        snapshot = Snapshot(self.paths, "acme-http")
-        for path in (self.paths.state, self.paths.manager, self.paths.wrapper):
-            snapshot.capture(path)
+        edits = {path: text for path, text in self.include_changes(graph, False).items()
+                 if path.read_text("utf-8") != text}
+        needs_http = not self.paths.http.is_file() or self.paths.http.read_text("utf-8") != config
+        needs_directories = any(not path.is_dir() or stat.S_IMODE(path.stat().st_mode) != 0o755
+                                for path in (self.paths.webroot, challenge))
+        enabled = self.run(["systemctl", "is-enabled", "--quiet", "nginx"], quiet=True, check=False).returncode == 0
+        snapshot = None
+        if needs_http or edits or not was_active or not enabled or needs_directories:
+            begin_host_operation(self.paths)
+            snapshot = Snapshot(self.paths, "acme-http")
+            for path in (self.paths.state, self.paths.manager, self.paths.wrapper):
+                snapshot.capture(path)
         try:
-            snapshot.replace(self.paths.http, config)
-            for path, text in self.include_changes(graph, False).items():
+            if needs_directories:
+                for path in (self.paths.webroot, challenge):
+                    path.mkdir(parents=True, exist_ok=True)
+                    path.chmod(0o755)
+            if needs_http:
+                snapshot.replace(self.paths.http, config)
+            for path, text in edits.items():
                 snapshot.replace(path, text, path.stat().st_mode & 0o777)
-            self.reload_nginx()
+            if needs_http or edits or not was_active:
+                self.reload_nginx()
             probe = challenge / ("reality-site-check-" + os.urandom(6).hex())
             content = os.urandom(20).hex()
             write(probe, content, 0o644)
@@ -1652,11 +1700,13 @@ class Deployment:
             finally:
                 probe.unlink(missing_ok=True)
             self.persist(settings, "acme-http")
-            self.run(["systemctl", "enable", "nginx"], quiet=True)
+            if not enabled:
+                self.run(["systemctl", "enable", "nginx"], quiet=True)
         except Exception:
-            self.restore_nginx(snapshot, was_active)
+            if snapshot is not None:
+                self.restore_nginx(snapshot, was_active)
             raise
-        say("HTTP-01 本机验证路径已就绪；备份：" + str(snapshot.folder))
+        say("HTTP-01 本机验证路径已就绪" + ("；备份：" + str(snapshot.folder) if snapshot else "；现有配置已核验，无需重写。"))
 
     def install_site(self, settings):
         marker = self.paths.at("/opt/openlist-lite/.install.json")
@@ -1667,12 +1717,19 @@ class Deployment:
             if actual_port != settings.site_port:
                 raise RuntimeError("已有 OpenList Lite 实际端口为 " + str(actual_port) +
                                    "，请使用 --site-port 指定它，脚本不替换原账号配置。")
-            self.run(["systemctl", "start", "openlist-lite"], quiet=True)
+            # 已安装且正在运行时只核对实际监听，不把无变化重复记为备份。
+            # 真正由停止态启动时，先捕获这一动作的有限服务状态。
+            active = self.run(["systemctl", "is-active", "openlist-lite"],
+                              quiet=True, check=False).returncode == 0
+            if not active:
+                begin_host_operation(self.paths)
+                self.run(["systemctl", "start", "openlist-lite"], quiet=True)
             say("已使用现有 OpenList Lite 安装。")
         else:
             with tempfile.TemporaryDirectory(prefix="reality-site-openlist-") as folder:
                 installer = Path(folder) / "v4.sh"
                 fetch(OPENLIST_INSTALLER, installer)
+                begin_host_operation(self.paths)
                 self.run(["bash", installer, "install", "--port", settings.site_port], timeout=600)
         self.check_site(settings)
         self.persist(settings, "openlist")
@@ -1689,10 +1746,58 @@ class Deployment:
         except Exception as error:
             raise RuntimeError("OpenList Lite 本机健康检查失败，请先安装或启动站点。") from error
 
+    def acme_cron_installed(self):
+        """只读核验当前 home 的官方续期行，不执行 crontab 中的内容。
+
+        官方安装器会按 acme.sh 关键字判断已有任务；其他 home 或无法
+        证明身份的自定义命令不能被当作本实例已配置，也不能被我们覆盖。
+        """
+        current = self.run(["crontab", "-l"], check=False, quiet=True)
+        if current.returncode:
+            if "no crontab" in (current.stderr + current.stdout).lower():
+                return False
+            raise RuntimeError("无法只读核验 root 的续期任务，尚未修改 crontab。")
+        matches, ambiguous = 0, False
+        for line in current.stdout.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            fields = stripped.split(None, 1 if stripped.startswith("@") else 5)
+            if len(fields) != (2 if stripped.startswith("@") else 6):
+                continue
+            try:
+                words = shlex.split(fields[-1])
+            except ValueError:
+                words = []
+            if "acme.sh" not in fields[-1] or "--cron" not in fields[-1]:
+                continue
+            executable = words[1:] if words[:1] == ["sh"] else words
+            home_positions = [index for index, word in enumerate(words) if word == "--home"]
+            if (executable[:2] == [str(self.paths.acme), "--cron"] and len(home_positions) == 1 and
+                    home_positions[0] + 1 < len(words) and
+                    words[home_positions[0] + 1] == str(self.paths.acme_home)):
+                matches += 1
+            else:
+                ambiguous = True
+        if matches > 1 or (not matches and ambiguous):
+            raise RuntimeError("已有 ACME 续期行与本实例不一致或重复，请先核对 root crontab；未覆盖管理员任务。")
+        return matches == 1
+
     def install_acme(self, settings):
+        guarded(self.paths.reload)
+        hook = ("#!/bin/sh\n" + MARKER + "\nset -eu\n/usr/sbin/nginx -t\n"
+                "if /usr/bin/systemctl is-active --quiet nginx; then\n"
+                "    /usr/bin/systemctl reload nginx\nfi\n")
         if not shutil.which("crontab"):
+            begin_host_operation(self.paths)
             self.packages(["cron"])
-        self.run(["systemctl", "enable", "--now", "cron"], quiet=True)
+        cron_active = self.run(["systemctl", "is-active", "--quiet", "cron"],
+                               quiet=True, check=False).returncode == 0
+        cron_enabled = self.run(["systemctl", "is-enabled", "--quiet", "cron"],
+                                quiet=True, check=False).returncode == 0
+        if not cron_active or not cron_enabled:
+            begin_host_operation(self.paths)
+            self.run(["systemctl", "enable", "--now", "cron"], quiet=True)
         home_options = ["--home", self.paths.acme_home]
         if not self.paths.acme.is_file():
             say("正在安装官方 acme.sh……")
@@ -1708,15 +1813,18 @@ class Deployment:
                 scripts = list(Path(folder).glob("acme.sh-*/acme.sh"))
                 if len(scripts) != 1:
                     raise RuntimeError("acme.sh 源码包结构不匹配。")
+                begin_host_operation(self.paths)
                 self.run(["sh", scripts[0], "--install", *home_options, "--no-profile",
                           "--accountemail", settings.email], quiet=True, cwd=scripts[0].parent)
-        # Official acme.sh performs an idempotent cron installation for its home.
-        self.run(["sh", self.paths.acme, "--install-cronjob", *home_options], quiet=True)
-        guarded(self.paths.reload)
-        hook = ("#!/bin/sh\n" + MARKER + "\nset -eu\n/usr/sbin/nginx -t\n"
-                "if /usr/bin/systemctl is-active --quiet nginx; then\n"
-                "    /usr/bin/systemctl reload nginx\nfi\n")
-        write(self.paths.reload, hook, 0o755)
+        if not self.acme_cron_installed():
+            begin_host_operation(self.paths)
+            self.run(["sh", self.paths.acme, "--install-cronjob", *home_options], quiet=True)
+            if not self.acme_cron_installed():
+                raise RuntimeError("官方 acme.sh 续期任务未通过只读核验，请核对 root crontab。")
+        if (not self.paths.reload.is_file() or self.paths.reload.read_text("utf-8") != hook or
+                stat.S_IMODE(self.paths.reload.stat().st_mode) != 0o755):
+            begin_host_operation(self.paths)
+            write(self.paths.reload, hook, 0o755)
 
     def certificate(self, settings):
         if settings.http_port != 80:
@@ -1730,6 +1838,9 @@ class Deployment:
         # 不硬编码 --keylength，交由官方 acme.sh 使用自身默认值。新版默认
         # 使用 ECC，已不再接受普通 ec-256 申请；安装仍用 --ecc 和固定路径。
         # 日后续期由 acme.sh 管理，不添加 --force 去绕过官方检查。
+        # issue 可能更新 ACME 账户与签发状态，必须先捕获原安装证书；
+        # 即使 HTTP 和 cron 已一致，也不能等 install-cert 写入后才备份。
+        begin_host_operation(self.paths)
         issued = self.run(["sh", self.paths.acme, "--issue", "--server", "letsencrypt",
                            "-d", settings.domain, "--webroot", self.paths.webroot,
                            "--home", self.paths.acme_home,
@@ -1795,27 +1906,42 @@ class Deployment:
         # Combine source spans before writing, including inline virtual hosts.
         for path, additions in self.include_changes(graph, True, raw=True).items():
             edits.setdefault(path, []).extend(additions)
-        changes = apply_edits(edits)
+        changes = {path: content for path, content in apply_edits(edits).items()
+                   if path.read_text("utf-8") != content}
         other_http = [node for server, children in graph.http_servers if server.path.resolve() not in managed
                       for node in children if listen_port(node) == settings.http_port]
         was_active = self.active()
+        enabled = self.run(["systemctl", "is-enabled", "--quiet", "nginx"], quiet=True, check=False).returncode == 0
+        http_text = http_config(settings, self.paths, default=not other_http) + tls_config(settings, self.paths, self.nginx_version)
+        stream_text = stream_config(settings)
+        patch = {"listen": "127.0.0.1", "listen_port": settings.reality_port,
+                 "tls": {"enabled": True, "server_name": settings.domain,
+                         "reality": {"enabled": True, "handshake": {
+                             "server": "127.0.0.1", "server_port": settings.tls_port}}}}
+        needs_http = not self.paths.http.is_file() or self.paths.http.read_text("utf-8") != http_text
+        needs_stream = not self.paths.stream.is_file() or self.paths.stream.read_text("utf-8") != stream_text
+        needs_patch = read_json(self.paths.patch) != patch
+        if not needs_http and not needs_stream and not needs_patch and not changes and was_active and enabled:
+            self.persist(settings, "nginx")
+            say("Nginx 实际配置、复用映射与服务状态已符合目标，无需写入配置或重载。")
+            return False
         snapshot = Snapshot(self.paths, "nginx")
         for path in (self.paths.state, self.paths.manager, self.paths.wrapper, self.paths.patch):
             snapshot.capture(path)
         try:
-            snapshot.replace(self.paths.http, http_config(settings, self.paths, default=not other_http) +
-                             tls_config(settings, self.paths, self.nginx_version))
-            snapshot.replace(self.paths.stream, stream_config(settings))
+            if needs_http:
+                snapshot.replace(self.paths.http, http_text)
+            if needs_stream:
+                snapshot.replace(self.paths.stream, stream_text)
             for path, content in changes.items():
                 snapshot.replace(path, content, path.stat().st_mode & 0o777)
-            self.reload_nginx()
+            if needs_http or needs_stream or changes or not was_active:
+                self.reload_nginx()
             self.persist(settings, "nginx")
-            save_json(self.paths.patch, {
-                "listen": "127.0.0.1", "listen_port": settings.reality_port,
-                "tls": {"enabled": True, "server_name": settings.domain,
-                        "reality": {"enabled": True, "handshake": {
-                            "server": "127.0.0.1", "server_port": settings.tls_port}}}})
-            self.run(["systemctl", "enable", "nginx"], quiet=True)
+            if needs_patch:
+                save_json(self.paths.patch, patch)
+            if not enabled:
+                self.run(["systemctl", "enable", "nginx"], quiet=True)
         except Exception:
             self.restore_nginx(snapshot, was_active)
             say("配置失败，已恢复本次写入前的 Nginx 文件；备份：" + str(snapshot.folder))
@@ -2090,7 +2216,7 @@ class SuiBinder:
             raise RuntimeError("未找到该 S-UI 进程实际使用的原生数据库；未创建或修改数据库。")
         return SuiService(unit, binary, folder, database, pid, values.get("User") or "root")
 
-    def discover_service(self, requested=None):
+    def discover_service(self, requested=None, *, optional=False):
         if requested:
             return self.service_record(requested)
         result = self.run(["systemctl", "list-units", "--type=service", "--state=running",
@@ -2102,6 +2228,8 @@ class SuiBinder:
                 services.append(self.service_record(unit, automatic=True))
             except (RuntimeError, OSError, ValueError):
                 continue
+        if optional and not services:
+            return None
         if len(services) != 1:
             raise RuntimeError("未找到唯一的兼容 S-UI 服务；请用 --sui-service 指定已运行的服务名。")
         return services[0]
@@ -2190,7 +2318,7 @@ class SuiBinder:
                 endpoint = self._saved_endpoint(record.get(key))
                 if endpoint:
                     return endpoint
-        for name in ("s-ui-route-guard.json", "s-ui-youtube.json"):
+        for name in ("s-ui-route-guard.json", "s-ui-youtube.json", "s-ui-dns-unlock.json"):
             record = self._private_record(self.paths.at("/var/lib/reality-site/" + name))
             if (self._record_matches(record, service) and record.get("schema") == 1 and
                     record.get("status") in ("active", "removed", "pending", "rollback-unconfirmed")):
@@ -2548,6 +2676,7 @@ class SuiBinder:
         service = self.discover_service(getattr(args, "sui_service", None) or saved.get("service"))
         if saved and not self._record_matches(saved, service):
             raise RuntimeError("面板开关记录与当前 S-UI 实例不一致，未修改监听。")
+        check_pending_sui_restores(self.paths, service)
         old_endpoint = SuiEndpoint(**saved["endpoint"]) if saved else None
         initial = self.panel_endpoint(args, service, fallback=old_endpoint)
         preferred = initial.connect
@@ -2584,6 +2713,20 @@ class SuiBinder:
                                sui_path(before["webPath"]), connect)
         new_api = self.api_factory(endpoint, token, **client_options)
         expected = dict(before, webListen=desired)
+        if before["webListen"] == desired:
+            self.verify_values(old_api.settings(), before)
+            self.wait_api(new_api, expected, listener_check=lambda:
+                          self.verify_panel_listener(service, number, desired))
+            metadata = dict(saved) if saved else {}
+            metadata.update(owner="reality-site-setup", version=VERSION, service=service.unit,
+                binary=str(service.binary), db_folder=str(service.db_folder), previous_listen=previous,
+                closed=not enabled, endpoint=asdict(endpoint),
+                updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+            save_json(self.paths.sui_panel, metadata)
+            SuiMonthlyManager(self.deployment).sync_endpoint(service, endpoint, token=token, announce=False)
+            say("当前面板监听已符合本次目标；同步入口元数据，未创建备份或重建核心。")
+            return
+        begin_sui_operation(self.paths, "sui-panel", service, panel_settings=before, receipt=saved or None)
         snapshot = Snapshot(self.paths, "s-ui-panel-on" if enabled else "s-ui-panel-off")
         for path in (self.paths.state, self.paths.manager, self.paths.wrapper, self.paths.sui_panel,
                      self.paths.sui_monthly_config, self.paths.sui_monthly_state,
@@ -2914,7 +3057,7 @@ class SuiMonthlyManager:
         except Exception:
             # 这是附属调度；失败不能回滚已成功的证书/监听或覆盖管理员并发更新。
             if announce:
-                say("锁外月度补查未能安排；请保留原账本，使用菜单 12 核对 timer 与连接。")
+                say("锁外月度补查未能安排；请保留原账本，使用菜单 10 核对 timer 与连接。")
 
     @contextmanager
     def lock(self):
@@ -3018,7 +3161,7 @@ class SuiMonthlyManager:
             # systemctl 自身不可执行也只是附属失败，绝不能向上抛出触发整库恢复。
             say("S-UI 原生设置已恢复，但月度入口文件同步未完成；" +
                 ("已停用后续月度 timer。" if stopped else "未能停用月度 timer，请人工核查。") +
-                "请通过菜单 12 核对连接计划与原账本，不能删除账本后重试清零。")
+                "请通过菜单 10 核对连接计划与原账本，不能删除账本后重试清零。")
 
     def units(self, config):
         calendars = monthly_calendars(config, self.module)
@@ -3303,6 +3446,7 @@ WantedBy=timers.target
                                                    (old_config["service"] if old_config else None))
             if old_config:
                 self.check_instance(old_config, service)
+            check_pending_sui_restores(self.paths, service)
             endpoint = self.endpoint(args, service, old_config)
             token = self.binder.access_token(args, service)
             ca_file = (getattr(args, "sui_ca_file", None) or
@@ -3315,7 +3459,7 @@ WantedBy=timers.target
             replace = bool(getattr(args, "sui_new_plan", False))
             if old_state and replace and any(entry.get("status") != "complete"
                                             for entry in old_state["clients"].values()):
-                raise RuntimeError("原月度账本仍有未决/未知请求；请先核查并通过菜单 12 确认，"
+                raise RuntimeError("原月度账本仍有未决/未知请求；请先核查并通过菜单 10 确认，"
                                    "不能建立新计划抹去这些记录。")
             config, selected = self.fresh_config(args, api, service, endpoint, ca_file=ca_file,
                                                   old_config=old_config)
@@ -3344,6 +3488,29 @@ WantedBy=timers.target
             # 确认期间若操作者停用了旧 timer，也保留最新停用状态。
             was_enabled = self.timer_enabled()
             should_enable = old_config is None or was_enabled
+            units = self.units(config)
+            same_files = all(path.is_file() and path.read_text("utf-8") == content for path, content in
+                ((self.paths.sui_monthly_helper, MARKER + "\n" + monthly_source()),
+                 (self.paths.sui_monthly_service, units[0]), (self.paths.sui_monthly_timer, units[1])))
+            same_token = self.paths.sui_monthly_token.is_file() and self.paths.sui_monthly_token.read_text("utf-8").strip() == token
+            if (old_config is not None and config == old_config and same_files and same_token and
+                    not any(client["autoReset"] or client["delayStart"] for client in selected)):
+                # 即使受管文件无需重写，也必须在确认之后再核对实际日期和
+                # 原生开关。管理员在交互期间修改用户时，不能调度旧候选。
+                current_selected = self.module.preflight_selected(config, api)
+                if (not self.calendar_matches(config, current_selected) or
+                        any(current["expiry"] != before["expiry"] for current, before in
+                            zip(current_selected, selected)) or
+                        any(client["autoReset"] or client["delayStart"] for client in current_selected)):
+                    raise RuntimeError("确认期间用户实际到期或原生开关改变，请重新同步；未保存计划或安排补查。")
+                # 本锁可能消耗 Persistent/OnBoot 事件；已核验的无变化计划也
+                # 应在释放锁后补查一次。补查仍由完整账本决定跳过/回读，不能
+                # 重复清零；这里不重写文件、不建备份、不重新启用停用 timer。
+                self._setup_catchup = should_enable
+                say("月度计划、原生开关、令牌及受管文件已与实际一致；未创建重复备份。")
+                return
+            begin_sui_operation(self.paths, "sui-monthly", service,
+                                monthly_config=old_config, timer_enabled=was_enabled)
             snapshot = Snapshot(self.paths, "s-ui-monthly-setup")
             for path in (self.paths.state, self.paths.manager, self.paths.wrapper,
                          self.paths.sui_monthly_config, self.paths.sui_monthly_token,
@@ -3464,9 +3631,14 @@ WantedBy=timers.target
             say("实际 API 入口已变化；本次仅展示，进入月度配置菜单后可同步保存。")
 
     def stop(self):
-        if self.existing() is None:
+        config = self.existing()
+        if config is None:
             raise RuntimeError("没有本脚本保存的月度配置，未改动任何定时任务。")
         guarded(self.paths.sui_monthly_timer)
+        if self.timer_enabled():
+            service = self.binder.discover_service(config["service"])
+            begin_sui_operation(self.paths, "sui-monthly", service,
+                                monthly_config=config, timer_enabled=True)
         self.run(["systemctl", "disable", "--now", self.TIMER], quiet=True)
         say("已停用后续月度调度，配置/令牌/完成与未决账本保留，S-UI 服务继续运行。")
         if self.run(["systemctl", "is-active", "--quiet", self.SERVICE],
@@ -3961,6 +4133,7 @@ except Exception as error:
             # 确认后再次获取 dpkg 状态；若别的包管理进程改变了状态，重新审阅而非追赶执行。
             if self.environment() != environment:
                 raise RuntimeError("确认期间系统包状态已改变，请重新运行并审阅升级计划。")
+            begin_host_operation(self.paths)
             with self.transaction_guard(plan["transaction"]) as guard:
                 self.run(["apt-get", *guard, *options, "--no-remove", "--no-install-recommends",
                           "-y", "install", *plan["pins"]], timeout=None, live=True,
@@ -4056,6 +4229,7 @@ except Exception as error:
         refreshed = self.environment()
         if refreshed != environment or self.cleanup_plan(refreshed) != plan:
             raise RuntimeError("确认期间系统包或启动材料已改变，请重新运行并审阅清理计划。")
+        begin_host_operation(self.paths)
         with self.transaction_guard({"installs": {}, "removals": plan["removals"]}) as guard:
             self.run(["apt-get", *guard, *self.SAFETY_OPTIONS, "-y", "purge", *names], timeout=None, live=True,
                      env_overrides={"NEEDRESTART_MODE": "l"})
@@ -4099,7 +4273,8 @@ def parser():
         "kernel-check", "kernel-upgrade", "kernel-cleanup",
         "sui-route", "sui-route-remove", "sui-youtube", "sui-youtube-remove",
         "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
-        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks", "network-tune"])
+        "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks", "network-tune",
+        "dns-unlock", "dns-normal", "github-ipv6-enable", "github-ipv6-disable", "backup-restore"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--hostname", type=system_hostname, help="新静态/瞬态主机名；仅用于 hostname 动作，未提供时交互输入")
@@ -4132,6 +4307,11 @@ def parser():
     result.add_argument("--sui-route-checker", help="可选已安装的同版本 sing-box 绝对路径，用于新增规则片段语法检查")
     result.add_argument("--sui-music-outbound", help="YouTube 配置中 Music 使用的现有无 detour direct 出站 tag")
     result.add_argument("--sui-youtube-outbound", help="YouTube 使用的现有澳门代理出站 tag；不能凭名称自动认定出口位置")
+    result.add_argument("--sui-youtube-app", choices=["youtube", "music"],
+                        help="仅配置所选应用的出站；缺少时直接 CLI 保留同时配置两者的行为")
+    result.add_argument("--dns-servers", help="DNS 动作的完整新 IPv4/IPv6 上游列表，逗号分隔；缺少时交互输入")
+    result.add_argument("--dns-interface", help="DNS 动作要修改的当前默认路由接口；多默认路由时须明确选择")
+    result.add_argument("--dns-sui-tags", help="DNS 动作要修改的当前显式 S-UI DNS server tag；缺少时回车全选实时列表")
     result.add_argument("--socks-listen", help="SOCKS5 本机监听 IP；未提供时交互，默认 127.0.0.1")
     result.add_argument("--socks-port", type=port, help="SOCKS5 独立 TCP 端口；未提供时交互，默认 1080")
     result.add_argument("--socks-tag", help="新 SOCKS5 入站唯一标签；未提供时交互")
@@ -4196,6 +4376,181 @@ def youtube_module():
     return sys.modules[name]
 
 
+def bundled_helper(constant, filename, dependencies=None):
+    """只加载完整内嵌的固定模块；按源码和依赖指纹缓存，拒绝空助手。"""
+    source = globals()[constant] or Path(__file__).with_name(filename).read_text("utf-8")
+    if not source.strip():
+        raise RuntimeError(filename + " 助手源码为空，未执行操作。")
+    dependencies = dependencies or {}
+    material = source + "".join(name + getattr(module, "__name__", "") for name, module in dependencies.items())
+    name = "reality_site_helper_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+    if name not in sys.modules:
+        module = types.ModuleType(name)
+        module.__file__ = str(Path(__file__).with_name(filename))
+        module.__dict__.update(dependencies)
+        sys.modules[name] = module
+        try:
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+            module.__dict__.update(dependencies)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def backup_module():
+    return bundled_helper("BACKUP_RESTORE_SOURCE", "backup-restore.py")
+
+
+def dns_module():
+    return bundled_helper("DNS_UNLOCK_SOURCE", "dns-unlock.py",
+                          {"BACKUP_MODULE": backup_module(), "GUARD_MODULE": route_guard_module()})
+
+
+def sui_restore_module():
+    return bundled_helper("SUI_RESTORE_SOURCE", "sui-restore.py",
+                          {"BACKUP_MODULE": backup_module(), "GUARD_MODULE": route_guard_module(),
+                           "YOUTUBE_MODULE": youtube_module()})
+
+
+def host_restore_module():
+    return bundled_helper("HOST_RESTORE_SOURCE", "host-restore.py",
+                          {"BACKUP_MODULE": backup_module()})
+
+
+def network_restore_module():
+    return bundled_helper("NETWORK_RESTORE_SOURCE", "network-restore.py",
+                          {"BACKUP_MODULE": backup_module(), "TUNE_MODULE": network_tune_module()})
+
+
+def github_ipv6_module():
+    return bundled_helper("GITHUB_IPV6_SOURCE", "github-ipv6.py", {"BACKUP_MODULE": backup_module()})
+
+
+def operation_backup_store(paths):
+    """只读本机当前回执和账本引用；读取不明时暂停轮换，不跨 API 或调度任务。"""
+    module = backup_module()
+    root = paths.at("/var/lib/reality-site/backup-history")
+
+    def protected():
+        records = []
+        for path in paths.at("/var/lib/reality-site").glob("*.json"):
+            if path.is_symlink():
+                raise RuntimeError("回执引用经过符号链接，暂停备份轮换：" + str(path))
+            try:
+                if path.stat().st_size > 16 * 1024 * 1024:
+                    raise RuntimeError("回执过大，暂停备份轮换。")
+                records.append(read_json(path))
+            except (OSError, ValueError) as error:
+                raise RuntimeError("无法核验当前回执引用，暂停备份轮换：" + str(path)) from error
+        # 网络助手的 latest/未决事务不在根目录；它们引用的在用回退材料
+        # 也必须参与保护。来源无法只读核验时向上传递，不能当作没有引用。
+        records.extend(network_restore_module().protection_documents(types.SimpleNamespace(paths=paths)))
+        return store.references_in_documents(records)
+
+    store = module.BackupStore(root, protector=protected, native_root=paths.backups)
+    return store
+
+
+class OperationHistory:
+    """当前动作的惰性备份；无修改/取消不建历史，失败保留未决材料。"""
+    def __init__(self, feature, args):
+        self.feature, self.args = feature, args
+        self.store = self.scope = self.scope_context = None
+        self.prepared_payload = None
+
+    def ensure(self, paths, *, payload=None, restorable=None, summary=None):
+        if self.scope is not None:
+            return self.scope.record
+        if payload is None and self.prepared_payload is not None:
+            payload = copy.deepcopy(self.prepared_payload)
+        if payload is None:
+            deployment = Deployment(paths)
+            if self.feature == "network-tune":
+                helper = network_restore_module()
+            elif self.feature.startswith("sui-"):
+                raise RuntimeError("S-UI 备份缺少本轮实时状态，未使用缓存或整库替代。")
+            else:
+                helper = host_restore_module()
+            payload = helper.capture_payload(self.feature, deployment, sys.modules[__name__], self.args)
+            if restorable is None:
+                restorable = (helper.payload_restorable(self.feature, payload)
+                              if hasattr(helper, "payload_restorable") else True)
+            if summary is None:
+                summary = (helper.capture_note(self.feature, payload)
+                           if hasattr(helper, "capture_note") else (self.feature + " 修改前配置",))
+        self.store = operation_backup_store(paths)
+        record = self.store.create(self.feature, payload, summary=summary or (self.feature + " 修改前配置",),
+                                   operation=self.args.action, restorable=restorable is not False)
+        self.scope_context = self.store.native_operation(record)
+        self.scope = self.scope_context.__enter__()
+        return self.scope.record
+
+    def finish(self, status, *, result=None):
+        if self.scope is None:
+            return
+        try:
+            outcome = self.store.finish(self.scope.record, status=status, result=result or {})
+            if outcome.get("rotation_error"):
+                say("本功能备份轮换暂缓：" + str(outcome["rotation_error"]))
+        finally:
+            self.scope_context.__exit__(None, None, None)
+            self.scope = None
+
+
+def begin_sui_operation(paths, feature, service, **state):
+    """S-UI 在 y+实时 CAS 后传入有限实时状态；不会缓存用户密码或整库。"""
+    current = ACTIVE_OPERATION_HISTORY.get()
+    if current is None:
+        return None
+    key = {"cn-route": "sui-cn-route", "youtube": "sui-youtube"}.get(feature, feature)
+    if key != current.feature:
+        raise RuntimeError("备份功能与本次 S-UI 动作不一致。")
+    payload = sui_restore_module().capture_payload(key, service=service, **state)
+    helper = sui_restore_module()
+    restorable = (helper.payload_restorable(key, payload) if hasattr(helper, "payload_restorable") else True)
+    return current.ensure(paths, payload=payload, restorable=restorable, summary=(key + " 修改前配置",))
+
+
+def begin_host_operation(paths):
+    current = ACTIVE_OPERATION_HISTORY.get()
+    return current.ensure(paths) if current is not None else None
+
+
+def prepare_network_operation(deployment):
+    """临时试验前只在内存捕获原状态，候选通过并持久修改时才落备份。"""
+    current = ACTIVE_OPERATION_HISTORY.get()
+    if current is not None and current.feature == "network-tune":
+        current.prepared_payload = network_restore_module().capture_payload(
+            "network-tune", deployment, sys.modules[__name__], current.args)
+
+
+def check_pending_sui_restores(paths, service):
+    """恢复也可能失去确认；其未决状态不能被其他菜单的新配置覆盖。"""
+    for filename, field, states in (("s-ui-panel.json", "restore_status", ("pending",)),
+                                   ("s-ui-monthly-restore.json", "status", ("pending", "recovery_pending"))):
+        path = paths.at("/var/lib/reality-site/" + filename)
+        if not path.exists() and not path.is_symlink():
+            continue
+        record = route_guard_module().private_read(path)
+        if not isinstance(record, dict) or record.get("owner") != "reality-site-setup":
+            raise RuntimeError("S-UI 恢复回执归属异常，未覆盖：" + str(path))
+        if record.get(field) in states:
+            if record.get("service") != service.unit or record.get("db_folder") != str(service.db_folder):
+                raise RuntimeError("S-UI 未决恢复回执与当前实例不一致，未猜测处理。")
+            raise RuntimeError("S-UI 仍有未决恢复，请先只读核验原操作；未提交新配置：" + str(path))
+
+
+def restore_backups(deployment, args):
+    """主菜单入口只列本机备份，选定功能才实时读取其原生来源。"""
+    module = backup_module()
+    store = operation_backup_store(deployment.paths)
+    registry = module.FeatureRegistry()
+    for helper in (dns_module(), github_ipv6_module(), sui_restore_module(), host_restore_module(), network_restore_module()):
+        helper.register_handlers(registry, deployment, sys.modules[__name__], args)
+    return module.RestoreMenu(store, registry, ask=ask, say=say, confirmer=confirm_yes_no).run()
+
+
 def network_tune_module():
     """加载完整网络助手定义，不执行独立 CLI；按源码指纹缓存维护更新。"""
     source = NETWORK_TUNE_SOURCE or Path(__file__).with_name("network-tune.py").read_text("utf-8")
@@ -4239,7 +4594,7 @@ def socks_module():
     return module
 
 
-def execute_action(args, *, interactive=False):
+def _execute_action(args, *, interactive=False):
     """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
     if args.action != "network-tune" and tuning_arguments_supplied(args):
         raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
@@ -4249,12 +4604,13 @@ def execute_action(args, *, interactive=False):
         raise ValueError("--socks-* 参数只用于独立 sui-socks 动作。")
     sui_actions = ("sui-route", "sui-route-remove", "sui-youtube", "sui-youtube-remove",
                    "sui-panel-off", "sui-panel-on", "sui-monthly-setup",
-                   "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks")
+                   "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks",
+                   "dns-unlock", "dns-normal", "backup-restore")
     sui_keys = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure",
                 "sui_client_ids", "sui_first_reset", "sui_timezone", "sui_anchor_day", "sui_reenable",
                 "sui_new_plan", "sui_ack_client", "sui_confirm_core_applied", "sui_inbound_tags",
                 "sui_probe_outbound", "sui_probe_domains", "sui_route_checker",
-                "sui_music_outbound", "sui_youtube_outbound")
+                "sui_music_outbound", "sui_youtube_outbound", "sui_youtube_app")
     if args.action not in sui_actions and any(getattr(args, key) for key in sui_keys):
         raise ValueError("--sui-* 参数只用于独立 S-UI 路由、面板开关、自然月或 SOCKS5 动作。")
     if args.sui_new_token and args.sui_token_file:
@@ -4266,21 +4622,42 @@ def execute_action(args, *, interactive=False):
         raise ValueError("--sui-new-plan 只用于 sui-monthly-setup。")
     if args.action != "sui-monthly-acknowledge" and (args.sui_ack_client is not None or args.sui_confirm_core_applied):
         raise ValueError("月度人工确认参数只用于 sui-monthly-acknowledge。")
-    if args.action not in ("sui-route", "sui-youtube") and any(getattr(args, key) is not None for key in
-            ("sui_inbound_tags", "sui_route_checker")):
-        raise ValueError("入站选择和规则检查参数只用于 sui-route / sui-youtube 安装动作。")
+    if args.action not in ("sui-route", "sui-youtube") and args.sui_inbound_tags is not None:
+        raise ValueError("入站选择参数只用于 sui-route / sui-youtube 安装动作。")
+    if args.action not in ("sui-route", "sui-youtube", "dns-unlock", "dns-normal", "backup-restore") and args.sui_route_checker is not None:
+        raise ValueError("规则检查参数只用于 S-UI 路由、DNS 或备份恢复动作。")
     if args.action != "sui-route" and any(getattr(args, key) is not None for key in
             ("sui_probe_outbound", "sui_probe_domains")):
         raise ValueError("连通性检测参数只用于 sui-route。")
     if args.action != "sui-youtube" and any(getattr(args, key) is not None for key in
-            ("sui_music_outbound", "sui_youtube_outbound")):
+            ("sui_music_outbound", "sui_youtube_outbound", "sui_youtube_app")):
         raise ValueError("Music/YouTube 出站参数只用于 sui-youtube 安装动作。")
+    if args.action not in ("dns-unlock", "dns-normal") and any(getattr(args, key, None) is not None
+            for key in ("dns_servers", "dns_interface", "dns_sui_tags")):
+        raise ValueError("--dns-* 参数只用于独立 DNS 开启/关闭动作。")
+    if args.action in ("github-ipv6-enable", "github-ipv6-disable"):
+        # 只进入本项的受限 hosts/TLS 检测，不加载网站、S-UI 凭据或账本。
+        # helper 自身在确认与实时 CAS 后建立有限备份，不能套用 host history。
+        deployment = Deployment()
+        github_ipv6_module().GitHubIPv6Manager(deployment, sys.modules[__name__],
+            backup_store=operation_backup_store(deployment.paths)).setup(
+                args, enable=args.action == "github-ipv6-enable")
+        return 0
+    if args.action in ("dns-unlock", "dns-normal", "backup-restore"):
+        deployment = Deployment()
+        if args.action == "backup-restore":
+            restore_backups(deployment, args)
+        else:
+            dns_module().DNSManager(deployment, sys.modules[__name__],
+                backup_store=operation_backup_store(deployment.paths)).setup(args, unlock=args.action == "dns-unlock")
+        return 0
     if args.action == "network-tune":
         if args.apply or args.kernel_package:
             raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
         # 仅借用 Deployment 的路径和执行器，不读站点/证书/S-UI 状态，
         # 也不进入账单锁；坏网站配置不能阻止从头测绘当前 VPS 的网络。
         deployment = Deployment()
+        deployment.history_host = sys.modules[__name__]
         network_tune_module().NetworkTuner(deployment, sys.modules[__name__]).setup(Settings(), args)
         say("本项操作已结束。")
         return 0
@@ -4363,6 +4740,32 @@ def execute_action(args, *, interactive=False):
     return 0
 
 
+def execute_action(args, *, interactive=False):
+    """只在有关修改动作建立惰性上下文；状态查询与菜单展示不备份。"""
+    features = {"site": "site", "acme": "acme", "nginx": "nginx", "hostname": "hostname",
+                "timezone-shanghai": "timezone-shanghai", "kernel-upgrade": "kernel-upgrade",
+                "kernel-cleanup": "kernel-cleanup", "network-tune": "network-tune",
+                "sui-route": "sui-cn-route", "sui-route-remove": "sui-cn-route",
+                "sui-youtube": "sui-youtube", "sui-youtube-remove": "sui-youtube",
+                "sui-panel-off": "sui-panel", "sui-panel-on": "sui-panel",
+                "sui-monthly-setup": "sui-monthly", "sui-monthly-stop": "sui-monthly"}
+    feature = features.get(args.action)
+    if feature is None:
+        return _execute_action(args, interactive=interactive)
+    context = OperationHistory(feature, args)
+    token = ACTIVE_OPERATION_HISTORY.set(context)
+    try:
+        result = _execute_action(args, interactive=interactive)
+    except BaseException as error:
+        context.finish("recovery_pending", result={"verified": False, "error_type": type(error).__name__})
+        raise
+    else:
+        context.finish("complete", result={"verified": True})
+        return result
+    finally:
+        ACTIVE_OPERATION_HISTORY.reset(token)
+
+
 def menu_arguments(base, action):
     """每次从解析器默认值重建参数，只传递当前动作相关的显式输入。"""
     args = parser().parse_args([action])
@@ -4370,10 +4773,11 @@ def menu_arguments(base, action):
               "sni_backend", "remove_sni_backend")
     sui = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure")
     keys = [] if action in ("network-tune", "sui-socks", "sui-route-remove",
-                            "sui-youtube", "sui-youtube-remove") else list(common)
+                            "sui-youtube", "sui-youtube-remove", "dns-unlock", "dns-normal",
+                            "backup-restore", "github-ipv6-enable", "github-ipv6-disable") else list(common)
     if action == "network-tune":
         keys.extend(TUNE_VALUE_ARGUMENTS + TUNE_FLAG_ARGUMENTS)
-    if action.startswith("sui-"):
+    if action.startswith("sui-") or action in ("dns-unlock", "dns-normal", "backup-restore"):
         keys.extend(sui)
     if action in ("kernel-check", "kernel-upgrade"):
         keys.append("kernel_package")
@@ -4387,9 +4791,14 @@ def menu_arguments(base, action):
     if action == "sui-route":
         keys.extend(("sui_inbound_tags", "sui_probe_outbound", "sui_probe_domains", "sui_route_checker"))
     if action == "sui-youtube":
-        keys.extend(("sui_inbound_tags", "sui_music_outbound", "sui_youtube_outbound", "sui_route_checker"))
+        keys.extend(("sui_inbound_tags", "sui_music_outbound", "sui_youtube_outbound",
+                     "sui_youtube_app", "sui_route_checker"))
     if action == "sui-socks":
         keys.extend(SOCKS_ARGUMENTS)
+    if action in ("dns-unlock", "dns-normal"):
+        keys.extend(("dns_servers", "dns_interface", "dns_sui_tags", "sui_route_checker"))
+    if action == "backup-restore":
+        keys.append("sui_route_checker")
     for key in keys:
         setattr(args, key, copy.deepcopy(getattr(base, key)))
     # 交互内核动作仍先预演并由原生确认流程决定是否修改；不向后续动作传播 apply。
@@ -4432,9 +4841,28 @@ def monthly_menu(base):
         run_menu_action(base, choices[selected])
 
 
+def youtube_menu(base):
+    """仅 YouTube 项有应用选择；每次操作仍重新读取实际配置，0 返回主菜单。"""
+    while True:
+        say("\nYouTube 配置\n1. YouTube\n2. YouTube Music\n0. 返回上一层\n")
+        try:
+            selected = ask("请选择")
+        except KeyboardInterrupt:
+            say("输入 0 返回上一层。")
+            continue
+        if selected == "0":
+            return 0
+        if selected not in ("1", "2"):
+            say("无效选择，请输入菜单中的编号。")
+            continue
+        current = copy.deepcopy(base)
+        current.sui_youtube_app = "youtube" if selected == "1" else "music"
+        run_menu_action(current, "sui-youtube")
+
+
 def main():
     base = parser().parse_args()
-    # 主菜单可以携带选项供第 16 项使用；其他直接入口（含月度子菜单）
+    # 主菜单可以携带选项供第 15 项使用；其他直接入口（含月度子菜单）
     # 必须在请求输入或实例化业务管理器之前拒绝不属于当前动作的调优选项。
     if base.action not in ("menu", "network-tune") and tuning_arguments_supplied(base):
         raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
@@ -4446,13 +4874,21 @@ def main():
     if base.action != "menu":
         # 自动化调用明确动作时保持单次执行及原错误退出码，不进入交互循环。
         return execute_action(base)
-    choices = {"1": "site", "2": "acme", "3": "nginx", "5": "status",
-               "6": "kernel-check", "7": "kernel-upgrade", "8": "kernel-cleanup",
-               "9": "sui-route", "10": "sui-panel-off", "11": "sui-panel-on", "13": "ports",
-               "14": "hostname", "15": "timezone-shanghai", "16": "network-tune",
-               "17": "sui-route-remove", "18": "sui-youtube", "19": "sui-youtube-remove"}
+    choices = {"1": "site", "2": "acme", "3": "nginx", "4": "sui-route", "5": "sui-route-remove",
+               "6": "sui-youtube", "7": "sui-youtube-remove", "8": "sui-panel-off", "9": "sui-panel-on",
+               "11": "dns-unlock", "12": "dns-normal", "13": "github-ipv6-enable", "14": "github-ipv6-disable",
+               "15": "network-tune", "16": "kernel-check", "17": "kernel-upgrade", "18": "kernel-cleanup",
+               "19": "hostname", "20": "timezone-shanghai", "21": "ports", "22": "status", "23": "backup-restore"}
     while True:
-        say("\nReality Site 管理\n1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n5. 查看状态\n6. 检查内核更新\n7. 升级内核\n8. 清理旧内核\n9. S-UI 屏蔽代理回国流量\n10. 关闭公网面板\n11. 恢复公网面板\n12. S-UI 自然月计划\n13. 检查在用端口\n14. 修改主机名\n15. 设置上海时区（UTC+8）\n16. 一键测试与调优\n17. S-UI 取消屏蔽代理回国流量\n18. S-UI YouTube Music 直连、YouTube 澳门\n19. S-UI 取消 YouTube 配置\n0. 退出\n")
+        say("\nReality Site 管理\n"
+            "1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n"
+            "4. 屏蔽回国流量\n5. 取消回国屏蔽\n6. 配置 YouTube / Music\n7. 取消整组 YouTube / Music 配置\n"
+            "8. 关闭公网面板\n9. 恢复公网面板\n10. 自然月计划\n"
+            "11. 开启 DNS 解锁\n12. 关闭解锁（普通 DNS）\n"
+            "13. 开启 GitHub IPv6 访问\n14. 取消 GitHub IPv6 访问\n"
+            "15. 测试与调优\n16. 检查内核更新\n17. 升级内核\n18. 清理旧内核\n"
+            "19. 修改主机名\n20. 设置上海时区\n"
+            "21. 检查在用端口\n22. 查看状态\n23. 恢复功能备份\n0. 退出\n")
         try:
             selected = ask("请选择")
         except KeyboardInterrupt:
@@ -4460,8 +4896,10 @@ def main():
             continue
         if selected == "0":
             return 0
-        if selected == "12":
+        if selected == "10":
             monthly_menu(base)
+        elif selected == "6":
+            youtube_menu(base)
         elif selected in choices:
             run_menu_action(base, choices[selected])
         else:

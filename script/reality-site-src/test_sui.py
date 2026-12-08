@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import urllib.parse
 
 import manager as m
+from test_sui_access import linux_metadata
 
 
 class Store:
@@ -126,6 +127,20 @@ class BindingTests(unittest.TestCase):
         self.redirect = contextlib.redirect_stdout(self.output)
         self.redirect.__enter__()
         self.fail_backup = False
+        if os.name != "posix" or os.geteuid() != 0:
+            guard = m.route_guard_module()
+            original_private = guard._private_file
+
+            def fixture_private(path):
+                # NTFS 不表达 root/0600；普通 Linux CI 用户也非 root。
+                # 仅在原私有校验期间给此临时根提供权限视图，保留真实路径、
+                # 文件类型、软/硬链接和读取正文，不改变正式 Linux 检查。
+                with linux_metadata(self.root):
+                    return original_private(path)
+
+            permission_view = patch.object(guard, "_private_file", fixture_private)
+            permission_view.start()
+            self.addCleanup(permission_view.stop)
 
     def tearDown(self):
         self.redirect.__exit__(None, None, None)

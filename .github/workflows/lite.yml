@@ -40,9 +40,17 @@ jobs:
           go vet ./...
           python3 -m unittest discover -s install -p 'test_*.py' -v
           bash -n ../install.sh ../script/v4.sh
-      - name: Validate independent deployment script
+      - name: Prepare native deployment parsing dependencies
+        # Netplan 来源与复合 DNS 恢复需 PyYAML；两种身份都用发行版原生包，
+        # 不依赖 runner 偶然已有的第三方 Python 包或用户目录中的 pip 安装。
         run: |
-          python3 -m unittest discover -s script/reality-site-src -p 'test_*.py'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml tzdata
+      - name: Validate independent deployment script
+        # 完整套件中的主机/GitHub/DNS 恢复按正式 root 所有权检查临时源文件。
+        # 所有变更仍限制在 TemporaryDirectory；API、sysctl、服务与包管理用模拟器。
+        run: |
+          sudo python3 -B -m unittest discover -s script/reality-site-src -p 'test_*.py'
           python3 script/reality-site-src/generate.py --check
           bash -n script/reality-site.sh
       - name: Validate monthly private files and installer as Linux root
