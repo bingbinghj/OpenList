@@ -42,7 +42,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 # 维护源码保持可直接解析；生成器把独立助手完整注入各自的字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""

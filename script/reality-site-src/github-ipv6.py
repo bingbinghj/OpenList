@@ -27,6 +27,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 BACKUP_MODULE = globals().get("BACKUP_MODULE")
@@ -49,15 +50,89 @@ STAGES = {"api": "S-UI 版本 API", "checksum": "发布校验和下载", "raw": 
 SAFE_HEADERS = frozenset(("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset",
                           "x-ratelimit-resource", "x-github-request-id", "retry-after",
                           "cf-ray", "cf-mitigated"))
-# 候选地址必须来自固定 DNS64 服务的实时查询，并落在已现场核验的
-# 公共 /96 转换前缀内。这里只固定服务范围，不固定 GitHub 的 IPv4；
-# 服务若改为未知前缀则拒绝，不能自动扩大 hosts/恢复白名单。
-DNS64_SERVERS = ("2a01:4ff:f0:9876::1", "2a00:1098:2c::1", "2a01:4f9:c010:3f02::1")
+# 官方服务清单只保存成候选目录，不把 DNS64 设成系统 DNS，也不把
+# 同一域名的所有地址堆进 hosts。多个解析器可能返回同一 NAT64 网关。
+# 来源：https://nat64.net/public-providers 及其链接的官方技术说明。
+DNS64_SERVERS = ("2a01:4ff:f0:9876::1", "2a00:1098:2c::1", "2a01:4f9:c010:3f02::1",
+                 "2a00:1098:2b::1", "2a01:4f8:c2c:123f::1")
+STATIC_NAT64_PREFIXES = tuple(ipaddress.IPv6Network(value) for value in (
+    "2a00:1098:2b::/96", "2a00:1098:2c:1::/96",
+    "2a01:4f8:c2c:123f:64::/96", "2a01:4f9:c010:3f02:64::/96"))
+# 保留 1.9.1 已核验并可能存在于回执/备份的 DNS64 动态前缀，再增加
+# 官方提供的静态前缀。只接受其中内嵌公网 IPv4 的 API 地址。
 NAT64_PREFIXES = tuple(ipaddress.IPv6Network(value) for value in (
-    "2a00:1098:2b::1:0:0/96", "2a00:1098:2c::5:0:0/96", "2a01:4f8:c2c:123f:64:5::/96"))
+    "2a00:1098:2b::1:0:0/96", "2a00:1098:2c::5:0:0/96", "2a01:4f8:c2c:123f:64:5::/96")) + STATIC_NAT64_PREFIXES
 # 每个查询和 HTTPS 请求都有独立时间预算，备用总次数也必须有限，
 # 避免故障服务返回大量地址时把一个菜单动作拖成长时间无反馈的重试。
 MAX_FALLBACK_ATTEMPTS = 6
+POOL_SCHEMA = 1
+MAX_POOL_CANDIDATES = 32
+MAX_CACHE_TTL = 300
+POOL_SOURCES = ("https://danwin1210.de/github-ipv6-proxy.php",
+                "https://nat64.net/public-providers", "https://v6tools.kasperd.dk/nat64handoff/service")
+
+
+def candidate_catalogue():
+    """固定有限目录；页面提供的任意命令/域名不会被下载后执行。"""
+    return {"sources": list(POOL_SOURCES), "dns64_servers": list(DNS64_SERVERS),
+            "static_nat64_prefixes": [str(value) for value in STATIC_NAT64_PREFIXES],
+            "accepted_nat64_prefixes": [str(value) for value in NAT64_PREFIXES],
+            "danwin_mappings": enabled_entries(), "domains": list(DOMAINS)}
+
+
+def dns64_answer(output):
+    """读取有 TTL 的有限 DNS 答案，缓存不超过实际 TTL 或五分钟。
+
+    不用 +short 猜测过期时间；只沿 api.github.com 的有限 CNAME 链接受
+    AAAA。非公网 IPv4、未知前缀和不属于本查询的记录不能进入候选池。
+    """
+    if not isinstance(output, str) or len(output) > 4096:
+        return []
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if len(lines) > 12:
+        return []
+    known, records, cname_ttl = {"api.github.com"}, [], MAX_CACHE_TTL
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 5 or fields[2] != "IN" or not fields[1].isdigit():
+            return []
+        name, ttl, _, kind, value = fields
+        ttl = min(int(ttl), MAX_CACHE_TTL)
+        name = name.rstrip(".").lower()
+        if name not in known or ttl <= 0:
+            continue
+        if kind == "CNAME":
+            target = value.rstrip(".").lower()
+            if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", target):
+                return []
+            known.add(target)
+            cname_ttl = min(cname_ttl, ttl)
+        elif kind == "AAAA":
+            try:
+                address = str(ipaddress.IPv6Address(value))
+            except ValueError:
+                return []
+            if address == MAPPINGS[0][1] or not approved_api_address(address):
+                return []
+            records.append((address, min(ttl, cname_ttl)))
+    return records
+
+
+def gateway_group(value):
+    """按转换网关而非 DNS64 地址区分额度；相同 /64 的旧/新前缀归一。
+
+    这只是保守去重，不承诺不同组一定使用不同 GitHub 配额出口。
+    同组的多个目标 IPv4 不会在一次菜单动作中反复试探已耗尽额度。
+    """
+    if value == MAPPINGS[0][1]:
+        return "danwin-api"
+    address = ipaddress.IPv6Address(value)
+    for index, group in enumerate(("nat64-amsterdam", "nat64-london", "nat64-nuremberg")):
+        if address in NAT64_PREFIXES[index] or address in STATIC_NAT64_PREFIXES[index]:
+            return group
+    if address in STATIC_NAT64_PREFIXES[3]:
+        return "nat64-helsinki"
+    return str(ipaddress.IPv6Network((int(address), 64), strict=False))
 
 
 class GitHubIPv6Error(RuntimeError):
@@ -207,11 +282,13 @@ def enabled_entries():
 
 
 def approved_api_address(value):
+    if not isinstance(value, str):
+        return False
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
         return False
-    if address.version != 6:
+    if address.version != 6 or str(address) != value:
         return False
     if str(address) == MAPPINGS[0][1]:
         return True
@@ -391,11 +468,132 @@ class GitHubIPv6Manager:
         self.paths, self.run = deployment.paths, deployment.run
         self.store = backup_store
         self.receipt = self.paths.at("/var/lib/reality-site/github-ipv6.json")
+        self.pool_path = self.paths.at("/var/lib/reality-site/github-ipv6-candidates.json")
         self.lock_path = self.paths.at("/run/lock/reality-site-github-ipv6.lock")
         self.dependencies_changed = False
+        self.pool_work = None
+        self.pool_identity = None
 
     def say(self, value):
         self.host.say(value)
+
+    def candidate_pool(self):
+        """缓存仅影响确认前择址，不参与 apply/verify/restore 的固定目标。
+
+        候选文件是可重建的解析/连通元数据，不是恢复 payload。严格绑定
+        本机、固定服务目录和有限字段；损坏或被替换时停止，不扩大域名。
+        """
+        if self.pool_work is not None:
+            return self.pool_work
+        machine = hashlib.sha256(read_source(self.paths.at("/etc/machine-id"))[0].strip().encode("ascii")).hexdigest()
+        text, self.pool_identity = read_source(self.pool_path, optional=True, private=True)
+        pool = {"owner": OWNER, "schema": POOL_SCHEMA, "machine": machine,
+                "catalogue": candidate_catalogue(), "candidates": [], "failures": {},
+                "last_success": None}
+        if text:
+            try:
+                saved = json.loads(text)
+            except ValueError as error:
+                raise GitHubIPv6Error("GitHub 候选配置不是有效 JSON，未使用未知缓存。") from error
+            if (not isinstance(saved, dict) or set(saved) != set(pool) or
+                    saved["owner"] != OWNER or type(saved["schema"]) is not int or saved["schema"] != POOL_SCHEMA or
+                    saved["machine"] != machine or saved["catalogue"] != pool["catalogue"] or
+                    not isinstance(saved["candidates"], list) or len(saved["candidates"]) > MAX_POOL_CANDIDATES or
+                    not isinstance(saved["failures"], dict) or len(saved["failures"]) > MAX_POOL_CANDIDATES + 1):
+                raise GitHubIPv6Error("GitHub 候选配置与本机或固定服务目录不兼容。")
+            for row in saved["candidates"]:
+                if (not isinstance(row, dict) or set(row) != {"address", "provider", "expires_at"} or
+                        not approved_api_address(row.get("address", "")) or
+                        row["address"] == MAPPINGS[0][1] or row["provider"] not in DNS64_SERVERS or
+                        type(row["expires_at"]) is not int or not 0 <= row["expires_at"] <= int(time.time()) + MAX_CACHE_TTL):
+                    raise GitHubIPv6Error("GitHub 候选缓存包含未知地址、解析器或有效期。")
+            if len({row["address"] for row in saved["candidates"]}) != len(saved["candidates"]):
+                raise GitHubIPv6Error("GitHub 候选缓存的地址重复。")
+            for address, row in saved["failures"].items():
+                if (not approved_api_address(address) or not isinstance(row, dict) or
+                        set(row) != {"retry_at", "http_status", "curl_status", "ssl_verify_result"} or
+                        type(row["retry_at"]) is not int or not 0 <= row["retry_at"] <= int(time.time()) + 3600 or
+                        any(value is not None and (type(value) is not int or value < 0 or value > 99999)
+                            for key, value in row.items() if key != "retry_at")):
+                    raise GitHubIPv6Error("GitHub 候选失败记录包含未知字段。")
+            if saved["last_success"] is not None and not approved_api_address(saved["last_success"]):
+                raise GitHubIPv6Error("GitHub 候选的上次成功地址无效。")
+            pool = saved
+        self.pool_work = pool
+        return pool
+
+    def remember_failure(self, address, error):
+        pool, now = self.candidate_pool(), int(time.time())
+        diagnostic = getattr(error, "diagnostic", None) or {}
+        http = diagnostic.get("http_status")
+        # 明确额度重置时间才使用它；不盲信任极远时间或服务器任意文本。
+        retry = now + (60 if http in (403, 429) else 30)
+        reset = diagnostic.get("headers", {}).get("x-ratelimit-reset")
+        if http in (403, 429) and isinstance(reset, str) and reset.isdigit():
+            retry = max(retry, min(int(reset), now + 3600))
+        pool["failures"][address] = {"retry_at": retry, "http_status": http,
+            "curl_status": diagnostic.get("curl_status"), "ssl_verify_result": diagnostic.get("ssl_verify_result")}
+        # 只保留仍在冷却期的有限公开状态，不落盘原始响应、签名 URL 或头。
+        pool["failures"] = {key: value for key, value in pool["failures"].items() if value["retry_at"] > now}
+        while len(pool["failures"]) > MAX_POOL_CANDIDATES + 1:
+            del pool["failures"][next(iter(pool["failures"]))]
+
+    def cooling_down(self, address):
+        now, pool = int(time.time()), self.candidate_pool()
+        group = gateway_group(address)
+        return any(value["retry_at"] > now and gateway_group(key) == group
+                   for key, value in pool["failures"].items())
+
+    def remember_candidates(self, provider, records):
+        pool, now = self.candidate_pool(), int(time.time())
+        pool["candidates"] = [row for row in pool["candidates"] if row["expires_at"] > now]
+        added = []
+        # DNS64 的实时 AAAA 先保留；随后用已验证的内嵌公网 IPv4 生成官网
+        # 全部四个静态 NAT64 前缀候选。生成不是连通验证，不立即写 hosts。
+        expanded = list(records)
+        for address, ttl in records:
+            ipv4 = int(ipaddress.IPv6Address(address)) & 0xffffffff
+            for prefix in STATIC_NAT64_PREFIXES:
+                expanded.append((str(ipaddress.IPv6Address(int(prefix.network_address) | ipv4)), ttl))
+        for address, ttl in expanded:
+            if len(pool["candidates"]) >= MAX_POOL_CANDIDATES:
+                break
+            if not any(row["address"] == address for row in pool["candidates"]):
+                pool["candidates"].append({"address": address, "provider": provider,
+                                           "expires_at": now + min(ttl, MAX_CACHE_TTL)})
+                added.append(address)
+        return added
+
+    def save_candidate_pool(self):
+        """仅成功且确认过的启用操作写一次缓存；取消/失败/无变化不写。
+
+        缓存原子替换前后 CAS；失败不把已验证的 hosts 操作改称失败，
+        而是保留原缓存并报告缓存未保存。它不改变现有备份轮转数量。
+        """
+        if self.pool_work is None:
+            return
+        self.pool_path.parent.mkdir(parents=True, exist_ok=True)
+        if read_source(self.pool_path, optional=True, private=True)[1] != self.pool_identity:
+            raise GitHubIPv6Error("候选缓存被其他操作修改，未覆盖。")
+        descriptor, temporary = tempfile.mkstemp(prefix=".reality-github-pool-", dir=self.pool_path.parent)
+        temporary = Path(temporary)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(descriptor, 0o600)
+            else:
+                temporary.chmod(0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(_canonical(self.pool_work))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if read_source(self.pool_path, optional=True, private=True)[1] != self.pool_identity:
+                raise GitHubIPv6Error("候选缓存在提交期间改变，未覆盖。")
+            os.replace(temporary, self.pool_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        text, self.pool_identity = read_source(self.pool_path, private=True)
+        if text != _canonical(self.pool_work).decode("utf-8"):
+            raise GitHubIPv6Error("候选缓存写入后未读回一致。")
 
     @contextmanager
     def lock(self):
@@ -680,9 +878,21 @@ class GitHubIPv6Manager:
         GitHub 来源。安装后 setup 会重新捕获来源和 CAS，再确认映射。
         """
         installed, seen = False, set()
+        pool, now = self.candidate_pool(), int(time.time())
+        cached = [row for row in pool["candidates"] if row["expires_at"] > now]
+        cached.sort(key=lambda row: row["address"] != pool["last_success"])
+        # 有效缓存先尝试；成功后生成器即停止，不遍历或验证其他解析器。
+        for row in cached:
+            seen.add(row["address"])
+            yield row["provider"], [row["address"]]
+        # 已缓存全部四类网关，且本轮全部仍在冷却时，不再向五个 DNS64
+        # 重问同一批出口；下次冷却/TTL 到期再按需查询。
+        if cached and {gateway_group(row["address"]) for row in cached} >= {
+                "nat64-amsterdam", "nat64-london", "nat64-nuremberg", "nat64-helsinki"}:
+            return
         for provider in DNS64_SERVERS:
             command = ["dig", "-6", "@" + provider, "api.github.com", "AAAA",
-                       "+time=2", "+tries=1", "+short"]
+                       "+time=2", "+tries=1", "+noall", "+answer"]
             self.say("正在查询固定 DNS64 服务：" + provider + "（仅 api.github.com AAAA）。")
             result = None
             # 缺失依赖最多安装一次。安装后的查询仍经过相同的异常边界，
@@ -704,21 +914,11 @@ class GitHubIPv6Manager:
                 break
             if result is None:
                 continue
-            if result.returncode != 0 or not isinstance(result.stdout, str) or len(result.stdout) > 4096:
+            if result.returncode != 0:
                 continue
-            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-            if len(lines) > 12:
-                continue
-            candidates = []
-            try:
-                for line in lines:
-                    address = str(ipaddress.IPv6Address(line))
-                    if (address == MAPPINGS[0][1] or not approved_api_address(address)):
-                        raise ValueError("候选不在受信 DNS64 前缀或内嵌 IPv4 非公网")
-                    if address not in candidates and address not in seen:
-                        candidates.append(address)
-            except ValueError:
-                continue
+            records = dns64_answer(result.stdout)
+            candidates = [address for address in self.remember_candidates(provider, records)
+                          if address not in seen]
             if candidates:
                 seen.update(candidates)
                 yield provider, candidates
@@ -735,7 +935,8 @@ class GitHubIPv6Manager:
             if not allow_fallback or not self.fallback_allowed(error):
                 raise
             primary_error = error
-            self.say("GitHub API 当前入口不可用，正在显式查询 DNS64 并验证有限备用 IPv6 地址。")
+            self.remember_failure(active[0]["address"], error)
+            self.say("GitHub API 当前入口不可用，先复用有效候选缓存，再按需查询 DNS64。")
             attempts, last_error = 0, error
             selected = None
             for provider, candidates in self.dns64_candidates():
@@ -743,6 +944,8 @@ class GitHubIPv6Manager:
                     if address == active[0]["address"]:
                         # 当前安装态已在本次主请求中失败，不重复查询同一
                         # 出口，也不让它消耗有限的备用次数。
+                        continue
+                    if self.cooling_down(address):
                         continue
                     if attempts >= MAX_FALLBACK_ATTEMPTS:
                         break
@@ -756,6 +959,7 @@ class GitHubIPv6Manager:
                         tag, expected = self.release_metadata(metadata)
                     except GitHubIPv6Error as candidate_error:
                         last_error = candidate_error
+                        self.remember_failure(address, candidate_error)
                         continue
                     selected = candidate
                     selected_provider = provider
@@ -777,6 +981,9 @@ class GitHubIPv6Manager:
         script, raw = self.curl(RAW, direct=direct, stage="raw", active=active)
         if raw["host"] != "raw.githubusercontent.com" or "github.com/alireza0/s-ui/releases/download" not in script:
             raise GitHubIPv6Error("官方 raw 安装脚本未通过原生 IPv6 验证。")
+        if self.pool_work is not None:
+            self.pool_work["last_success"] = active[0]["address"]
+            self.pool_work["failures"].pop(active[0]["address"], None)
         return {"tls_verified": True, "release_tag": tag, "api": api,
                 "download": download, "raw": raw, "source_resolution": not direct,
                 "active": copy.deepcopy(active), "dns64_provider": selected_provider}
@@ -949,12 +1156,23 @@ class GitHubIPv6Manager:
             if history:
                 self.store.finish(scope.record, status="complete",
                     result={"mappings_verified": True, "tls_verified": bool(result.get("tls_verified"))})
+        if plan.candidate["state"]["enabled"] and operation == "enable":
+            try:
+                # 即使首选入口可用，也保存完整的服务目录供后续择址；未
+                # 查询的 API 地址不伪装成已经解析/验证的缓存。
+                pool = self.candidate_pool()
+                pool["last_success"] = plan.candidate["state"]["active"][0]["address"]
+                self.save_candidate_pool()
+            except (GitHubIPv6Error, OSError) as error:
+                self.say("GitHub 映射已验证；候选缓存未保存：" + str(error))
         return {"status": "active" if plan.candidate["state"]["enabled"] else "disabled",
                 "verified": True, "changes": result}
 
     def setup(self, args=None, *, enable):
         with self.lock():
             self.dependencies_changed = False
+            # 每次菜单重新读实际候选文件，不沿用上次对象的旧缓存/身份。
+            self.pool_work, self.pool_identity = None, None
             plan = self.prepare(enable=enable)
             self.say("实际 GitHub hosts 来源：" + ", ".join(plan.before["roles"]))
             if enable:

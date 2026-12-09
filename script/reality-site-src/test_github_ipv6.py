@@ -62,6 +62,7 @@ class HTTPSModel:
         self.dns_answers_by_provider = {}
         self.dns_timeout_providers = set()
         self.dig_missing = False
+        self.dns_ttl = 120
 
     def __call__(self, args, **kwargs):
         self.calls.append((list(args), dict(kwargs)))
@@ -70,13 +71,14 @@ class HTTPSModel:
                 raise FileNotFoundError("simulated missing dig")
             if (args[2] not in ["@" + value for value in g.DNS64_SERVERS] or
                     args != ["dig", "-6", args[2], "api.github.com", "AAAA",
-                             "+time=2", "+tries=1", "+short"]):
+                             "+time=2", "+tries=1", "+noall", "+answer"]):
                 raise AssertionError("未经模拟授权的 DNS 查询")
             provider = args[2][1:]
             if provider in self.dns_timeout_providers:
                 raise subprocess.TimeoutExpired(args, 8)
             answers = self.dns_answers_by_provider.get(provider, self.dns_answers)
-            return subprocess.CompletedProcess(args, 0, "\n".join(answers) + "\n", "")
+            return subprocess.CompletedProcess(args, 0, "\n".join(
+                "api.github.com. " + str(self.dns_ttl) + " IN AAAA " + value for value in answers) + "\n", "")
         if args[:2] != ["curl", "-q"]:
             raise AssertionError("测试拒绝未经模拟的原生命令：" + repr(args))
         url = args[-1]
@@ -718,6 +720,10 @@ class DynamicHealthTests(DynamicFixture):
     def test_all_candidates_invalid_keep_sources_receipt_and_history_unchanged(self):
         self.quota()
         self.model.bad_api_addresses.update(self.model.dns_answers)
+        ipv4 = int(g.ipaddress.IPv6Address(self.model.dns_answers[0])) & 0xffffffff
+        static = [str(g.ipaddress.IPv6Address(int(prefix.network_address) | ipv4))
+                  for prefix in g.STATIC_NAT64_PREFIXES]
+        self.model.bad_api_addresses.update(static)
         self.answers.append(True)
         with self.assertRaises(g.GitHubIPv6Error):
             self.manager.setup(enable=True)
@@ -725,7 +731,8 @@ class DynamicHealthTests(DynamicFixture):
         self.assertFalse(self.manager.receipt.exists())
         self.assertEqual(self.histories(), [])
         self.assertEqual(self.prompts, [])
-        self.assertEqual(self.api_targets(), [g.MAPPINGS[0][1], *self.model.dns_answers])
+        self.assertEqual(self.api_targets(), [g.MAPPINGS[0][1], *self.model.dns_answers, static[-1]])
+        self.assertFalse(self.manager.pool_path.exists())
 
     def test_checksum_and_raw_failures_do_not_query_dns64(self):
         checksum = "https://github.com/alireza0/s-ui/releases/download/v1.6.10/SHA256SUMS"
@@ -761,17 +768,23 @@ class DynamicHealthTests(DynamicFixture):
         self.assertEqual(self.paths.at("/etc/hosts").read_text("utf-8"), ORIGINAL)
         self.assertEqual(self.histories(), [])
 
-    def test_fallback_is_bounded_to_six_distinct_api_requests(self):
+    def test_shared_gateway_failures_are_deduplicated_and_attempts_bounded(self):
         self.quota()
         addresses = ["2a00:1098:2c::5:808:" + format(value, "x") for value in range(1, 13)]
         self.model.dns_answers = addresses
         for address in addresses:
             self.quota(address=address)
-        with self.assertRaisesRegex(g.GitHubIPv6Error, "备用尝试 6 次"):
+        for address in addresses:
+            ipv4 = int(g.ipaddress.IPv6Address(address)) & 0xffffffff
+            for prefix in g.STATIC_NAT64_PREFIXES:
+                self.quota(address=str(g.ipaddress.IPv6Address(int(prefix.network_address) | ipv4)))
+        with patch.object(g, "MAX_FALLBACK_ATTEMPTS", 2), \
+                self.assertRaisesRegex(g.GitHubIPv6Error, "备用尝试 2 次"):
             self.manager.health(direct=True, allow_fallback=True)
-        self.assertEqual(self.api_targets(), [g.MAPPINGS[0][1], *addresses[:6]])
+        self.assertEqual(len(self.api_targets()), 3)
+        self.assertEqual(len({g.gateway_group(value) for value in self.api_targets()[1:]}), 2)
         self.assertEqual(self.dns_providers(), [g.DNS64_SERVERS[0]])
-        self.assertEqual(sum("正在验证 API 备用地址" in value for value in self.messages), 6)
+        self.assertEqual(sum("正在验证 API 备用地址" in value for value in self.messages), 2)
 
     def test_failed_active_candidate_is_not_requested_twice(self):
         current, next_address = self.model.dns_answers[:2]
