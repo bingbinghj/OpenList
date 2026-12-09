@@ -36,17 +36,50 @@ def yt_plan(config=None, *, previous=None, cn_previous=None, tags=TAGS):
                               cn_previous=cn_previous)
 
 
+def inline_plan(config=None, *, cn_previous=None, combined=False, youtube_exit="macau-proxy"):
+    """旧版回执夹具：按当时实际保存格式构造，不用新版生成器。"""
+    live = copy.deepcopy(config if config is not None else fixtures.original())
+    start = youtube.insertion_index(live, TAGS, cn_previous=cn_previous)
+    scope = {"inbound": list(TAGS)}
+    routes = {"action": "route"}
+    exact = ["youtubei.youtube.com", "youtubei.googleapis.com", "youtube.googleapis.com",
+             "yt3.ggpht.com", "yt4.ggpht.com"]
+    assets = ["googlevideo.com", "ytimg.com"]
+    video = ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+    rules = [
+        dict(scope, action="sniff", sniffer=["http", "tls", "quic"], timeout="700ms"),
+        dict(scope, **routes, domain=["music.youtube.com"], outbound="existing-direct"),
+    ]
+    if combined:
+        rules.append(dict(scope, **routes, domain=exact, domain_suffix=video + assets, outbound=youtube_exit))
+    else:
+        rules.extend([dict(scope, **routes, domain=exact, domain_suffix=assets, outbound="existing-direct"),
+                      dict(scope, **routes, domain_suffix=video, outbound=youtube_exit)])
+    managed = {"rules": rules, "rule_sets": [], "dns_servers": [], "rule_start": start,
+               "prefix_hash": guard.fingerprint(live["route"]["rules"][:start])}
+    if combined:
+        managed["layout"] = "music-youtube-v2"
+    live["route"]["rules"][start:start] = copy.deepcopy(rules)
+    return {"config": live, "managed": managed,
+            "parameters": {"inbound_tags": list(TAGS), "direct_outbound": "existing-direct",
+                           "youtube_outbound": youtube_exit, "core_version": "1.14.7"}}
+
+
 def media_outbound(plan, domain):
-    # 对计划中的域名路由做语义查询，确认页面和共享媒体的真实选择方向，
-    # 不把 sniff/resolve 当作终结路由，也不模拟网络或宣称实测播放器行为。
-    for rule in plan["managed"]["rules"]:
-        if rule.get("action") != "route":
-            continue
-        exact = rule.get("domain", [])
-        suffixes = rule.get("domain_suffix", [])
-        if domain in exact or any(domain == suffix or domain.endswith("." + suffix) for suffix in suffixes):
-            return rule["outbound"]
-    return None
+    # 已核对上游实际规则的代表性命中。这里仅验证候选的首匹配顺序；
+    # 真实 SRS 解码/匹配另在隔离目录用 sing-box 验证。
+    hits = {
+        "music.youtube.com": {youtube.MUSIC_TAG, youtube.YOUTUBE_TAG},
+        "www.youtube.com": {youtube.YOUTUBE_TAG},
+        "youtu.be": {youtube.YOUTUBE_TAG},
+        "www.youtube-nocookie.com": {youtube.YOUTUBE_TAG},
+        "rr1.googlevideo.com": {youtube.YOUTUBE_TAG},
+        "i.ytimg.com": {youtube.YOUTUBE_TAG},
+        "youtubei.googleapis.com": {youtube.YOUTUBE_TAG},
+        "i.ggpht.com": {youtube.YOUTUBE_TAG},
+    }.get(domain, set())
+    return next((rule["outbound"] for rule in plan["managed"]["rules"]
+                 if rule.get("action") == "route" and hits.intersection(rule.get("rule_set", []))), None)
 
 
 class RouteOwnershipTests(unittest.TestCase):
@@ -127,17 +160,33 @@ class RouteOwnershipTests(unittest.TestCase):
                 guard.build_removal_plan(live, receipt(first), "1.14.7")
             self.assertEqual(live, frozen)
 
-    def test_music_site_and_shared_video_are_direct_but_youtube_page_uses_macau(self):
+    def test_upstream_music_rule_wins_and_youtube_matches_its_media(self):
         plan = yt_plan()
-        for domain in ("music.youtube.com", "youtubei.googleapis.com", "i.ytimg.com", "rr1.googlevideo.com"):
-            with self.subTest(domain=domain):
-                self.assertEqual(media_outbound(plan, domain), "existing-direct")
-        for domain in ("www.youtube.com", "youtu.be", "www.youtube-nocookie.com"):
+        self.assertEqual(media_outbound(plan, "music.youtube.com"), "existing-direct")
+        for domain in ("www.youtube.com", "youtu.be", "www.youtube-nocookie.com",
+                       "youtubei.googleapis.com", "i.ytimg.com", "rr1.googlevideo.com", "i.ggpht.com"):
             with self.subTest(domain=domain):
                 self.assertEqual(media_outbound(plan, domain), "macau-proxy")
-        for domain in ("maps.googleapis.com", "fonts.gstatic.com", "www.google.com", "photos.ggpht.com"):
+        for domain in ("maps.googleapis.com", "fonts.gstatic.com", "www.google.com"):
             with self.subTest(domain=domain):
-                self.assertIsNone(media_outbound(plan, domain), "不能把整个 Google 域名族强制改为直连")
+                self.assertIsNone(media_outbound(plan, domain))
+        definitions = plan["config"]["route"]["rule_set"]
+        self.assertEqual([item["url"] for item in definitions], [
+            "https://raw.githubusercontent.com/senshinya/singbox_ruleset/main/rule/YouTubeMusic/YouTubeMusic.srs",
+            "https://raw.githubusercontent.com/senshinya/singbox_ruleset/main/rule/YouTube/YouTube.srs",
+        ])
+        self.assertEqual([item["http_client"] for item in definitions], [{"detour": "existing-direct"}] * 2)
+        self.assertEqual([item["action"] for item in plan["managed"]["rules"]], ["sniff", "route", "route"])
+
+    def test_youtube_and_music_may_use_the_same_existing_direct(self):
+        original = fixtures.original()
+        frozen = copy.deepcopy(original)
+        plan = youtube.build_plan(original, TAGS, "existing-direct", "existing-direct", "1.14.7")
+        for domain in ("music.youtube.com", "youtubei.googleapis.com", "rr1.googlevideo.com", "www.youtube.com"):
+            with self.subTest(domain=domain):
+                self.assertEqual(media_outbound(plan, domain), "existing-direct")
+        self.assertEqual(original, frozen)
+        self.assertEqual(len(plan["managed"]["rules"]), 3)
 
     def test_youtube_insert_preserves_dns_rejects_and_china_precedence(self):
         original = fixtures.original()
@@ -197,49 +246,47 @@ class RouteOwnershipTests(unittest.TestCase):
         plan = yt_plan()
         live = copy.deepcopy(plan["config"])
         index = plan["managed"]["rule_start"]
-        live["route"]["rules"][index + 3]["outbound"] = "new-macau"
+        live["route"]["rules"][index + 2]["outbound"] = "new-macau"
         manual = {"domain": ["example.com"], "action": "route", "outbound": "manual-out"}
         live["route"]["rules"].append(manual)
         current = youtube.live_block(live, receipt(plan, feature="youtube"))
-        self.assertEqual(current["rules"][3]["outbound"], "new-macau")
+        self.assertEqual(current["rules"][2]["outbound"], "new-macau")
         cancelled = youtube.build_removal_plan(live, receipt(plan, feature="youtube"), "1.14.7")
         self.assertEqual(cancelled["config"]["route"]["rules"][-1], manual)
 
-    def test_select_youtube_keeps_live_music_shared_and_sniff_in_place(self):
+    def test_select_youtube_keeps_live_music_and_sniff_in_place(self):
         first = yt_plan()
         live = copy.deepcopy(first["config"])
         start = first["managed"]["rule_start"]
         live["route"]["rules"][start]["timeout"] = "700ms"
         live["route"]["rules"][start + 1]["outbound"] = "manual-music-direct"
-        live["route"]["rules"][start + 2]["outbound"] = "manual-shared-direct"
         live["route"]["rules"].append({"domain": ["admin.example.com"], "action": "route", "outbound": "admin-exit"})
         live["log"]["level"] = "debug"
         frozen = copy.deepcopy(live)
         updated = youtube.build_app_update_plan(live, receipt(first, feature="youtube"),
                                                 "youtube", "new-macau", "1.14.8")
         expected = copy.deepcopy(frozen)
-        expected["route"]["rules"][start + 3]["outbound"] = "new-macau"
+        expected["route"]["rules"][start + 2]["outbound"] = "new-macau"
         self.assertEqual(live, frozen, "局部计划不得原地修改当前配置")
         self.assertEqual(updated["config"], expected)
         self.assertEqual(updated["parameters"]["direct_outbound"], "manual-music-direct")
         self.assertEqual(media_outbound(updated, "music.youtube.com"), "manual-music-direct")
-        self.assertEqual(media_outbound(updated, "rr1.googlevideo.com"), "manual-shared-direct")
+        self.assertEqual(media_outbound(updated, "rr1.googlevideo.com"), "new-macau")
         self.assertEqual(media_outbound(updated, "www.youtube.com"), "new-macau")
 
-    def test_select_music_keeps_live_youtube_and_updates_shared_media_with_music(self):
+    def test_select_music_keeps_live_youtube_and_its_media(self):
         first = yt_plan()
         live = copy.deepcopy(first["config"])
         start = first["managed"]["rule_start"]
-        live["route"]["rules"][start + 3]["outbound"] = "admin-youtube-exit"
+        live["route"]["rules"][start + 2]["outbound"] = "admin-youtube-exit"
         frozen = copy.deepcopy(live)
         updated = youtube.build_app_update_plan(live, receipt(first, feature="youtube"),
                                                 "music", "new-music-direct", "1.14.7")
         expected = copy.deepcopy(frozen)
-        for index in (1, 2):
-            expected["route"]["rules"][start + index]["outbound"] = "new-music-direct"
+        expected["route"]["rules"][start + 1]["outbound"] = "new-music-direct"
         self.assertEqual(updated["config"], expected)
         self.assertEqual(updated["parameters"]["youtube_outbound"], "admin-youtube-exit")
-        self.assertEqual(media_outbound(updated, "rr1.googlevideo.com"), "new-music-direct")
+        self.assertEqual(media_outbound(updated, "rr1.googlevideo.com"), "admin-youtube-exit")
         self.assertEqual(media_outbound(updated, "www.youtube.com"), "admin-youtube-exit")
         self.assertEqual(live, frozen)
 
@@ -252,7 +299,53 @@ class RouteOwnershipTests(unittest.TestCase):
                                                 "youtube", "new-macau", "1.14.7")
         self.assertEqual(updated["managed"]["rule_start"], first["managed"]["rule_start"] + 1)
         self.assertEqual(updated["config"]["route"]["rules"][0], manual)
-        self.assertEqual(updated["managed"]["rules"][:3], first["managed"]["rules"][:3])
+        self.assertEqual(updated["managed"]["rules"][:2], first["managed"]["rules"][:2])
+
+    def test_each_old_layout_is_migrated_or_removed_without_touching_adjacent_rules(self):
+        for combined in (False, True):
+            with self.subTest(combined=combined):
+                cn = cn_plan()
+                cr = receipt(cn)
+                old = inline_plan(cn["config"], cn_previous=cr, combined=combined)
+                previous = receipt(old, feature="youtube")
+                live = copy.deepcopy(old["config"])
+                manual = {"domain": ["admin.example.com"], "action": "route", "outbound": "manual-out"}
+                live["route"]["rules"].append(manual)
+                upgraded = youtube.build_app_update_plan(live, previous, "music", "new-direct", "1.14.7",
+                                                         cn_previous=cr)
+                self.assertEqual(upgraded["config"]["route"]["rules"][:5], cn["managed"]["rules"])
+                self.assertEqual(upgraded["config"]["route"]["rules"][-1], manual)
+                self.assertEqual(upgraded["managed"]["rules"][0]["timeout"], "700ms")
+                self.assertEqual(upgraded["managed"]["rules"][1]["outbound"], "new-direct")
+                self.assertEqual(upgraded["managed"]["rules"][2]["outbound"], "macau-proxy")
+                self.assertEqual(len(upgraded["managed"]["rules"]), 3)
+                old_cancel = youtube.build_removal_plan(live, previous, "1.14.7")
+                self.assertEqual(old_cancel["config"]["route"]["rules"], cn["config"]["route"]["rules"] + [manual])
+
+    def test_cancel_retains_dns_and_route_borrowers_and_reenable_does_not_take_over_definition(self):
+        plan = yt_plan()
+        live = copy.deepcopy(plan["config"])
+        live["dns"]["rules"] = [{"rule_set": [youtube.MUSIC_TAG], "action": "reject"}]
+        foreign = {"inbound": list(TAGS), "rule_set": [youtube.YOUTUBE_TAG],
+                   "action": "route", "outbound": "manual-out"}
+        live["route"]["rules"].append(foreign)
+        cancelled = youtube.build_removal_plan(live, receipt(plan, feature="youtube"), "1.14.7")
+        self.assertEqual(cancelled["config"]["dns"], live["dns"])
+        self.assertEqual(cancelled["config"]["route"]["rules"][-1], foreign)
+        self.assertEqual(cancelled["managed"]["rule_sets"], plan["managed"]["rule_sets"])
+        restored = youtube.build_plan(cancelled["config"], TAGS, "new-direct", "macau-proxy", "1.14.7",
+                                      previous=receipt(cancelled, feature="youtube", status="removed"))
+        self.assertEqual(restored["managed"]["rules"][1]["outbound"], "new-direct")
+        self.assertEqual(restored["managed"]["rule_sets"], plan["managed"]["rule_sets"])
+
+    def test_same_tag_without_receipt_and_replaced_owned_definition_stop(self):
+        plan = yt_plan()
+        live = copy.deepcopy(plan["config"])
+        with self.assertRaisesRegex(RuntimeError, "已被其他配置占用"):
+            yt_plan(live)
+        live["route"]["rule_set"][0]["url"] = "https://example.com/changed.srs"
+        with self.assertRaisesRegex(RuntimeError, "无法确认归属"):
+            youtube.build_removal_plan(live, receipt(plan, feature="youtube"), "1.14.7")
 
     def test_single_app_update_rejects_unknown_application_without_changing_input(self):
         first = yt_plan()
@@ -302,17 +395,79 @@ class InstallFixture:
     def install(self, *, remove=False):
         return self.manager.setup(self.settings, self.args, remove=remove)
 
+    def assert_music_priority_and_foreign_config(self, configured, protected, music, ordinary_youtube):
+        # 检查真实保存的顺序和域名首条匹配结果；只检查回执的参数无法发现
+        # 普通 youtube.com 后缀抢先匹配 music.youtube.com 的顺序错误。
+        live = self.api.config
+        start = configured["managed"]["rule_start"]
+        rules = live["route"]["rules"]
+        self.assertEqual([rule.get("rule_set") for rule in rules[start:start + 3]],
+                         [None, [youtube.MUSIC_TAG], [youtube.YOUTUBE_TAG]])
+        query = {"managed": {"rules": rules}}
+        self.assertEqual(media_outbound(query, "music.youtube.com"), music)
+        for domain in ("www.youtube.com", "youtubei.googleapis.com", "rr1.googlevideo.com", "i.ytimg.com"):
+            with self.subTest(domain=domain):
+                self.assertEqual(media_outbound(query, domain), ordinary_youtube)
+        without_managed = copy.deepcopy(live)
+        del without_managed["route"]["rules"][start:start + 3]
+        without_managed["route"]["rule_set"] = [item for item in without_managed["route"]["rule_set"]
+                                                if item["tag"] not in youtube.RULE_URLS]
+        self.assertEqual(without_managed, protected, "原拒绝、DNS、回国屏蔽及其他配置应逐项保持")
+
 
 @unittest.skipUnless(os.name != "posix" or os.geteuid() == 0, "Linux 私有文件夹具需 root")
 class RouteOperationTests(InstallFixture, unittest.TestCase):
+    def test_youtube_then_music_then_youtube_edits_always_keep_music_priority(self):
+        self.china_manager.setup(self.settings, self.args)
+        protected = copy.deepcopy(self.api.config)
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        first = self.install()
+        self.assert_music_priority_and_foreign_config(first, protected, "existing-direct", "normal-outbound")
+        self.api.inventory["outbounds"] += [
+            {"id": 3, "type": "direct", "tag": "second-music-direct"},
+            {"id": 4, "type": "socks", "tag": "second-youtube-exit"}]
+        self.args.sui_youtube_app = "music"
+        self.args.sui_music_outbound = "second-music-direct"
+        second = self.install()
+        self.assertEqual(second["managed"]["rule_start"], first["managed"]["rule_start"])
+        self.assert_music_priority_and_foreign_config(second, protected, "second-music-direct", "normal-outbound")
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_youtube_outbound = "second-youtube-exit"
+        third = self.install()
+        self.assertEqual(third["managed"]["rule_start"], first["managed"]["rule_start"])
+        self.assert_music_priority_and_foreign_config(third, protected, "second-music-direct", "second-youtube-exit")
+        self.assertEqual(len(self.api.saves), 4)
+
+    def test_music_then_youtube_then_music_edits_always_keep_music_priority(self):
+        self.china_manager.setup(self.settings, self.args)
+        protected = copy.deepcopy(self.api.config)
+        self.args.sui_youtube_app = "music"
+        first = self.install()
+        self.assert_music_priority_and_foreign_config(first, protected, "existing-direct", "normal-outbound")
+        self.api.inventory["outbounds"] += [
+            {"id": 3, "type": "direct", "tag": "second-music-direct"},
+            {"id": 4, "type": "socks", "tag": "second-youtube-exit"}]
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_youtube_outbound = "second-youtube-exit"
+        second = self.install()
+        self.assertEqual(second["managed"]["rule_start"], first["managed"]["rule_start"])
+        self.assert_music_priority_and_foreign_config(second, protected, "existing-direct", "second-youtube-exit")
+        self.args.sui_youtube_app = "music"
+        self.args.sui_music_outbound = "second-music-direct"
+        third = self.install()
+        self.assertEqual(third["managed"]["rule_start"], first["managed"]["rule_start"])
+        self.assert_music_priority_and_foreign_config(third, protected, "second-music-direct", "second-youtube-exit")
+        self.assertEqual(len(self.api.saves), 4)
+
     def test_youtube_submenu_update_keeps_existing_scope_when_live_inventory_grows(self):
         first = self.install()
         self.api.inventory["inbounds"].append({"id": 5, "type": "socks", "tag": "new-relay", "enable": True})
         self.api.inventory["outbounds"] += [
-            {"id": 3, "type": "direct", "tag": "admin-shared-direct"},
+            {"id": 3, "type": "direct", "tag": "admin-music-direct"},
             {"id": 4, "type": "vless", "tag": "new-macau"}]
         start = first["managed"]["rule_start"]
-        self.api.config["route"]["rules"][start + 2]["outbound"] = "admin-shared-direct"
+        self.api.config["route"]["rules"][start + 1]["outbound"] = "admin-music-direct"
         self.api.config["route"]["rules"][start]["timeout"] = "700ms"
         self.api.config["log"]["level"] = "debug"
         self.api.stamp += 1
@@ -324,13 +479,13 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
         with self.keyboard(["new-macau", "y"]) as keyboard:
             updated = self.install()
         expected = copy.deepcopy(frozen)
-        expected["route"]["rules"][start + 3]["outbound"] = "new-macau"
+        expected["route"]["rules"][start + 2]["outbound"] = "new-macau"
         self.assertEqual(self.api.config, expected)
         self.assertEqual(updated["parameters"]["inbound_tags"], list(TAGS))
         self.assertEqual(len(self.api.saves), 2)
         self.assertEqual(keyboard.call_count, 2, "已有块的单应用更新只询问本应用出站及y/n确认")
         self.assertFalse(any("入站序号" in call.args[0] for call in keyboard.call_args_list))
-        self.assertIn("本次仅修改 YouTube 出站", self.output.getvalue())
+        self.assertIn("保留另一应用的实时出站与现有入站范围", self.output.getvalue())
 
     def test_music_submenu_update_preserves_manual_live_youtube_value_instead_of_old_receipt(self):
         first = self.install()
@@ -338,7 +493,7 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
             {"id": 3, "type": "direct", "tag": "new-music-direct"},
             {"id": 4, "type": "vless", "tag": "admin-youtube-exit"}]
         start = first["managed"]["rule_start"]
-        self.api.config["route"]["rules"][start + 3]["outbound"] = "admin-youtube-exit"
+        self.api.config["route"]["rules"][start + 2]["outbound"] = "admin-youtube-exit"
         self.api.stamp += 1
         frozen = copy.deepcopy(self.api.config)
         self.args.sui_youtube_app = "music"
@@ -348,8 +503,7 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
         with self.keyboard(["new-music-direct", "y"]) as keyboard:
             updated = self.install()
         expected = copy.deepcopy(frozen)
-        for index in (1, 2):
-            expected["route"]["rules"][start + index]["outbound"] = "new-music-direct"
+        expected["route"]["rules"][start + 1]["outbound"] = "new-music-direct"
         self.assertEqual(self.api.config, expected)
         self.assertEqual(updated["parameters"]["youtube_outbound"], "admin-youtube-exit")
         self.assertEqual(len(self.api.saves), 2)
@@ -357,10 +511,10 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
 
     def test_single_app_noop_reads_live_other_routes_without_backup_or_rebuilding(self):
         self.install()
-        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "admin-shared-direct"})
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "admin-music-direct"})
         current = guard.private_read(self.manager.receipt_path)
         start = current["managed"]["rule_start"]
-        self.api.config["route"]["rules"][start + 2]["outbound"] = "admin-shared-direct"
+        self.api.config["route"]["rules"][start + 1]["outbound"] = "admin-music-direct"
         self.api.stamp += 1
         frozen = copy.deepcopy(self.api.config)
         count = len(self.backups)
@@ -370,7 +524,7 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
         with self.keyboard([""]) as keyboard:
             refreshed = self.install()
         self.assertEqual(self.api.config, frozen)
-        self.assertEqual(refreshed["managed"]["rules"][2]["outbound"], "admin-shared-direct")
+        self.assertEqual(refreshed["managed"]["rules"][1]["outbound"], "admin-music-direct")
         self.assertEqual(refreshed["backup"], current["backup"])
         self.assertEqual(len(self.backups), count)
         self.assertEqual(len(self.api.saves), 1)
@@ -417,7 +571,7 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
         self.install()
         self.args.sui_youtube_app = "youtube"
         self.args.sui_inbound_tags = "vless-v4"
-        with self.assertRaisesRegex(ValueError, "另一应用.*入站范围"):
+        with self.assertRaisesRegex(ValueError, "保留两条规则的现有入站范围"):
             self.install()
         self.assertEqual(len(self.api.saves), 1)
 
@@ -430,7 +584,7 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
         self.assertEqual(configured["parameters"]["direct_outbound"], "existing-direct")
         self.assertEqual(configured["parameters"]["youtube_outbound"], "normal-outbound")
         self.assertEqual(keyboard.call_count, 2)
-        self.assertIn("本轮唯一无 detour 的 Direct", self.output.getvalue())
+        self.assertIn("Music 使用本轮唯一的 Direct：existing-direct（本台 VPS 直连）", self.output.getvalue())
 
     def test_first_youtube_configuration_requires_music_default_selection_when_multiple_directs_exist(self):
         self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "second-direct"})
@@ -441,7 +595,101 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
             configured = self.install()
         self.assertEqual(configured["parameters"]["direct_outbound"], "second-direct")
         self.assertEqual(keyboard.call_count, 3)
-        self.assertNotIn("本轮唯一无 detour 的 Direct", self.output.getvalue())
+        self.assertNotIn("本轮唯一的 Direct", self.output.getvalue())
+
+    def test_first_youtube_configuration_numbers_direct_and_proxy_and_accepts_proxy_index(self):
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["2", "y"]) as keyboard:
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["direct_outbound"], "existing-direct")
+        self.assertEqual(configured["parameters"]["youtube_outbound"], "normal-outbound")
+        self.assertEqual(keyboard.call_count, 2)
+        self.assertIn("1: existing-direct / direct", self.output.getvalue())
+        self.assertIn("2: normal-outbound / vless", self.output.getvalue())
+        self.assertIn("选择出站序号或 tag", keyboard.call_args_list[0].args[0])
+
+    def test_first_youtube_configuration_accepts_direct_index_without_forcing_a_proxy(self):
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["1", "y"]):
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["youtube_outbound"], "existing-direct")
+        self.assertEqual(configured["parameters"]["direct_outbound"], "existing-direct")
+        self.assertIn("Direct 为本台 VPS 直连", self.output.getvalue())
+
+    def test_sole_live_direct_is_enter_default_but_still_requires_save_confirmation(self):
+        self.api.inventory["outbounds"] = self.api.inventory["outbounds"][:1]
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["", "y"]) as keyboard:
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["youtube_outbound"], "existing-direct")
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertIn("回车采用 existing-direct", keyboard.call_args_list[0].args[0])
+
+    def test_youtube_index_outside_current_list_or_multiple_choices_never_saves(self):
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        frozen = copy.deepcopy(self.api.config)
+        for answer in ("0", "3", "1,2", "missing-tag", ""):
+            with self.subTest(answer=answer), self.keyboard([answer]):
+                with self.assertRaisesRegex(ValueError, "序号|明确选择"):
+                    self.install()
+            self.assertEqual(self.api.config, frozen)
+            self.assertEqual(self.api.saves, [])
+            self.assertEqual(self.backups, [])
+            self.assertFalse(self.manager.receipt_path.exists())
+
+    def test_cli_outbound_argument_stays_a_tag_and_does_not_accept_a_list_index(self):
+        self.args.sui_youtube_outbound = "2"
+        with self.assertRaisesRegex(ValueError, "现有出站 tag"):
+            self.install()
+        self.assertEqual(self.api.saves, [])
+
+    def test_numeric_tag_uses_current_index_as_enter_default_after_inventory_reordering(self):
+        self.api.inventory["outbounds"][1]["tag"] = "1"
+        self.args.sui_youtube_outbound = "1"
+        first = self.install()
+        self.api.inventory["outbounds"].insert(0, {"id": 3, "type": "vless", "tag": "other-proxy"})
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_youtube_outbound = None
+        frozen = copy.deepcopy(self.api.config)
+        with self.keyboard([""]) as keyboard:
+            unchanged = self.install()
+        self.assertEqual(unchanged["parameters"]["youtube_outbound"], "1")
+        self.assertEqual(self.api.config, frozen)
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertIn("[3]", keyboard.call_args.args[0])
+        self.assertEqual(unchanged["backup"], first["backup"])
+
+    def test_music_update_keeps_a_live_direct_youtube_outbound(self):
+        self.args.sui_youtube_outbound = "existing-direct"
+        first = self.install()
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "new-music-direct"})
+        self.args.sui_youtube_app = "music"
+        self.args.sui_music_outbound = None
+        with self.keyboard(["2", "y"]):
+            updated = self.install()
+        self.assertEqual(updated["parameters"]["youtube_outbound"], "existing-direct")
+        self.assertEqual(updated["parameters"]["direct_outbound"], "new-music-direct")
+        start = first["managed"]["rule_start"]
+        self.assertEqual(self.api.config["route"]["rules"][start + 2], first["managed"]["rules"][2])
+
+    def test_no_live_direct_is_reported_without_guessing_or_creating_an_outbound(self):
+        self.api.inventory["outbounds"] = self.api.inventory["outbounds"][1:]
+        self.args.sui_youtube_app = "youtube"
+        self.args.sui_music_outbound = None
+        self.args.sui_youtube_outbound = None
+        with self.keyboard([]) as keyboard:
+            with self.assertRaisesRegex(RuntimeError, "在 S-UI 出站管理创建.*无 detour.*Direct"):
+                self.install()
+        self.assertEqual(keyboard.call_count, 0)
+        self.assertEqual(self.api.saves, [])
 
     def test_first_music_configuration_explains_initial_youtube_default_and_uses_only_live_final(self):
         self.api.config["route"]["final"] = "normal-outbound"
@@ -451,8 +699,29 @@ class RouteOperationTests(InstallFixture, unittest.TestCase):
             configured = self.install()
         self.assertEqual(configured["parameters"]["youtube_outbound"], "normal-outbound")
         self.assertEqual(keyboard.call_count, 2)
-        self.assertIn("YouTube 首次默认需要选择一个实际现有出站", self.output.getvalue())
+        self.assertIn("首次建立两条规则，还需确认 YouTube 的出站", self.output.getvalue())
         self.assertIn("normal-outbound", keyboard.call_args_list[0].args[0])
+
+    def test_first_music_configuration_can_keep_an_existing_direct_final_for_youtube(self):
+        self.api.config["route"]["final"] = "existing-direct"
+        self.args.sui_youtube_app = "music"
+        self.args.sui_youtube_outbound = None
+        with self.keyboard(["", "y"]) as keyboard:
+            configured = self.install()
+        self.assertEqual(configured["parameters"]["youtube_outbound"], "existing-direct")
+        self.assertEqual(configured["parameters"]["direct_outbound"], "existing-direct")
+        self.assertEqual(keyboard.call_count, 2)
+
+    def test_disabled_or_detoured_direct_is_not_offered_as_youtube_vps_direct(self):
+        self.api.inventory["outbounds"] += [
+            {"id": 3, "type": "direct", "tag": "detoured-direct", "detour": "normal-outbound"},
+            {"id": 4, "type": "direct", "tag": "disabled-direct", "enable": False}]
+        for tag in ("detoured-direct", "disabled-direct"):
+            self.args.sui_youtube_outbound = tag
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "现有出站 tag"):
+                self.install()
+            self.assertEqual(self.api.saves, [])
+            self.assertNotIn(tag, self.output.getvalue())
 
     def test_first_music_configuration_never_guesses_missing_youtube_default_or_macau_label(self):
         self.api.inventory["outbounds"][1]["tag"] = "澳门自动标签"

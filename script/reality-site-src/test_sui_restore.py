@@ -24,6 +24,7 @@ import manager as host
 import test_route_guard as route_fixture
 import test_monthly as monthly_fixture
 import test_backup_restore as backup_fixture
+from test_youtube import inline_plan
 from test_sui_access import linux_metadata
 
 
@@ -187,14 +188,43 @@ class RouteRestoreTests(unittest.TestCase):
         native, previous, source = self.native("sui-youtube", cn=True)
         start = native["managed"]["rule_start"]
         china = copy.deepcopy(self.api.config["route"]["rules"][:5])
-        self.api.config["route"]["rules"][start + 3]["outbound"] = "new-macao"
+        self.api.config["route"]["rules"][start + 2]["outbound"] = "new-macao"
         self.api.config["log"]["level"] = "error"
         plan = self.restorer.prepare_route(source, "sui-youtube")
-        self.assertEqual(plan.before["state"]["rules"][3]["outbound"], "new-macao")
+        self.assertEqual(plan.before["state"]["rules"][2]["outbound"], "new-macao")
         self.apply(plan)
         self.assertEqual(self.api.config["route"]["rules"][:5], china)
         self.assertEqual(self.api.config["log"]["level"], "error")
-        self.assertEqual(self.api.config["route"]["rules"][start + 3]["outbound"], "macao")
+        self.assertEqual(self.api.config["route"]["rules"][start + 2]["outbound"], "macao")
+
+    def test_legacy_youtube_backup_restores_as_two_rules_and_accepts_direct(self):
+        _, _, _ = self.native("sui-youtube", cn=True)
+        cname = self.paths.at("/var/lib/reality-site/s-ui-route-guard.json")
+        cn = route_fixture.plan(route_fixture.original())
+        old = inline_plan(cn["config"], cn_previous=guard.private_read(cname), youtube_exit="existing-direct")
+        old_receipt = receipt(self.service, old, "youtube")
+        source = restore.capture_payload("sui-youtube", service=self.service, config=old["config"], receipt=old_receipt)
+        self.assertNotIn("rule_sets", source["state"])
+        plan = self.restorer.prepare_route(source, "sui-youtube")
+        self.assertEqual([rule.get("rule_set") for rule in plan.candidate["state"]["rules"]],
+                         [None, [youtube.MUSIC_TAG], [youtube.YOUTUBE_TAG]])
+        self.assertEqual(plan.candidate["state"]["rules"][0]["timeout"], "700ms")
+        self.assertEqual(youtube.actual_outbounds(plan.candidate["state"]["rules"]),
+                         ("existing-direct", "existing-direct"))
+        self.apply(plan)
+        self.assertEqual(self.api.config["route"]["rules"][:5], cn["managed"]["rules"])
+
+    def test_youtube_cancel_and_restore_retains_rule_set_borrowed_by_dns(self):
+        native, _, source = self.native("sui-youtube")
+        dns_rule = {"rule_set": youtube.MUSIC_TAG, "action": "reject"}
+        self.api.config["dns"]["rules"] = [dns_rule]
+        off = restore.capture_payload("sui-youtube", service=self.service, config=route_fixture.original())
+        self.apply(self.restorer.prepare_route(off, "sui-youtube"))
+        self.assertEqual(self.api.config["route"]["rule_set"], native["managed"]["rule_sets"][:1])
+        self.assertEqual(self.api.config["dns"]["rules"], [dns_rule])
+        self.apply(self.restorer.prepare_route(source, "sui-youtube"))
+        self.assertEqual(self.api.config["route"]["rule_set"], native["managed"]["rule_sets"])
+        self.assertEqual(self.api.config["dns"]["rules"], [dns_rule])
 
     def test_cancel_china_removes_owned_rules_only_and_retains_referenced_dns(self):
         _, _, _ = self.native()

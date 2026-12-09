@@ -724,5 +724,61 @@ class AccessTokenTests(SavedAccessCase):
                     self.assert_secret_absent(caught.exception)
 
 
+class ServiceDiscoverySelectionTests(unittest.TestCase):
+    """多实例只在交互时编号选择；只模拟服务枚举，不读取真实 /proc 或认证信息。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.paths = m.Paths(root)
+        self.services = [m.SuiService(name, root / name / "sui", root / name,
+                                     root / name / "s-ui.db", index + 10)
+                         for index, name in enumerate(("a-sui.service", "b-sui.service"))]
+        runner = lambda command, **kwargs: SimpleNamespace(returncode=0,
+            stdout="\n".join(service.unit + " loaded active running fixture" for service in self.services))
+        self.binder = m.SuiBinder(m.Deployment(self.paths, runner=runner))
+        self.binder.service_record = Mock(side_effect=lambda unit, **kwargs:
+            next(service for service in self.services if service.unit == unit))
+
+    def test_multiple_services_accept_number_or_current_service_name(self):
+        for value in ("2", "b-sui.service"):
+            with self.subTest(value=value), contextlib.redirect_stdout(io.StringIO()) as output, \
+                    patch.object(m.sys, "stdin", SimpleNamespace(isatty=lambda: True)), \
+                    patch.object(m, "ask", return_value=value) as ask:
+                chosen = self.binder.discover_service()
+                self.assertEqual(chosen, self.services[1])
+                self.assertIn("1: a-sui.service", output.getvalue())
+                self.assertIn("2: b-sui.service", output.getvalue())
+                ask.assert_called_once()
+
+    def test_multiple_services_do_not_guess_when_noninteractive(self):
+        with patch.object(m.sys, "stdin", SimpleNamespace(isatty=lambda: False)), \
+                patch.object(m, "ask", side_effect=AssertionError("后台任务不询问")) as ask:
+            with self.assertRaisesRegex(RuntimeError, "--sui-service"):
+                self.binder.discover_service()
+            ask.assert_not_called()
+
+    def test_unique_service_is_selected_without_input(self):
+        self.services = self.services[:1]
+        with patch.object(m, "ask", side_effect=AssertionError("唯一实例不询问")) as ask:
+            self.assertEqual(self.binder.discover_service(), self.services[0])
+            ask.assert_not_called()
+
+    def test_multiple_services_empty_input_never_selects_first(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(m.sys, "stdin", SimpleNamespace(isatty=lambda: True)), \
+                patch.object(m, "ask", return_value=""):
+            with self.assertRaisesRegex(ValueError, "本轮列出"):
+                self.binder.discover_service()
+
+    def test_zero_cancels_multiple_service_selection(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(m.sys, "stdin", SimpleNamespace(isatty=lambda: True)), \
+                patch.object(m, "ask", return_value="0"):
+            with self.assertRaises(m.OperationInterrupted):
+                self.binder.discover_service()
+
+
 if __name__ == "__main__":
     unittest.main()

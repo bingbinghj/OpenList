@@ -366,9 +366,47 @@ class LiveSettingsTests(unittest.TestCase):
                        "sui-monthly-acknowledge"):
             with self.subTest(action=action):
                 result = self.deployment.settings(self.args(action))
-                self.assertEqual(result.domain, self.before.domain)
+                self.assertEqual(result, m.Settings())
         self.assertEqual(self.commands, [])
         self.assertEqual(self.output.getvalue(), "")
+
+    def test_sui_settings_ignore_invalid_website_cache_before_any_system_read(self):
+        # 缓存属于网站菜单；S-UI 的实际入口和端口由对应助手读取。
+        m.write(self.paths.state, "{broken unrelated website history")
+        before = self.paths.state.read_bytes()
+        for action in ("sui-route", "sui-panel-off", "sui-panel-on",
+                       "sui-monthly-setup", "sui-monthly-status", "sui-monthly-stop"):
+            with self.subTest(action=action):
+                self.assertEqual(self.deployment.settings(self.args(action)), m.Settings())
+        self.assertEqual(self.paths.state.read_bytes(), before)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_sui_persist_preserves_all_website_settings_and_extra_metadata(self):
+        # 真实 persist 路径不能用 S-UI 的占位 Settings 重置网站域名、端口或 SNI。
+        original = m.read_json(self.paths.state)
+        original["settings"].update(tls_port=1443, custom_site_setting={"keep": True})
+        original["administrator_metadata"] = {"keep": "original"}
+        m.save_json(self.paths.state, original)
+        self.deployment.persist(m.Settings(), "s-ui-panel")
+        changed = m.read_json(self.paths.state)
+        self.assertEqual(changed["settings"], original["settings"])
+        self.assertEqual(changed["administrator_metadata"], original["administrator_metadata"])
+        self.assertIn("s-ui-panel", changed["stages"])
+        self.assertTrue(self.paths.manager.is_file())
+        self.assertTrue(self.paths.wrapper.is_file())
+        self.assertEqual(self.commands, [])
+
+    def test_sui_persist_leaves_corrupt_website_cache_and_updates_its_entry_point(self):
+        for invalid in ("{incomplete", "[]", '{"stages":"nginx","settings":{"tls_port":1443}}'):
+            with self.subTest(invalid=invalid):
+                m.write(self.paths.state, invalid)
+                before = self.paths.state.read_bytes()
+                self.deployment.persist(m.Settings(), "s-ui-panel")
+                self.assertEqual(self.paths.state.read_bytes(), before)
+                self.assertTrue(self.paths.manager.is_file())
+                self.assertTrue(self.paths.wrapper.is_file())
+        self.assertEqual(self.commands, [])
 
     def test_openlist_invalid_listener_does_not_fall_back_to_marker_port(self):
         config = self.openlist()

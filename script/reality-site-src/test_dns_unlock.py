@@ -373,6 +373,63 @@ class NetplanTests(SystemFixture, unittest.TestCase):
         self.assertTrue(result["unchanged"])
         self.assertEqual(len(list(self.paths.backups.iterdir())), count)
 
+    def test_system_dns_ignores_installed_sui_and_its_old_receipt(self):
+        self.put_source()
+        # 系统菜单即使在安装过 S-UI 的主机上执行，也不能先发现面板、
+        # 读取旧核心回执或要求 API 凭据。以会立即报错的边界暴露回归。
+        host.write(self.paths.at("/var/lib/reality-site/s-ui-dns-unlock.json"),
+                   "旧面板回执不应参与本次系统 DNS 操作", 0o600)
+        discovery = Mock(side_effect=AssertionError("系统 DNS 不应检测 S-UI"))
+        self.manager.binder = SimpleNamespace(discover_service=discovery)
+        args = host.parser().parse_args(["dns-normal", "--dns-servers", "8.8.8.8,1.1.1.1"])
+        with patch.object(dns, "sui_router", side_effect=AssertionError("系统 DNS 不应构建 API router")), \
+                patch.object(host, "SuiBinder", side_effect=AssertionError("系统 DNS 不应构建面板 binder")), \
+                patch.object(host, "sui_token", side_effect=AssertionError("系统 DNS 不应索取令牌")), \
+                patch.object(host, "confirm_yes_no", return_value=True):
+            result = self.manager.setup(args, unlock=False)
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(self.effective, ["8.8.8.8", "1.1.1.1"])
+        self.assertEqual(self.manager.capture_payload(self.manager.prepare(["8.8.8.8"]))["kind"], "netplan")
+        discovery.assert_not_called()
+
+    def test_interactive_unlock_asks_only_for_system_dns(self):
+        self.put_source()
+        args = host.parser().parse_args(["dns-unlock"])
+        with patch.object(host, "ask", return_value="9.9.9.9") as ask, \
+                patch.object(host, "SuiBinder", side_effect=AssertionError("默认菜单不能读取面板")), \
+                patch.object(dns, "sui_router", side_effect=AssertionError("默认菜单不能读取 API")), \
+                patch.object(host, "confirm_yes_no", return_value=True):
+            result = self.manager.setup(args, unlock=True)
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(self.effective, ["9.9.9.9"])
+        self.assertEqual(ask.call_count, 1)
+        self.assertIn("解锁 DNS 的完整 IP 列表", ask.call_args.args[0])
+
+    def test_noop_system_dns_does_not_claim_sui_was_verified(self):
+        self.put_source()
+        args = host.parser().parse_args(["dns-normal", "--dns-servers", ",".join(self.old_dns)])
+        with patch.object(host, "confirm_yes_no", return_value=True):
+            self.manager.setup(args, unlock=False)
+        backup_count = len(list(self.paths.backups.iterdir()))
+        with patch.object(host, "say") as say, \
+                patch.object(dns, "sui_router", side_effect=AssertionError("纯系统 no-op 不能读取面板")):
+            result = self.manager.setup(args, unlock=False)
+        self.assertTrue(result["unchanged"])
+        self.assertTrue(any("系统 DNS已符合本轮目标" in call.args[0] for call in say.call_args_list))
+        self.assertFalse(any("S-UI" in call.args[0] for call in say.call_args_list))
+        self.assertEqual(len(list(self.paths.backups.iterdir())), backup_count)
+
+    def test_explicit_sui_linkage_requires_a_real_service_before_writes(self):
+        self.put_source()
+        args = host.parser().parse_args(["dns-normal", "--dns-servers", "8.8.8.8", "--dns-sui"])
+        discovery = Mock(side_effect=ValueError("未发现已安装的 S-UI 服务"))
+        self.manager.binder = SimpleNamespace(discover_service=discovery)
+        with self.assertRaisesRegex(ValueError, "未发现已安装"):
+            self.manager.setup(args, unlock=False)
+        discovery.assert_called_once_with(None)
+        self.assertEqual(self.source.read_text("utf-8"), SOURCE)
+        self.assertFalse(self.paths.backups.exists())
+
     def test_enter_or_n_cancels_without_source_changes_or_operation_backup(self):
         self.put_source()
         args = host.parser().parse_args(["dns-normal", "--dns-servers", "8.8.8.8"])
@@ -605,6 +662,20 @@ class NetplanTests(SystemFixture, unittest.TestCase):
         self.assertFalse(self.paths.backups.exists())
         self.assertEqual(self.source.read_text("utf-8"), SOURCE)
 
+    def test_system_restore_never_constructs_sui_lock_or_reads_api(self):
+        self.put_source()
+        payload = self.manager.capture_payload(self.manager.prepare(["8.8.8.8"]))
+        with patch.object(dns, "sui_router", side_effect=AssertionError("系统恢复不应构建 S-UI 锁或 API")), \
+                patch.object(dns.DNSManager, "lock", lambda manager: nullcontext()):
+            handler = self.restore_handler()
+            prepared = handler.prepare(payload)
+            with handler.lock():
+                result = handler.apply(prepared)
+                self.assertTrue(handler.verify(prepared, result))
+        self.assertFalse(result["sui_verified"])
+        self.assertEqual(dns.yaml_document(self.source.read_text("utf-8"))[1], dns.yaml_document(SOURCE)[1])
+        self.assertEqual(self.effective, self.old_dns)
+
 
 @unittest.skipUnless(HAS_YAML, "DNS 复合恢复测试需要隔离安装 PyYAML")
 class CompositeDNSTests(SystemFixture, unittest.TestCase):
@@ -634,8 +705,9 @@ class CompositeDNSTests(SystemFixture, unittest.TestCase):
                          patch.object(dns.DNSManager, "lock", lambda manager: nullcontext())):
             boundary.start()
             self.addCleanup(boundary.stop)
+        # 复合路径是明确选择的兼容功能；默认系统菜单不因安装 S-UI 联动。
         self.args = host.parser().parse_args(["dns-normal", "--dns-servers", "8.8.8.8",
-                                             "--dns-sui-tags", "selected"])
+                                             "--dns-sui", "--dns-sui-tags", "selected"])
 
     def router(self, deployment, host_module, binder=None):
         value = self.native_router(deployment, host_module, binder)
@@ -664,9 +736,15 @@ class CompositeDNSTests(SystemFixture, unittest.TestCase):
         # 已落盘的有限快照，验证组合备份而非把索引行当成完整记录。
         return self.store.read(self.store.list(dns.FEATURE)[0].ref)
 
-    def coordinator(self):
+    def coordinator(self, *, dns_sui=True, apply=False):
         registry = dns.BACKUP_MODULE.FeatureRegistry()
-        dns.register_handlers(registry, self.deployment, host, host.parser().parse_args(["backup-restore"]))
+        arguments = ["backup-restore"]
+        if dns_sui:
+            arguments.append("--dns-sui")
+        if apply:
+            arguments.append("--apply")
+        args = host.parser().parse_args(arguments)
+        dns.register_handlers(registry, self.deployment, host, args)
         return dns.BACKUP_MODULE.RestoreCoordinator(self.store, registry)
 
     def test_composite_setup_has_one_history_and_one_promotion_per_component(self):
@@ -765,6 +843,46 @@ class CompositeDNSTests(SystemFixture, unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), before)
         self.assertEqual(len(self.store.list(dns.FEATURE)), 1)
         self.assertEqual(len(self.api.saves), 1)
+
+    def test_legacy_composite_restore_enter_cancels_before_sui_connection(self):
+        source = self.install()
+        before, router_count = self.source.read_bytes(), len(self.routers)
+        with patch.object(host, "confirm_yes_no", return_value=False) as confirm:
+            with self.assertRaisesRegex(RuntimeError, "已取消复合 DNS 恢复"):
+                self.coordinator(dns_sui=False).prepare(source.ref)
+        confirm.assert_called_once()
+        self.assertIn("系统 DNS 和 S-UI DNS", confirm.call_args.args[0])
+        self.assertEqual(len(self.routers), router_count)
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(len(self.store.list(dns.FEATURE)), 1)
+
+    def test_legacy_composite_restore_yes_confirms_once_before_sui_connection(self):
+        source = self.install()
+        router_count = len(self.routers)
+        def agree(prompt):
+            self.assertEqual(len(self.routers), router_count)
+            self.assertIn("将连接面板 API", prompt)
+            return True
+        coordinator = self.coordinator(dns_sui=False)
+        with patch.object(host, "confirm_yes_no", side_effect=agree) as confirm:
+            prepared = coordinator.prepare(source.ref)
+            result = coordinator.restore(prepared, approved=True)
+        self.assertEqual(result["status"], "restored")
+        confirm.assert_called_once()
+        self.assertEqual(self.effective, self.old_dns)
+        self.assertEqual(len(self.api.saves), 2)
+
+    def test_legacy_composite_noninteractive_restore_requires_explicit_sui_option(self):
+        source = self.install()
+        router_count, before = len(self.routers), self.source.read_bytes()
+        with patch.object(host, "confirm_yes_no", side_effect=AssertionError("--apply 不应交互索权")):
+            with self.assertRaisesRegex(RuntimeError, "显式 --dns-sui"):
+                self.coordinator(dns_sui=False, apply=True).prepare(source.ref)
+        self.assertEqual(len(self.routers), router_count)
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(len(self.api.saves), 1)
+        self.assertEqual(len(self.store.list(dns.FEATURE)), 1)
 
 
 class AuthorityTests(SystemFixture, unittest.TestCase):

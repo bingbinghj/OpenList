@@ -12,12 +12,86 @@ from test_github_ipv6 import DynamicFixture, ORIGINAL, b, g, host
 
 
 class PoolParsingTests(unittest.TestCase):
-    def test_catalogue_has_all_five_official_resolvers_and_four_static_prefixes(self):
+    def test_catalogue_saves_all_public_provider_addresses_and_runtime_subset(self):
         catalogue = g.candidate_catalogue()
-        self.assertEqual(len(catalogue["dns64_servers"]), 5)
-        self.assertEqual(len(set(catalogue["dns64_servers"])), 5)
-        self.assertEqual(len(catalogue["static_nat64_prefixes"]), 4)
+        self.assertEqual(set(catalogue["dns64_servers"]), set(g.DNS64_SERVERS) | {
+            "2001:67c:2b0::4", "2001:67c:2b0::6", "2001:67c:2960::64", "2001:67c:2960::6464",
+            "2001:4860:4860::64", "2001:4860:4860::6464", "2606:4700:4700::6400", "2606:4700:4700::64"})
+        self.assertEqual(len(catalogue["dns64_servers"]), 13)
+        self.assertEqual(catalogue["fallback_dns64_servers"], list(g.DNS64_SERVERS))
+        self.assertEqual(len(catalogue["static_nat64_prefixes"]), 5)
+        self.assertIn("2001:67c:2960:6464::/96", catalogue["static_nat64_prefixes"])
         self.assertEqual(catalogue["domains"], list(g.DOMAINS))
+
+    def test_dns_only_services_are_saved_with_explicit_gateway_requirement(self):
+        services = {row["provider"]: row for row in g.candidate_catalogue()["provider_services"]}
+        for name in ("Google", "Cloudflare"):
+            self.assertTrue(services[name]["requires_own_nat64"])
+            self.assertFalse(services[name]["public_nat64"])
+            self.assertFalse(services[name]["fallback_enabled"])
+            self.assertEqual(services[name]["nat64_prefixes"], ["64:ff9b::/96"])
+            self.assertFalse(set(services[name]["dns64_addresses"]) & set(g.DNS64_SERVERS))
+        self.assertFalse(g.approved_api_address("64:ff9b::808:808"))
+
+    def test_unpublished_prefixes_and_official_names_are_saved_without_guessing(self):
+        services = {row["provider"]: row for row in g.candidate_catalogue()["provider_services"]}
+        self.assertEqual(services["Trex"]["nat64_prefixes"], [])
+        self.assertEqual(services["Trex"]["nat64_scope"], "2001:67c:2b0::/48")
+        self.assertTrue(services["Trex"]["dynamic_prefix"])
+        self.assertEqual(services["ZTVI.org"]["dns64_hostnames"],
+            ["dns64.fm2.ztvi.org", "dns64.abq.ztvi.org", "dns64.cmi.ztvil.org"])
+        self.assertEqual(services["ZTVI.org"]["dns64_addresses"], [])
+        self.assertEqual(services["ZTVI.org"]["nat64_prefixes"], [])
+        self.assertFalse(services["ZTVI.org"]["fallback_enabled"])
+
+    def test_complete_danwin_metadata_does_not_expand_hosts_modification(self):
+        catalogue = g.candidate_catalogue()
+        mappings = {row["address"]: row["hosts"] for row in catalogue["danwin_service_mappings"]}
+        self.assertEqual(len(mappings), 8)
+        self.assertEqual(mappings["2a01:4f8:c010:d56::4"], ["codeload.github.com"])
+        self.assertEqual(mappings["2a01:4f8:c010:d56::6"], ["ghcr.io"])
+        self.assertIn("npm.pkg.github.com", mappings["2a01:4f8:c010:d56::7"])
+        self.assertIn("support.github.com", mappings["2606:50c0:8000::133"])
+        self.assertIn("opengraph.githubassets.com", mappings["2606:50c0:8000::154"])
+        self.assertEqual(catalogue["danwin_mappings"], g.enabled_entries())
+        self.assertEqual(len(g.enabled_entries()), 3)
+
+    def test_legacy_six_field_catalogue_remains_valid_without_automatic_normalization(self):
+        current = g.candidate_catalogue()
+        legacy = {key: copy.deepcopy(current[key]) for key in g.LEGACY_CATALOGUE_KEYS}
+        legacy["sources"] = list(g.POOL_SOURCES[:3])
+        legacy["dns64_servers"] = list(g.DNS64_SERVERS)
+        legacy["static_nat64_prefixes"] = [str(value) for value in g.STATIC_NAT64_PREFIXES]
+        self.assertEqual(g.validate_pool_catalogue(legacy), legacy)
+        self.assertNotIn("provider_services", g.validate_pool_catalogue(legacy))
+
+    def test_metadata_cannot_change_runtime_capabilities_or_add_unknown_services(self):
+        catalogue = g.candidate_catalogue()
+        altered = copy.deepcopy(catalogue)
+        next(row for row in altered["provider_services"] if row["provider"] == "Google")["fallback_enabled"] = True
+        with self.assertRaises(g.GitHubIPv6Error):
+            g.validate_pool_catalogue(altered)
+        altered = copy.deepcopy(catalogue)
+        altered["fallback_dns64_servers"].append("2001:4860:4860::64")
+        with self.assertRaises(g.GitHubIPv6Error):
+            g.validate_pool_catalogue(altered)
+        altered = copy.deepcopy(catalogue)
+        altered["danwin_service_mappings"][0]["hosts"].append("arbitrary.example.com")
+        with self.assertRaises(g.GitHubIPv6Error):
+            g.validate_pool_catalogue(altered)
+
+    def test_catalogue_returns_independent_metadata_not_mutable_global_tables(self):
+        saved = g.candidate_catalogue()
+        altered = g.candidate_catalogue()
+        altered["provider_services"][0]["dns64_addresses"].clear()
+        altered["danwin_service_mappings"][0]["hosts"].append("unexpected.example.com")
+        self.assertEqual(g.candidate_catalogue(), saved)
+
+    def test_provider_boolean_metadata_cannot_be_replaced_with_numeric_values(self):
+        catalogue = g.candidate_catalogue()
+        catalogue["provider_services"][0]["public_nat64"] = 1
+        with self.assertRaises(g.GitHubIPv6Error):
+            g.validate_pool_catalogue(catalogue)
 
     def test_dns_ttl_is_preserved_and_capped(self):
         address = "2a00:1098:2b::1:8c52:7206"
@@ -171,6 +245,9 @@ class PoolCatalogueOperationTests(DynamicFixture):
 
     def old_catalogue(self):
         pool = json.loads(self.manager.pool_path.read_text("utf-8"))
+        pool["catalogue"] = {key: value for key, value in pool["catalogue"].items()
+                             if key in g.LEGACY_CATALOGUE_KEYS}
+        pool["catalogue"]["sources"] = list(g.POOL_SOURCES[:3])
         pool["catalogue"]["dns64_servers"] = list(g.DNS64_SERVERS[:3])
         pool["catalogue"]["static_nat64_prefixes"] = []
         pool["catalogue"]["accepted_nat64_prefixes"] = [str(value) for value in g.NAT64_PREFIXES[:3]]

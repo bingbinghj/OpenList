@@ -133,36 +133,38 @@ def _route_state(feature, state):
     if not state["enabled"]:
         _keys(state, ("enabled",), "已停用路由")
         return {"enabled": False}
-    _keys(state, ("enabled", "rules", "seed_paths") if feature == "sui-cn-route" else
-          ("enabled", "rules"), "已启用路由")
+    if feature == "sui-youtube":
+        modern = "rule_sets" in state
+        _keys(state, ("enabled", "rules", "rule_sets") if modern else ("enabled", "rules"), "已启用路由")
+        try:
+            youtube._block_roles({"rules": state["rules"], "rule_sets": state.get("rule_sets", []),
+                                  "layout": youtube.LAYOUT if modern else None, "dns_servers": []})
+        except RuntimeError as error:
+            raise RestoreError(str(error)) from None
+        for rule in state["rules"]:
+            _rule_options(rule)
+        return copy.deepcopy(state)
+    _keys(state, ("enabled", "rules", "seed_paths"), "已启用路由")
     rules = state["rules"]
-    count = 5 if feature == "sui-cn-route" else 4
-    if not isinstance(rules, list) or len(rules) != count or not all(isinstance(rule, dict) for rule in rules):
+    roles = ("probe", "sniff", "cn-domain", "resolve", "cn-ip")
+    if not isinstance(rules, list) or len(rules) != len(roles) or not all(isinstance(rule, dict) for rule in rules):
         raise RestoreError("恢复载荷不是本功能的完整有限规则块。")
     scope = guard._inbound_scope(rules[0])
     if scope is None:
         raise RestoreError("恢复规则缺少明确入站范围。")
-    roles = ("probe", "sniff", "cn-domain", "resolve", "cn-ip") if count == 5 else (
-        "sniff", "music", "shared", "youtube")
-    # 载荷的域名仅是受管功能参数，并非归属依据；归属仍由 capture 的
-    # 私有回执和实时完整块证明。允许操作者原来选择的自定义检测域名。
-    markers = []
-    if count == 5:
-        names = rules[0].get("domain", [])
-        names = [names] if isinstance(names, str) else names
-        if not isinstance(names, list):
-            raise RestoreError("恢复的检测域名列表不兼容。")
-        markers = [guard.valid_probe_domain(name) for name in names]
+    # 允许自定义检测域名；归属仍由私有回执和实时完整块证明。
+    names = rules[0].get("domain", [])
+    names = [names] if isinstance(names, str) else names
+    if not isinstance(names, list):
+        raise RestoreError("恢复的检测域名列表不兼容。")
+    markers = [guard.valid_probe_domain(name) for name in names]
     for rule, role in zip(rules, roles):
-        valid = (guard._guard_role(rule, role, scope=scope, probe_markers=markers)
-                 if count == 5 else youtube._role(rule, role, scope))
-        if not valid:
+        if not guard._guard_role(rule, role, scope=scope, probe_markers=markers):
             raise RestoreError("恢复规则超出本功能声明的域名、动作或入站范围。")
         _rule_options(rule)
     result = copy.deepcopy(state)
-    if count == 5:
-        _keys(state["seed_paths"], guard.RULE_URLS, "中国规则集种子")
-        result["seed_paths"] = {tag: _seed_path(path) for tag, path in state["seed_paths"].items()}
+    _keys(state["seed_paths"], guard.RULE_URLS, "中国规则集种子")
+    result["seed_paths"] = {tag: _seed_path(path) for tag, path in state["seed_paths"].items()}
     return result
 
 
@@ -269,7 +271,8 @@ def capture_payload(feature, *, service, config=None, receipt=None, panel_settin
         _receipt_identity(receipt, service, feature="cn-route" if feature == "sui-cn-route" else "youtube")
         if not isinstance(config, dict):
             raise RestoreError("必须提供本轮实时读取的 base config。")
-        current = guard.reactivated_receipt(config, receipt)
+        reactivate = guard.reactivated_receipt if feature == "sui-cn-route" else youtube.reactivated_receipt
+        current = reactivate(config, receipt)
         if current is None or current.get("status") == "removed":
             if current is not None and feature == "sui-cn-route":
                 guard.removed_dependencies(config, current)
@@ -279,6 +282,8 @@ def capture_payload(feature, *, service, config=None, receipt=None, panel_settin
             result["state"] = {"enabled": True, "rules": copy.deepcopy(block["rules"])}
             if feature == "sui-cn-route":
                 result["state"]["seed_paths"] = {item["tag"]: item.get("initial_path") for item in block["rule_sets"]}
+            elif not block["legacy"]:
+                result["state"]["rule_sets"] = copy.deepcopy(block["rule_sets"])
     elif feature == "sui-panel":
         _receipt_identity(receipt, service)
         if not isinstance(panel_settings, dict) or "webListen" not in panel_settings:
@@ -400,17 +405,16 @@ class SuiRestorer:
                    if row["type"] in guard.PROXY_TYPES and row.get("enable", True)}
         if not selected <= allowed:
             raise RestoreError("备份中的入站已删除或停用；未恢复失效范围。")
+        if feature == "sui-youtube":
+            music, video = youtube.actual_outbounds(state["rules"])
+            direct_rows, video_rows = youtube.available_outbounds(inventory)
+            if music not in {row["tag"] for row in direct_rows} or video not in {row["tag"] for row in video_rows}:
+                raise RestoreError("备份引用的出站已删除、停用或类型不兼容；Music 需要无 detour 的 Direct，YouTube 可用 Direct 或代理。")
+            return
         outbounds = {row["tag"]: row for row in inventory["outbounds"]}
-        routed = [(index, rule["outbound"]) for index, rule in enumerate(state["rules"]) if "outbound" in rule]
-        for index, tag in routed:
-            if tag not in outbounds:
+        for rule in state["rules"]:
+            if "outbound" in rule and rule["outbound"] not in outbounds:
                 raise RestoreError("备份引用的出站已不存在；请先选择当前有效出站。")
-            row = outbounds[tag]
-            if feature == "sui-youtube":
-                valid = (row["type"] == "direct" and not row.get("detour")) if index in (1, 2) else (
-                    row["type"] in youtube.PROXY_OUTBOUND_TYPES)
-                if not valid:
-                    raise RestoreError("Music/共享媒体须引用当前无 detour 的 Direct，YouTube 须引用现有代理出站。")
 
     def _route_plan(self, source):
         feature = source["feature"]
@@ -425,7 +429,8 @@ class SuiRestorer:
         before = capture_payload(feature, service=service, config=snapshot.config, receipt=previous)
         state = source["state"]
         self._inventory_rules(feature, state, inventory)
-        ownership = guard.reactivated_receipt(snapshot.config, previous)
+        reactivate = guard.reactivated_receipt if feature == "sui-cn-route" else youtube.reactivated_receipt
+        ownership = reactivate(snapshot.config, previous)
         seeds, hashes = self._seeds(state["seed_paths"]) if feature == "sui-cn-route" and state["enabled"] else ({}, {})
         if not state["enabled"]:
             if ownership is not None and ownership.get("status") == "active":
@@ -459,12 +464,13 @@ class SuiRestorer:
                 elif resolver not in {row.get("tag") for row in native["config"].get("dns", {}).get("servers", [])}:
                     raise RestoreError("备份引用的外来 DNS server 当前已不存在；未恢复悬空引用。")
                 native["config"]["route"]["rules"][:5] = rules
+                native["managed"]["rules"] = rules
             else:
-                native = youtube.build_plan(snapshot.config, tags, rules[1]["outbound"], rules[3]["outbound"],
-                                            core["core_version"], previous=ownership, cn_previous=router.china_receipt(service))
-                start = native["managed"]["rule_start"]
-                native["config"]["route"]["rules"][start:start + 4] = rules
-            native["managed"]["rules"] = rules
+                music, video = youtube.actual_outbounds(rules)
+                native = youtube.build_plan(snapshot.config, youtube._names(rules[0]["inbound"]), music, video,
+                                            core["core_version"], previous=ownership, cn_previous=router.china_receipt(service),
+                                            sniff=rules[0], definitions=state.get("rule_sets"))
+                youtube.validate_download_detours(native["managed"]["rule_sets"], inventory)
             native["final_status"] = "active"
         candidate_receipt = dict(previous or {}, owner=OWNER, schema=SCHEMA,
                                  feature="cn-route" if feature == "sui-cn-route" else "youtube",
@@ -487,10 +493,9 @@ class SuiRestorer:
                 summary.append("检测精确域名：" + ", ".join(state["rules"][0]["domain"] if isinstance(state["rules"][0]["domain"], list)
                                                      else [state["rules"][0]["domain"]]))
             else:
-                summary.append("Music/共享媒体：" + guard.clean_label(state["rules"][1]["outbound"]) + " / " +
-                               guard.clean_label(state["rules"][2]["outbound"]))
-                summary.append("YouTube：" + guard.clean_label(state["rules"][3]["outbound"]))
-                summary.append("共享域名无法区分两个 App；部分 YouTube 媒体也走 Direct。")
+                music, video = youtube.actual_outbounds(candidate["state"]["rules"])
+                summary.append("Music → YouTube，使用 senshinya 两套规则；出站：" +
+                               guard.clean_label(music) + " / " + guard.clean_label(video))
         summary.append("按当前配置只重建本功能；其他规则、DNS 策略、出站和用户数据保留。")
         summary.extend(_route_option_summary(before, candidate))
         return backup.RestorePlan(before, candidate, tuple(summary), identity), (
@@ -532,11 +537,8 @@ class SuiRestorer:
                         checked["managed"]["dns_servers"].append({"type": "local", "tag": resolver})
                     router.syntax_check(binary, checked, seeds, folder)
                 else:
-                    tags = sorted({rule["outbound"] for rule in native["managed"]["rules"] if "outbound" in rule})
-                    fragment = {"log": {"level": "error"}, "outbounds": [{"type": "direct", "tag": tag} for tag in tags],
-                                "route": {"rules": native["managed"]["rules"]}}
                     check_file = folder / "youtube-syntax-fragment.json"
-                    guard.private_json(check_file, fragment)
+                    guard.private_json(check_file, youtube.syntax_fragment(native["managed"]))
                     self.deployment.run([binary, "check", "-c", check_file], quiet=True, timeout=30)
             if plan.candidate["feature"] == "sui-cn-route" and self._seeds(plan.candidate["state"]["seed_paths"])[1] != hashes:
                 raise RestoreError("checker 核验期间规则种子改变；未保存配置。")

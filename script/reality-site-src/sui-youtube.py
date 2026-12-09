@@ -3,22 +3,34 @@
 """S-UI 服务端 YouTube/Music 域名路由；独立回执，可从实时配置撤销。
 
 GUARD_MODULE 由 manager 显式注入，单文件部署也使用相同的保存事务。
-服务端只知道目标域名/IP，不能可靠识别同设备上的 App。默认优先
-Music：共享 API、图片与 googlevideo.com 媒体直连 VPS；部分普通
-YouTube 视频因此也直连。此限制在最终保存前明确展示。
+使用上游 Music、YouTube 各一套规则集，Music 优先，另保留 sniff。
+旧版内联规则块只能凭原私有回执证明归属后，
+在候选审核和 y/n 确认事务内迁移，不能静默移除或接管手工规则。
 """
 from __future__ import annotations
 
+from collections import Counter
 import copy
-from pathlib import Path
 
 
 guard = GUARD_MODULE
-MUSIC_DOMAINS = ("music.youtube.com",)
-SHARED_DOMAINS = ("youtubei.youtube.com", "youtubei.googleapis.com", "youtube.googleapis.com",
-                  "yt3.ggpht.com", "yt4.ggpht.com")
-SHARED_SUFFIXES = ("googlevideo.com", "ytimg.com")
-YOUTUBE_SUFFIXES = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+LAYOUT = "senshinya-youtube-v1"
+MUSIC_TAG = "reality-site-youtube-music"
+YOUTUBE_TAG = "reality-site-youtube"
+UPSTREAM_BASE = "https://raw.githubusercontent.com/senshinya/singbox_ruleset/main/rule/"
+RULE_URLS = {
+    MUSIC_TAG: UPSTREAM_BASE + "YouTubeMusic/YouTubeMusic.srs",
+    YOUTUBE_TAG: UPSTREAM_BASE + "YouTube/YouTube.srs",
+}
+# 内联域名仅用于识别本脚本的历史回执，绝不生成新版路由。
+LEGACY_MUSIC = ("music.youtube.com",)
+LEGACY_SHARED = ("youtubei.youtube.com", "youtubei.googleapis.com", "youtube.googleapis.com",
+                 "yt3.ggpht.com", "yt4.ggpht.com")
+LEGACY_MEDIA = ("googlevideo.com", "ytimg.com")
+LEGACY_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+# 用于诊断现有手工路由是否可能抢先命中，不作为新版规则的匹配数据。
+MEDIA_SUFFIXES = ("youtu.be", "yt.be", "ggpht.com", "ggpht.cn", "ytimg.com", "video.google.com",
+                  "gvt1.com", "gvt2.com", "googlevideo.com", "withyoutube.com")
 PROXY_OUTBOUND_TYPES = frozenset(("socks", "http", "shadowsocks", "vmess", "vless", "trojan",
                                  "hysteria", "hysteria2", "tuic", "wireguard", "ssh", "tor",
                                  "anytls", "shadowtls", "naive"))
@@ -48,82 +60,176 @@ def _media_overlap(rule):
     if _dns_only(rule):
         return False
     if rule.get("invert") or rule.get("type") == "logical" or any(
-            key in rule for key in ("domain_keyword", "domain_regex", "rule_set")):
+            key in rule for key in ("domain_keyword", "domain_regex", "rule_set", "ip_cidr", "ip_is_private")):
         return True
     domains, suffixes = _names(rule.get("domain")), _names(rule.get("domain_suffix"))
     if not domains and not suffixes:
         return True
-    exact = set(MUSIC_DOMAINS + SHARED_DOMAINS)
-    media_suffixes = SHARED_SUFFIXES + YOUTUBE_SUFFIXES
     for name in domains:
         if not isinstance(name, str):
             return True
         name = name.lower().rstrip(".")
-        if name in exact or any(name == suffix or name.endswith("." + suffix) for suffix in media_suffixes):
+        if "youtube" in name or any(name == suffix or name.endswith("." + suffix) for suffix in MEDIA_SUFFIXES):
             return True
     for suffix in suffixes:
         if not isinstance(suffix, str):
             return True
         suffix = suffix.lower().strip(".")
-        if any(name == suffix or name.endswith("." + suffix) for name in exact):
-            return True
-        if any(suffix == other or suffix.endswith("." + other) or other.endswith("." + suffix)
-               for other in media_suffixes):
+        if "youtube" in suffix or any(suffix == other or suffix.endswith("." + other) or other.endswith("." + suffix)
+                                      for other in MEDIA_SUFFIXES):
             return True
     return False
 
 
 def _role(rule, role, scope):
-    """固定域名范围和入站身份，只允许出站值及 sniff 参数的手工编辑。"""
+    """固定匹配范围和入站身份，只允许出站值及 sniff 参数手工编辑。"""
     if not isinstance(rule, dict) or guard._inbound_scope(rule) != scope:
         return False
     if role == "sniff":
         return (rule.get("action") == "sniff" and {"inbound", "action"} <= set(rule) and
                 set(rule) <= {"inbound", "action", "sniffer", "timeout"})
-    expected = {"inbound", "action", "outbound"}
-    domain = MUSIC_DOMAINS if role == "music" else SHARED_DOMAINS if role == "shared" else ()
-    suffix = SHARED_SUFFIXES if role == "shared" else YOUTUBE_SUFFIXES if role == "youtube" else ()
-    if domain:
-        expected.add("domain")
-    if suffix:
-        expected.add("domain_suffix")
     try:
         guard.valid_tag(rule.get("outbound"))
     except ValueError:
         return False
+    expected = {"inbound", "action", "outbound"}
+    if role in ("music", "youtube"):
+        return (set(rule) == expected | {"rule_set"} and rule.get("action") == "route" and
+                guard._one_rule_set(rule, MUSIC_TAG if role == "music" else YOUTUBE_TAG))
+    domain, suffix = {
+        "inline-music": (LEGACY_MUSIC, ()),
+        "inline-shared": (LEGACY_SHARED, LEGACY_MEDIA),
+        "inline-youtube": ((), LEGACY_YOUTUBE),
+        "inline-combined": (LEGACY_SHARED, LEGACY_YOUTUBE + LEGACY_MEDIA),
+    }[role]
+    if domain:
+        expected.add("domain")
+    if suffix:
+        expected.add("domain_suffix")
+    ordered = lambda values: sorted(values) if all(isinstance(value, str) for value in values) else None
     return (set(rule) == expected and rule.get("action") == "route" and
-            set(_names(rule.get("domain"))) == set(domain) and
-            set(_names(rule.get("domain_suffix"))) == set(suffix))
+            ordered(_names(rule.get("domain"))) == sorted(domain) and
+            ordered(_names(rule.get("domain_suffix"))) == sorted(suffix))
+
+
+def _definition(tag, detour):
+    return {"type": "remote", "tag": tag, "format": "binary", "url": RULE_URLS[tag],
+            "update_interval": "1d", "http_client": {"detour": guard.valid_tag(detour)}}
+
+
+def _definitions_index(items):
+    if not isinstance(items, list):
+        raise RuntimeError("YouTube 回执的规则集列表不兼容。")
+    indexed = {}
+    for item in items:
+        try:
+            tag = item["tag"]
+            if tag in indexed or item != _definition(tag, item["http_client"]["detour"]):
+                raise ValueError("Unexpected rule set.")
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError("YouTube 回执的规则集名称、下载路径或选项不兼容。") from None
+        indexed[tag] = item
+    return indexed
+
+
+def _block_roles(managed):
+    """同时识别新旧完整块，不按单个域名或 tag 猜测所有权。"""
+    if (not isinstance(managed, dict) or managed.get("dns_servers") != [] or
+            not isinstance(managed.get("rules"), list) or not managed["rules"] or
+            not all(isinstance(rule, dict) for rule in managed["rules"])):
+        raise RuntimeError("YouTube 回执缺少完整的业务及辅助规则块，未猜测删除对象。")
+    count, layout = len(managed["rules"]), managed.get("layout")
+    if layout == LAYOUT and count == 3 and set(_definitions_index(managed.get("rule_sets"))) == set(RULE_URLS):
+        roles = ("sniff", "music", "youtube")
+    elif managed.get("rule_sets") == [] and count == 4 and layout is None:
+        roles = ("sniff", "inline-music", "inline-shared", "inline-youtube")
+    elif managed.get("rule_sets") == [] and count == 3 and layout in (None, "music-youtube-v2"):
+        roles = ("sniff", "inline-music", "inline-combined")
+    else:
+        raise RuntimeError("YouTube 回执的规则布局或版本异常，未猜测删除对象。")
+    scope = guard._inbound_scope(managed["rules"][0])
+    if scope is None or not all(_role(rule, role, scope) for rule, role in zip(managed["rules"], roles)):
+        raise RuntimeError("YouTube 回执的域名范围或入站身份异常。")
+    return roles, scope
+
+
+def _live_definitions(route, expected):
+    """管理员可引用本脚本的定义，但修改或重复同名定义后不再推断归属。"""
+    index = _definitions_index(expected)
+    rows = guard._array(route, "rule_set") if index else []
+    for tag, saved in index.items():
+        matches = [row for row in rows if tag in guard._tags(row)]
+        if matches != [saved]:
+            raise RuntimeError("YouTube 规则集 " + tag + " 已被修改、移除或重复，无法确认归属。")
+    return copy.deepcopy(expected)
+
+
+def _rule_markers(rules, roles, scope):
+    """记录已经存在的同形手工规则，撤销后仍把新增/修改的部分旧块视为歧义。"""
+    return Counter(guard.fingerprint(rule) for rule in rules
+                   if any(_role(rule, role, scope) for role in roles[1:]))
+
+
+def reactivated_receipt(config, previous):
+    """新旧布局的撤销后回读；只恢复内存归属视图，原回执保留给提交前 CAS。
+
+    只有完整块和依赖同时存在才能重新确认归属；部分恢复不能当作已停用。
+    """
+    if not previous or previous.get("status") != "removed":
+        return previous
+    former = previous.get("former_managed")
+    roles, scope = _block_roles(former)
+    expected = former["rules"]
+    count = len(expected)
+    rules = guard._array(guard._section(config, "route"), "rules")
+    starts = [index for index in range(len(rules) - count + 1)
+              if all(_role(rule, role, scope) for rule, role in zip(rules[index:index + count], roles))]
+    if len(starts) > 1:
+        raise RuntimeError("取消后发现多个恢复的旧完整块，归属歧义，未修改规则。")
+    if starts:
+        if rules[starts[0]:starts[0] + count] != expected:
+            raise RuntimeError("取消后的历史规则已恢复但有编辑，无法证明完整归属。")
+        active = copy.deepcopy(previous)
+        active.update(status="active", managed=copy.deepcopy(former))
+        live_block(config, active)
+        return active
+    remaining = former.get("remaining_markers", [])
+    if not isinstance(remaining, list) or any(
+            not isinstance(value, str) or not guard.re.fullmatch(r"[0-9a-f]{64}", value) for value in remaining):
+        raise RuntimeError("YouTube 回执缺少可核验的撤销后规则边界。")
+    if _rule_markers(rules, roles, scope) - Counter(remaining):
+        raise RuntimeError("取消后发现部分恢复或编辑的历史规则，无法证明完整归属；未重复安装或误报已取消。")
+    retained = previous.get("managed")
+    if (not isinstance(retained, dict) or retained.get("rules") != [] or retained.get("dns_servers") != [] or
+            any(item not in former["rule_sets"] for item in
+                _live_definitions(guard._section(config, "route"), retained.get("rule_sets")))):
+        raise RuntimeError("已取消的 YouTube 回执无法证明保留定义的归属。")
+    return previous
 
 
 def live_block(config, previous):
-    """唯一完整旧块可移位；编辑模式只检查历史位置与未改变的前缀。"""
+    """唯一完整新/旧块可移位；编辑模式只检查历史位置与未改变的前缀。"""
     if (not isinstance(previous, dict) or previous.get("owner") != guard.OWNER or
             previous.get("schema") != guard.SCHEMA or previous.get("feature") != "youtube"):
         raise RuntimeError("YouTube 回执归属或版本异常。")
     managed = previous.get("managed")
-    if (not isinstance(managed, dict) or managed.get("rule_sets") != [] or managed.get("dns_servers") != [] or
-            not isinstance(managed.get("rules"), list) or len(managed["rules"]) != 4):
-        raise RuntimeError("YouTube 回执缺少完整四规则块，未猜测删除对象。")
+    roles, scope = _block_roles(managed)
     expected = managed["rules"]
-    scope = guard._inbound_scope(expected[0])
-    roles = ("sniff", "music", "shared", "youtube")
-    if scope is None or not all(_role(rule, role, scope) for rule, role in zip(expected, roles)):
-        raise RuntimeError("YouTube 回执的域名范围或入站身份异常。")
-    rules = guard._array(guard._section(config, "route"), "rules")
-    starts = [index for index in range(max(0, len(rules) - len(expected) + 1))
-              if rules[index:index + len(expected)] == expected]
+    count = len(expected)
+    route = guard._section(config, "route")
+    rules = guard._array(route, "rules")
+    starts = [index for index in range(len(rules) - count + 1)
+              if all(_role(rule, role, scope) for rule, role in zip(rules[index:index + count], roles))]
     if len(starts) > 1:
         raise RuntimeError("存在多个完整 YouTube 旧块，归属歧义，未删除任何规则。")
-    if starts:
-        start = starts[0]
-    else:
-        start = managed.get("rule_start")
-        if (isinstance(start, bool) or not isinstance(start, int) or start < 0 or start + 4 > len(rules) or
-                guard.fingerprint(rules[:start]) != managed.get("prefix_hash") or
-                not all(_role(rule, role, scope) for rule, role in zip(rules[start:start + 4], roles))):
-            raise RuntimeError("YouTube 旧块已混插、移位并编辑或改变身份，无法证明归属；保留现状并停止。")
-    return {"rules": copy.deepcopy(rules[start:start + 4]), "start": start}
+    if not starts:
+        raise RuntimeError("YouTube 规则已被插入其他规则或改变身份，无法证明完整归属。")
+    start = starts[0]
+    if rules[start:start + count] != expected and (
+            start != managed.get("rule_start") or guard.fingerprint(rules[:start]) != managed.get("prefix_hash")):
+        raise RuntimeError("YouTube 规则同时移位并编辑，无法证明归属；保留现状并停止。")
+    return {"rules": rules[start:start + count], "start": start, "legacy": managed.get("layout") != LAYOUT,
+            "rule_sets": _live_definitions(route, managed["rule_sets"])}
 
 
 def insertion_index(config, inbound_tags, *, cn_previous=None):
@@ -156,91 +262,186 @@ def insertion_index(config, inbound_tags, *, cn_previous=None):
     return len(rules)
 
 
+def _replace_definitions(config, owned, desired):
+    """只操作已证明归属的定义；被管理员引用的定义及其下载选项保持原样。"""
+    existing, requested = _definitions_index(owned), _definitions_index(desired)
+    if not existing and not requested:
+        return []
+    route = guard._section(config, "route")
+    rows = guard._array(route, "rule_set")
+    others = {**config, "route": {key: value for key, value in route.items() if key != "rule_set"}}
+    actual = []
+    for tag in RULE_URLS:
+        matches = [index for index, row in enumerate(rows) if tag in guard._tags(row)]
+        old, target = existing.get(tag), requested.get(tag)
+        if old is None:
+            if target is None:
+                continue
+            if matches or guard._contains_reference(others, tag):
+                raise RuntimeError("YouTube 规则集 " + tag + " 已被其他配置占用，未接管。")
+            rows.append(target)
+        else:
+            if len(matches) != 1 or rows[matches[0]] != old:
+                raise RuntimeError("YouTube 规则集 " + tag + " 归属不明确，未改动。")
+            # 读整个 base（包括 DNS、嵌套规则和其他规则集），避免撤销后悬空。
+            foreign_definitions = [row for index, row in enumerate(rows) if index != matches[0]]
+            if guard._contains_reference(others, tag) or guard._contains_reference(foreign_definitions, tag):
+                target = old
+            if target is None:
+                rows.pop(matches[0])
+            else:
+                rows[matches[0]] = target
+        if target is not None:
+            actual.append(target)
+    if rows:
+        route["rule_set"] = rows
+    else:
+        route.pop("rule_set", None)
+    config["route"] = route
+    return copy.deepcopy(actual)
+
+
+def actual_outbounds(rules):
+    """按角色读取新旧布局，不依赖历史共享规则的出站。"""
+    return rules[1]["outbound"], rules[-1]["outbound"]
+
+
+def available_outbounds(inventory):
+    enabled = [row for row in inventory["outbounds"] if row.get("enable", True)]
+    direct = [row for row in enabled if row["type"] == "direct" and not row.get("detour")]
+    return direct, [row for row in enabled if row in direct or row["type"] in PROXY_OUTBOUND_TYPES]
+
+
+def validate_download_detours(definitions, inventory):
+    direct, _ = available_outbounds(inventory)
+    if any(item["http_client"]["detour"] not in {row["tag"] for row in direct} for item in definitions):
+        raise RuntimeError("规则集下载使用的 Direct 已删除、停用或设置 detour；请检查出站后重选整组配置。")
+
+
+def _managed_plan(config, rules, definitions, start, core_version):
+    guard.canonical(config)
+    direct, youtube = actual_outbounds(rules)
+    return {"config": config, "managed": {"layout": LAYOUT, "rules": copy.deepcopy(rules),
+            "rule_sets": definitions, "dns_servers": [], "rule_start": start,
+            "prefix_hash": guard.fingerprint(config["route"]["rules"][:start])},
+            "parameters": {"inbound_tags": list(dict.fromkeys(_names(rules[0]["inbound"]))),
+                           "direct_outbound": direct, "youtube_outbound": youtube,
+                           "core_version": str(core_version).lstrip("v")}}
+
+
 def build_plan(config, inbound_tags, direct_outbound, youtube_outbound, core_version,
-               *, previous=None, cn_previous=None):
-    """纯函数；Music 与共享域名 Direct，普通 YouTube 域名走显式选中出站。"""
+               *, previous=None, cn_previous=None, sniff=None, definitions=None, keep_position=False):
+    """在实时配置上建立两条业务路由；入站探测仍是单独的辅助动作。"""
     guard.parse_version(core_version)
     tags = list(dict.fromkeys(guard.valid_tag(tag) for tag in inbound_tags))
     direct, youtube = guard.valid_tag(direct_outbound), guard.valid_tag(youtube_outbound)
-    if not tags or direct == youtube:
-        raise ValueError("必须选择代理入站以及两个不同的现有 Direct/澳门出站。")
+    if not tags:
+        raise ValueError("必须选择已启用代理入站、Music 的现有 Direct 和 YouTube 的现有出站。")
     result = copy.deepcopy(config)
-    previous = guard.reactivated_receipt(result, previous)
+    previous = reactivated_receipt(result, previous)
     route = guard._section(result, "route")
     old_rules = guard._array(route, "rules")
+    current, owned = None, []
     if previous and previous.get("status") == "active":
         current = live_block(result, previous)
-        del old_rules[current["start"]:current["start"] + 4]
-        route["rules"] = old_rules
-        result["route"] = route
-    start = insertion_index(result, tags, cn_previous=cn_previous)
-    rules = [{"inbound": tags, "action": "sniff", "sniffer": ["http", "tls", "quic"]},
-             {"inbound": tags, "domain": list(MUSIC_DOMAINS), "action": "route", "outbound": direct},
-             {"inbound": tags, "domain": list(SHARED_DOMAINS), "domain_suffix": list(SHARED_SUFFIXES),
-              "action": "route", "outbound": direct},
-             {"inbound": tags, "domain_suffix": list(YOUTUBE_SUFFIXES), "action": "route", "outbound": youtube}]
-    route["rules"] = old_rules[:start] + rules + old_rules[start:]
+        del old_rules[current["start"]:current["start"] + len(current["rules"])]
+        owned = current["rule_sets"]
+    elif previous and previous.get("status") == "removed":
+        owned = copy.deepcopy(previous["managed"]["rule_sets"])
+    route["rules"] = old_rules
     result["route"] = route
-    guard.canonical(result)
-    return {"config": result, "managed": {"rules": rules, "rule_sets": [], "dns_servers": [],
-            "rule_start": start, "prefix_hash": guard.fingerprint(old_rules[:start])},
-            "parameters": {"inbound_tags": tags, "direct_outbound": direct, "youtube_outbound": youtube,
-                           "shared_policy": "direct", "core_version": str(core_version).lstrip("v")}}
+    start = insertion_index(result, tags, cn_previous=cn_previous)
+    if keep_position and current:
+        old_start = current["start"]
+        if old_start >= start and not any(
+                _scope_matches(rule, tags) and _is_route(rule) and _media_overlap(rule)
+                for rule in old_rules[start:old_start]):
+            start = old_start
+        elif not current["legacy"]:
+            raise RuntimeError("当前 YouTube 规则位置与前置保护或手工路由冲突；请重配整组确认新位置。")
+    if definitions is None:
+        definitions = [_definition(tag, direct) for tag in RULE_URLS]
+    if set(_definitions_index(definitions)) != set(RULE_URLS):
+        raise RuntimeError("YouTube 新配置必须包含上游的两个规则集。")
+    # 在插入自己的引用之前判定哪些规则集还被其他配置借用。
+    applied_definitions = _replace_definitions(result, owned, definitions)
+    helper = {"action": "sniff", "sniffer": ["http", "tls", "quic"]} if sniff is None else copy.deepcopy(sniff)
+    helper["inbound"] = tags
+    if not _role(helper, "sniff", tuple(sorted(tags))):
+        raise RuntimeError("YouTube 入站探测动作不兼容。")
+    # 两个规则固定按 Music → YouTube。上游 YouTube 也包含 music.youtube.com，
+    # 不论先进入哪个菜单，都不能让它抢先命中；不添加独立媒体规则。
+    rules = [helper,
+             {"inbound": tags, "rule_set": [MUSIC_TAG], "action": "route", "outbound": direct},
+             {"inbound": tags, "rule_set": [YOUTUBE_TAG], "action": "route", "outbound": youtube}]
+    result["route"]["rules"] = old_rules[:start] + rules + old_rules[start:]
+    return _managed_plan(result, rules, applied_definitions, start, core_version)
 
 
-def build_app_update_plan(config, previous, app, outbound, core_version):
-    """只修改本轮选择的应用出站，不重新插入另一应用的规则。
-
-    四规则块仍由原私有回执证明归属。使用实时块里的入站范围、位置、
-    sniff 参数和另一应用出站，而不是用回执的旧参数生成一整组新规则。
-    Music 的共享 API/图片/媒体仍与 Music 本身一起修改；YouTube 选择只
-    改最后的普通 YouTube 域名规则，不能把共享媒体从 Music 抢过去。
-    """
+def build_app_update_plan(config, previous, app, outbound, core_version, *, cn_previous=None):
+    """保留另一应用的实时出站与入站范围；仅旧布局需要迁移规则本身。"""
     guard.parse_version(core_version)
     if app not in ("youtube", "music"):
         raise ValueError("应用只接受 youtube 或 music。")
     target = guard.valid_tag(outbound)
-    previous = guard.reactivated_receipt(config, previous)
+    previous = reactivated_receipt(config, previous)
     if not previous or previous.get("status") != "active":
-        raise RuntimeError("单应用局部更新需要当前已启用的四规则块。")
+        raise RuntimeError("单应用局部更新需要已有且可证明归属的规则块。")
     current = live_block(config, previous)
-    result = copy.deepcopy(config)
-    route = guard._section(result, "route")
-    all_rules = guard._array(route, "rules")
     rules = current["rules"]
-    for index in ((1, 2) if app == "music" else (3,)):
-        rules[index]["outbound"] = target
-    all_rules[current["start"]:current["start"] + 4] = copy.deepcopy(rules)
-    route["rules"] = all_rules
-    result["route"] = route
-    guard.canonical(result)
-    managed = copy.deepcopy(previous["managed"])
-    managed.update(rules=rules, rule_start=current["start"],
-                   prefix_hash=guard.fingerprint(all_rules[:current["start"]]))
-    parameters = copy.deepcopy(previous.get("parameters", {}))
-    parameters.update(inbound_tags=list(dict.fromkeys(_names(rules[0]["inbound"]))),
-                      direct_outbound=rules[1]["outbound"], youtube_outbound=rules[3]["outbound"],
-                      shared_policy="direct", core_version=str(core_version).lstrip("v"))
-    return {"config": result, "managed": managed, "parameters": parameters}
+    direct, youtube = actual_outbounds(rules)
+    if current["legacy"]:
+        return build_plan(config, _names(rules[0]["inbound"]), target if app == "music" else direct,
+                          target if app == "youtube" else youtube, core_version, previous=previous,
+                          cn_previous=cn_previous, sniff=rules[0], keep_position=True)
+    result = copy.deepcopy(config)
+    all_rules = result["route"]["rules"]
+    start = current["start"]
+    del all_rules[start:start + len(rules)]
+    tags = _names(rules[0]["inbound"])
+    safe_start = insertion_index(result, tags, cn_previous=cn_previous)
+    if start < safe_start or any(_scope_matches(rule, tags) and _is_route(rule) and _media_overlap(rule)
+                                 for rule in all_rules[safe_start:start]):
+        raise RuntimeError("当前 YouTube 规则位置与前置保护或手工路由冲突；请重配整组确认新位置。")
+    rules[1 if app == "music" else -1]["outbound"] = target
+    all_rules[start:start] = copy.deepcopy(rules)
+    return _managed_plan(result, rules, current["rule_sets"], start, core_version)
 
 
 def build_removal_plan(config, previous, core_version):
     guard.parse_version(core_version)
     current = live_block(config, previous)
+    roles, scope = _block_roles(previous["managed"])
     result = copy.deepcopy(config)
     route = guard._section(result, "route")
     rules = guard._array(route, "rules")
-    del rules[current["start"]:current["start"] + 4]
+    del rules[current["start"]:current["start"] + len(current["rules"])]
     route["rules"] = rules
     result["route"] = route
-    return {"config": result, "managed": {"rules": [], "rule_sets": [], "dns_servers": []},
+    retained = _replace_definitions(result, current["rule_sets"], [])
+    former = {"rules": current["rules"], "rule_sets": current["rule_sets"], "dns_servers": []}
+    markers = _rule_markers(rules, roles, scope)
+    if markers:
+        former["remaining_markers"] = sorted(markers.elements())
+    if "layout" in previous["managed"]:
+        former["layout"] = previous["managed"]["layout"]
+    return {"config": result, "managed": {"rules": [], "rule_sets": retained, "dns_servers": []},
             "parameters": dict(previous["parameters"], core_version=str(core_version).lstrip("v")),
-            "former_managed": {"rules": current["rules"], "rule_sets": [], "dns_servers": []},
+            "former_managed": former,
             "operation": "remove", "final_status": "removed"}
 
 
+def syntax_fragment(managed):
+    """验证规则集引用和 HTTP client 的 detour，不复制任何代理凭据。"""
+    rules, sets = managed["rules"], managed["rule_sets"]
+    tags = list(dict.fromkeys([rule["outbound"] for rule in rules if "outbound" in rule] +
+                              [item["http_client"]["detour"] for item in sets]))
+    return {"log": {"level": "error"}, "outbounds": [{"type": "direct", "tag": tag} for tag in tags],
+            "route": {"rules": copy.deepcopy(rules), "rule_set": copy.deepcopy(sets)}}
+
+
 class YouTubeRouter(guard.RouteGuard):
-    """与中国屏蔽共享锁/提交观察，用独立回执证明这四条规则的归属。"""
+    """与中国屏蔽共享锁及提交观察，使用独立回执证明媒体规则归属。"""
     feature = "youtube"
 
     def __init__(self, deployment, host, **kwargs):
@@ -279,7 +480,7 @@ class YouTubeRouter(guard.RouteGuard):
                 requested = list(dict.fromkeys(guard.valid_tag(value.strip())
                     for value in given.split(",") if value.strip()))
                 if set(requested) != set(tags):
-                    raise ValueError("单应用更新保留另一应用的现有入站范围；不能同时更改共享四规则的入站。")
+                    raise ValueError("单应用更新保留两条规则的现有入站范围；要更换入站请重配整组。")
         elif given is not None:
             tags = [guard.valid_tag(value.strip()) for value in given.split(",") if value.strip()]
         else:
@@ -297,67 +498,78 @@ class YouTubeRouter(guard.RouteGuard):
         if not tags or not set(tags) <= {row["tag"] for row in selectable}:
             raise ValueError("所选入站不在当前已启用代理列表。")
         # direct 的非空 detour 表示仍经另一出站；不能以 type 或名称冒充
-        # VPS 本机直连。澳门出口的位置无法由标签证明，必须显式选择。
-        direct_rows = [row for row in inventory["outbounds"] if row["type"] == "direct" and
-                       not row.get("detour") and row.get("enable", True)]
-        proxy_rows = [row for row in inventory["outbounds"] if row["type"] in PROXY_OUTBOUND_TYPES and
-                      row.get("enable", True)]
-        if not partial and (not direct_rows or not proxy_rows):
-            raise RuntimeError("请先在 S-UI 出站管理创建无 detour 的 direct 与澳门代理出站。")
+        # VPS 本机直连。YouTube 可选真实 Direct 或代理，代理的澳门出口
+        # 位置无法由标签证明；最终保存仍需展示实际选择并经过 y/n 确认。
+        direct_rows, youtube_rows = available_outbounds(inventory)
+        if not partial and not direct_rows:
+            raise RuntimeError("请先在 S-UI 出站管理创建已启用且无 detour 的 Direct（本台 VPS 直连）出站。")
         parameters = previous.get("parameters", {}) if previous else {}
 
         def choose(rows, argument, key, title):
             self.say(title + "：")
-            for row in rows:
-                self.say("  " + guard.clean_label(row["tag"]) + " / " + guard.clean_label(row["type"]))
+            for index, row in enumerate(rows, 1):
+                self.say(f"  {index}: {guard.clean_label(row['tag'])} / {guard.clean_label(row['type'])}")
             supplied = getattr(args, argument, None)
             preferred = parameters.get(key)
-            default = preferred if preferred in {row["tag"] for row in rows} else ""
-            # 单选始终只选一个 tag；空值只可复用实时核验仍存在的旧值。
-            value = supplied if supplied is not None else self.host.ask("选择一个现有出站 tag", default)
-            if value not in {row["tag"] for row in rows}:
-                raise ValueError("必须明确选择本轮列出的一个现有出站 tag。")
-            return value
+            tags = {row["tag"] for row in rows}
+            # 单选只有一个实时候选时可直接作为回车默认；多个候选只复用本轮
+            # 核验仍存在的当前出站，不根据“澳门”等标签猜测哪条出口更合适。
+            default = preferred if preferred in tags else rows[0]["tag"] if len(rows) == 1 else ""
+            if supplied is not None:
+                # 命令参数始终表示稳定 tag，不把纯数字 tag 当成当前列表序号。
+                # 列表序号只用于交互，避免库存顺序变动改变非交互调用的含义。
+                if supplied not in tags:
+                    raise ValueError("必须明确选择本轮列出的一个现有出站 tag。")
+                return supplied
+            default_index = next((str(index) for index, row in enumerate(rows, 1)
+                                  if row["tag"] == default), "")
+            hint = ("回车采用 " + guard.clean_label(default)) if default else "多个候选须明确选择"
+            entered = self.host.ask("选择出站序号或 tag（单选；" + hint + "）", default_index)
+            entered = (entered or default_index).strip()
+            # 使用序号作为交互默认，纯数字输入也始终按序号解释。即使某个
+            # 实际 tag 本身是数字，仍能按其展示序号选择，不与默认 tag 混淆。
+            if guard.re.fullmatch(r"\d+", entered):
+                index = int(entered)
+                if not 1 <= index <= len(rows):
+                    raise ValueError("出站序号超出本轮可选列表。")
+                return rows[index - 1]["tag"]
+            if entered not in tags:
+                raise ValueError("必须明确选择本轮列出的一个现有出站序号或 tag。")
+            return entered
 
         if partial:
-            direct = current["rules"][1]["outbound"]
-            youtube = current["rules"][3]["outbound"]
+            direct, youtube = actual_outbounds(current["rules"])
             if app == "youtube":
-                live_direct = {row["tag"] for row in direct_rows}
-                if any(current["rules"][index]["outbound"] not in live_direct for index in (1, 2)):
+                if direct not in {row["tag"] for row in direct_rows}:
                     raise RuntimeError("另一应用 Music 的实时出站已失效或不是无 detour 的 Direct；请先修复 Music，本轮未自动更改它。")
-                self.say("保留 Music 与共享媒体的实时出站：" +
-                         guard.clean_label(current["rules"][1]["outbound"]) + " / " +
-                         guard.clean_label(current["rules"][2]["outbound"]))
-                if not proxy_rows:
-                    raise RuntimeError("没有可选的已启用代理出站，请先在 S-UI 创建 YouTube 使用的澳门出站。")
-                youtube = choose(proxy_rows, "sui_youtube_outbound", "youtube_outbound",
-                                 "YouTube 使用的澳门代理出站（请确认实际出口）")
+                self.say("保留 Music 的实时出站（本台 VPS 直连）：" + guard.clean_label(direct))
+                youtube = choose(youtube_rows, "sui_youtube_outbound", "youtube_outbound",
+                                 "选择 YouTube 出站（Direct 为本台 VPS 直连；代理需自行确认澳门出口）")
             else:
-                if youtube not in {row["tag"] for row in proxy_rows}:
+                if youtube not in {row["tag"] for row in youtube_rows}:
                     raise RuntimeError("另一应用 YouTube 的实时出站已失效；请先修复 YouTube，本轮未自动更改它。")
                 self.say("保留 YouTube 的实时出站：" + guard.clean_label(youtube))
                 if not direct_rows:
                     raise RuntimeError("没有可选的无 detour Direct，请先在 S-UI 创建 Music 使用的本机直连出站。")
-                direct = choose(direct_rows, "sui_music_outbound", "direct_outbound", "Music 使用的 VPS Direct 出站")
+                direct = choose(direct_rows, "sui_music_outbound", "direct_outbound", "选择 Music 的本台 VPS Direct 直连出站（无 detour）")
         else:
             if app == "youtube" and getattr(args, "sui_music_outbound", None) is None and len(direct_rows) == 1:
                 direct = direct_rows[0]["tag"]
-                self.say("首次配置保留 Music/共享媒体使用本轮唯一无 detour 的 Direct：" + guard.clean_label(direct))
+                self.say("首次配置：Music 使用本轮唯一的 Direct：" + guard.clean_label(direct) + "（本台 VPS 直连）")
             else:
-                direct = choose(direct_rows, "sui_music_outbound", "direct_outbound", "Music 使用的 VPS Direct 出站")
+                direct = choose(direct_rows, "sui_music_outbound", "direct_outbound", "选择 Music 的本台 VPS Direct 直连出站（无 detour）")
             if app == "music":
-                self.say("为建立共享媒体分流四规则，YouTube 首次默认需要选择一个实际现有出站；不会猜测澳门出口。")
-                # 只有实际 final 已是有效代理出站时才能预填；仍列出并请求
+                self.say("首次建立两条规则，还需确认 YouTube 的出站；可选本机 Direct 或现有代理。")
+                # 只有实际 final 已是有效 Direct/代理出站时才能预填；仍列出并请求
                 # 单选，最终 y 确认会展示两个应用的完整首次配置。
                 final = guard._section(config or {}, "route").get("final")
-                if final in {row["tag"] for row in proxy_rows}:
+                if final in {row["tag"] for row in youtube_rows}:
                     parameters = dict(parameters, youtube_outbound=final)
-                youtube = choose(proxy_rows, "sui_youtube_outbound", "youtube_outbound",
-                                 "YouTube 首次默认代理出站（请确认实际出口）")
+                youtube = choose(youtube_rows, "sui_youtube_outbound", "youtube_outbound",
+                                 "选择 YouTube 首次默认出站（Direct 为本台 VPS 直连；代理需自行确认澳门出口）")
             else:
-                youtube = choose(proxy_rows, "sui_youtube_outbound", "youtube_outbound",
-                                 "YouTube 使用的澳门代理出站（请确认实际出口）")
+                youtube = choose(youtube_rows, "sui_youtube_outbound", "youtube_outbound",
+                                 "选择 YouTube 出站（Direct 为本台 VPS 直连；代理需自行确认澳门出口）")
         return list(dict.fromkeys(tags)), direct, youtube
 
     def complete(self, receipt, observation):
@@ -368,8 +580,7 @@ class YouTubeRouter(guard.RouteGuard):
         if receipt["status"] == "removed":
             self.say("已取消本脚本的 YouTube/Music 配置，保留中国屏蔽及其他原路由；核心重建已确认。")
         else:
-            self.say("YouTube/Music 路由已读回一致并确认核心重建。Music 和共享媒体优先 VPS Direct。")
-            self.say("部分 YouTube 视频也会 Direct；域名规则不能准确区分同设备的两个 App。")
+            self.say("YouTube/Music 路由已读回一致并确认核心重建。匹配顺序：Music → YouTube。")
         return receipt
 
     def setup(self, settings, args, *, remove=False):
@@ -390,7 +601,7 @@ class YouTubeRouter(guard.RouteGuard):
             snapshot, inventory, initial = guard.load_snapshot(api), guard.load_inventory(api), guard.core_status(api)
             if not initial["running"] or initial["maintenance"]:
                 raise RuntimeError("核心未运行或处于维护模式，尚未修改 YouTube 配置。")
-            ownership_previous = guard.reactivated_receipt(snapshot.config, previous)
+            ownership_previous = reactivated_receipt(snapshot.config, previous)
             if remove:
                 if not previous:
                     self.say("没有本脚本创建的 YouTube 回执，未删除管理员规则。")
@@ -406,16 +617,19 @@ class YouTubeRouter(guard.RouteGuard):
                 if ownership_previous and ownership_previous["status"] == "active":
                     current = live_block(snapshot.config, ownership_previous)
                     preferences = copy.deepcopy(ownership_previous)
-                    preferences["parameters"].update(direct_outbound=current["rules"][1]["outbound"],
-                                                      youtube_outbound=current["rules"][3]["outbound"])
+                    live_music, live_youtube = actual_outbounds(current["rules"])
+                    preferences["parameters"].update(direct_outbound=live_music, youtube_outbound=live_youtube)
                 tags, direct, youtube = self.selection(args, inventory, preferences, app=app,
                                                        config=snapshot.config, current=current)
+                china = self.china_receipt(service)
                 if app is not None and current is not None:
                     plan = build_app_update_plan(snapshot.config, ownership_previous, app,
-                        direct if app == "music" else youtube, initial["core_version"])
+                        direct if app == "music" else youtube, initial["core_version"], cn_previous=china)
                 else:
                     plan = build_plan(snapshot.config, tags, direct, youtube, initial["core_version"],
-                                      previous=ownership_previous, cn_previous=self.china_receipt(service))
+                                      previous=ownership_previous, cn_previous=china,
+                                      sniff=current["rules"][0] if current else None)
+                validate_download_detours(plan["managed"]["rule_sets"], inventory)
                 if previous and previous["status"] == "removed" and ownership_previous["status"] == "active":
                     plan["final_status"] = "active"
             if plan["config"] == snapshot.config:
@@ -427,25 +641,20 @@ class YouTubeRouter(guard.RouteGuard):
             guard.private_json(folder / "managed-block.json", plan["managed"])
             self.binder.official_backup(service, folder)
             if remove:
-                self.say("即将只移除当前可证明归属的四条 YouTube/Music 规则，保留全部其他配置。")
+                self.say("即将移除可证明归属的 YouTube/Music 规则与未被其他配置引用的定义。")
             else:
-                fragment = {"log": {"level": "error"},
-                            "outbounds": [{"type": "direct", "tag": tag} for tag in dict.fromkeys(
-                                rule["outbound"] for rule in plan["managed"]["rules"] if "outbound" in rule)],
-                            "route": {"rules": plan["managed"]["rules"]}}
                 checked = folder / "youtube-syntax-fragment.json"
-                guard.private_json(checked, fragment)
+                guard.private_json(checked, syntax_fragment(plan["managed"]))
                 with self.matching_checker(args, initial["core_version"]) as binary:
                     self.run([binary, "check", "-c", checked], quiet=True, timeout=30)
+                if current and current["legacy"]:
+                    self.say("本次会把原内联规则迁为 senshinya 的两条规则，并保留 sniff 辅助。")
                 if app is not None and current is not None:
-                    self.say("本次仅修改" + (" YouTube" if app == "youtube" else " YouTube Music 与共享媒体") +
-                             " 出站；另一应用的实时规则、入站范围和位置保持。")
-                self.say("Music 页面：" + guard.clean_label(plan["managed"]["rules"][1]["outbound"]))
-                self.say("共享 API/图片/googlevideo.com 媒体：" + guard.clean_label(plan["managed"]["rules"][2]["outbound"]))
-                self.say("其余 youtube.com / youtu.be / youtube-nocookie.com：" + guard.clean_label(youtube))
-                self.say("共享域名优先 Music 直连；部分 YouTube 视频也会直连，不能保证按 App 完全区分。")
-                self.say("Direct 指本台 VPS 出口，已有前置拒绝/DNS/中国屏蔽规则继续生效。")
-                self.say("四规则片段已通过同版本 checker；真实媒体访问需要客户端验证。")
+                    self.say("保留另一应用的实时出站与现有入站范围。")
+                self.say("1. YouTube Music：" + guard.clean_label(direct))
+                self.say("2. YouTube：" + guard.clean_label(youtube))
+                self.say("按上游规则集的域名/IP 匹配；Direct 指本台 VPS 出口。前置拒绝、DNS 和中国屏蔽仍优先。")
+                self.say("两条路由与规则集定义已通过同版本 checker；真实媒体访问需要客户端验证。")
             self.say("完整候选与原生数据库备份：" + str(folder))
             if snapshot.stamp is None:
                 self.say("面板无 configStamp：会保存前复核，但无法消除外部管理员同时写入的窗口。")

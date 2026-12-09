@@ -38,7 +38,7 @@ payload = sui_restore.capture_payload(
 | 功能 | 可恢复的有限 state |
 | --- | --- |
 | 中国屏蔽 | `enabled`；启用时加上严格验证的五条自有规则及固定 share 目录内的两份 `seed_paths` |
-| YouTube | `enabled`；启用时加上固定域名范围的四条自有规则 |
+| YouTube | `enabled`；启用时加上 sniff、两条固定路由和两个远程规则集定义；旧内联快照仍可读取 |
 | 面板 | 当前 `listen` 和关闭时保留的 `previous_listen` |
 | 月度 | `configured`、`timer_enabled`；已配置时另含六项 `parameters` |
 
@@ -66,11 +66,11 @@ payload = sui_restore.capture_payload(
 
 所有权来自当前私有回执和实时完整规则块，不能只因为 tag 或域名相同就接管管理员规则。没有回执的当前匹配规则视为外来规则；恢复“停用”不会删除它们。
 
-五条中国规则和四条 YouTube 规则复用现有所有权解析、插入位置与局部移除纯函数。实时修改过的出站、sniffer、timeout 等有限选项进入 `before`，确认页展示字段差异。无法证明完整归属的穿插、同时移位与编辑、重复块或保留 tag 歧义会停止。
+中国路由和两条 YouTube 路由分别复用已有的所有权解析、插入位置与局部移除函数。实时修改过的出站、sniffer、timeout 等有限选项进入 `before`，确认页展示字段差异。无法证明完整归属的穿插、同时移位与编辑、重复块或保留 tag 歧义会停止。旧 YouTube 备份恢复为上游 Music → YouTube 两条路由，保留两个应用的出站和 sniff 选项。
 
 恢复候选仍保留当前 log、其他规则、其他出站、DNS router/final 和用户对象。取消时仍被外来配置引用的中国 rule-set 或自有 local DNS 保留。恢复启用时在局部移除结果上重建依赖，避免悬空 tag；源没有明确选择外来 DNS server 时，解析器绑定跟随当前 DNS 环境，不用旧生成的 local 选择覆盖新的管理员 DNS 策略。
 
-所有源入站须仍为启用的代理入站；源出站必须仍存在。YouTube 的 Music/共享规则须指向无 detour 的 Direct，普通 YouTube 规则须指向现有代理出站。共享 `googlevideo.com` 等域名不能可靠区分两个 App，此限制在候选中显示。
+所有源入站须仍为启用的代理入站；源出站必须仍存在。Music 与规则集下载需无 detour 的 Direct，YouTube 可用现有 Direct 或代理。远程定义只接受固定上游 URL 和有限字段；整个 base 仍引用的定义保持原样，包括 DNS 规则中的引用。域名和 IP 只识别目标，`googlevideo.com` 等名称按上游 YouTube 规则处理。
 
 启用恢复要求当前实际 sing-box 版本满足现有路由模块要求，并使用同版本 checker 验证新增片段。中国规则还会解码当前真实 SRS 内容；缺失、不安全或变化的种子不跳过检查继续保存。检查片段不冒充 S-UI 从数据库合成的完整核心配置。
 

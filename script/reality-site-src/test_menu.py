@@ -281,8 +281,9 @@ class MenuFlowTests(unittest.TestCase):
             with self.subTest(action=action):
                 args = m.menu_arguments(base, action)
                 self.assertIsNone(args.domain)
-                self.assertTrue(args.sui_new_token)
-                self.assertEqual(args.sui_route_checker, "/usr/bin/sing-box")
+                self.assertEqual(args.sui_new_token, action == "backup-restore")
+                self.assertEqual(args.sui_route_checker,
+                                 "/usr/bin/sing-box" if action == "backup-restore" else None)
                 self.assertIsNone(args.sui_inbound_tags)
                 self.assertIsNone(args.sui_music_outbound)
                 self.assertIsNone(args.sui_youtube_app)
@@ -294,7 +295,8 @@ class MenuFlowTests(unittest.TestCase):
                 else:
                     self.assertEqual(args.dns_servers, "1.1.1.1,8.8.8.8")
                     self.assertEqual(args.dns_interface, "ens3")
-                    self.assertEqual(args.dns_sui_tags, "system-resolver")
+                    self.assertFalse(args.dns_sui)
+                    self.assertIsNone(args.dns_sui_tags)
         for action in ("sui-route", "sui-youtube", "status", "network-tune"):
             with self.subTest(action=action):
                 args = m.menu_arguments(base, action)
@@ -317,6 +319,50 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(observed, [("dns-unlock", True), ("dns-normal", False), ("backup-restore", None)])
         self.assertEqual(self.loaded_settings, [])
         self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_dns_explicit_core_link_only_propagates_to_dns_or_selected_restore(self):
+        base = m.parser().parse_args(["--dns-sui", "--dns-sui-tags", "resolver",
+                                     "--sui-new-token", "--sui-route-checker", "/usr/bin/sing-box"])
+        for action in ("dns-unlock", "dns-normal"):
+            args = m.menu_arguments(base, action)
+            self.assertTrue(args.dns_sui)
+            self.assertEqual(args.dns_sui_tags, "resolver")
+            self.assertTrue(args.sui_new_token)
+            self.assertEqual(args.sui_route_checker, "/usr/bin/sing-box")
+        for action in ("site", "sui-route", "sui-youtube", "github-ipv6-enable", "network-tune"):
+            args = m.menu_arguments(base, action)
+            self.assertFalse(args.dns_sui)
+            self.assertIsNone(args.dns_sui_tags)
+
+    def test_system_dns_cli_rejects_core_options_before_any_token_or_deployment(self):
+        for option in (["--dns-sui-tags", "resolver"], ["--sui-new-token"],
+                       ["--sui-url", "https://panel.example.com:2095/path/"]):
+            args = m.parser().parse_args(["dns-normal", "--dns-servers", "8.8.8.8", *option])
+            with self.subTest(option=option), \
+                    patch.object(m.getpass, "getpass", side_effect=AssertionError("系统 DNS 不读令牌")) as hidden:
+                before = len(self.deployments)
+                with self.assertRaisesRegex(ValueError, "--dns-sui"):
+                    m.execute_action(args)
+                self.assertEqual(len(self.deployments), before)
+                hidden.assert_not_called()
+
+    def test_sui_menu_entries_ignore_bad_website_history_and_do_not_inherit_site_options(self):
+        m.write(self.paths.state, "{unrelated broken website state")
+        calls = []
+        binder = SimpleNamespace(panel=lambda settings, args, *, enabled:
+                                 calls.append((args.action, settings, args.domain)))
+        with patch.object(m, "install_sui_route_guard", side_effect=lambda deployment, settings, args:
+                          calls.append((args.action, settings, args.domain))), \
+                patch.object(m, "SuiBinder", return_value=binder):
+            result, _ = self.invoke(["4", "8", "9", "10", "1", "2", "3", "4", "0", "0"],
+                ["--domain", "not-a-domain", "--tls-port", "1443", "--reality-port", "1443"])
+        self.assertEqual(result, 0)
+        self.assertEqual([item[0] for item in calls], ["sui-route", "sui-panel-off", "sui-panel-on"])
+        self.assertTrue(all(settings == m.Settings() and domain is None for _, settings, domain in calls))
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.audit_scopes, [])
+        self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+        self.assertNotIn("本项操作失败", self.stderr.getvalue())
 
     def test_github_ipv6_menu_dispatches_only_its_arguments_without_website_or_sui(self):
         observed = []
@@ -801,12 +847,16 @@ class MenuFlowTests(unittest.TestCase):
         # 走真实主菜单、menu_arguments 与 execute_action，证明非 S-UI 动作
         # 能继续执行而不会继承强制令牌输入；系统/API 边界仍使用 fixture。
         observed = []
+        route_arguments = []
         self.settings_effect = lambda args, settings: observed.append((args.action, args.sui_new_token))
         with patch.object(m, "install_sui_route_guard",
-                          side_effect=lambda deployment, settings, args: self.events.append("sui-route")):
+                          side_effect=lambda deployment, settings, args:
+                          (route_arguments.append(args), self.events.append("sui-route"))):
             result, _ = self.invoke(["4", "1", "23", "16", "0"], ["--sui-new-token"])
         self.assertEqual(result, 0)
-        self.assertEqual(observed, [("sui-route", True), ("site", False), ("status", False)])
+        self.assertEqual(observed, [("site", False), ("status", False)])
+        self.assertEqual(len(route_arguments), 1)
+        self.assertTrue(route_arguments[0].sui_new_token)
         self.assertEqual(self.events, ["sui-route", ("port-audit", ""), "site", "status",
                                       ("kernel-upgrade", False, None, True)])
         self.assertNotIn("本项操作失败", self.stderr.getvalue())

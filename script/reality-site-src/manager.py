@@ -42,7 +42,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.9.4"
+VERSION = "1.9.5"
 # 维护源码保持可直接解析；生成器把独立助手完整注入各自的字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
@@ -1365,6 +1365,10 @@ class Deployment:
         return {"email": email(actual) if actual else ""}
 
     def settings(self, args, *, interactive=False, announce=True):
+        # S-UI 各项从正在运行的实例读取实际配置，不借用网站的历史域名或端口。
+        # 该对象只满足既有助手接口；保存 S-UI 结果时也必须保留站点原有设置。
+        if args.action.startswith("sui-"):
+            return Settings()
         if self.paths.state.is_symlink() or (self.paths.state.exists() and not self.paths.state.is_file()):
             raise RuntimeError("部署状态必须为普通文件，拒绝读取或覆盖其他路径。")
         stored = read_json(self.paths.state, {})
@@ -1431,22 +1435,40 @@ class Deployment:
     def persist(self, settings, stage):
         for path in (self.paths.manager, self.paths.wrapper):
             guarded(path)
-        old = read_json(self.paths.state, {})
-        stages = list(old.get("stages", []))
-        if stage not in stages:
-            stages.append(stage)
+        sui_stage = stage.startswith("s-ui")
+        try:
+            state = self.paths.state
+            unreadable_site = sui_stage and (state.is_symlink() or state.exists() and not state.is_file())
+            old = None if unreadable_site else read_json(state, {})
+        except (OSError, ValueError):
+            if not sui_stage:
+                raise
+            old = None
+        # 站点缓存损坏时，S-UI 已核验的变更仍可完成。保留原始缓存，
+        # 仅升级自有入口，不用空站点默认值覆盖损坏数据。
+        stages = old.get("stages", []) if isinstance(old, dict) else None
+        if not isinstance(stages, list) or not all(isinstance(item, str) for item in stages):
+            if not sui_stage:
+                raise ValueError("部署状态的阶段列表不兼容。")
+            old = None
         text = Path(__file__).read_text("utf-8")
         if MARKER not in text:
             text = MARKER + "\n" + text
         wrapper = "#!/bin/sh\n" + MARKER + "\nexec python3 " + shlex.quote(str(self.paths.manager)) + ' "$@"\n'
-        state = dict(old, owner="reality-site-setup", version=VERSION, settings=asdict(settings), stages=stages)
+        # S-UI 的默认 Settings 不代表网站当前配置。只升级管理入口与本项阶段，
+        # 原样保留站点字段（包括未知扩展），避免把已有 SNI 映射或端口重置为默认。
         files = {self.paths.manager: (text, 0o755), self.paths.wrapper: (wrapper, 0o755)}
         changes = {path: (content, mode) for path, (content, mode) in files.items()
                    if not path.is_file() or path.read_text("utf-8") != content or
                    stat.S_IMODE(path.stat().st_mode) != mode}
-        if state != old:
-            state["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            changes[self.paths.state] = (json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
+        if old is not None:
+            state = dict(old, owner="reality-site-setup", version=VERSION,
+                         stages=stages if stage in stages else stages + [stage])
+            if not sui_stage:
+                state["settings"] = asdict(settings)
+            if state != old:
+                state["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                changes[self.paths.state] = (json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
         if not changes:
             return False
         # 当前实例辅助文件需要实际升级时才备份；时间戳不用于制造无变化写入。
@@ -1454,8 +1476,9 @@ class Deployment:
         begin_host_operation(self.paths)
         snapshot = Snapshot(self.paths, "manager-state")
         try:
-            self.paths.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self.paths.state.parent.chmod(0o700)
+            if self.paths.state in changes:
+                self.paths.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self.paths.state.parent.chmod(0o700)
             for path, (content, mode) in changes.items():
                 snapshot.replace(path, content, mode)
         except Exception:
@@ -2234,6 +2257,20 @@ class SuiBinder:
                 continue
         if optional and not services:
             return None
+        if len(services) > 1 and sys.stdin.isatty():
+            say("当前已运行的兼容 S-UI 实例：")
+            for index, service in enumerate(services, 1):
+                say(f"  {index}: {service.unit}")
+            # 仅在真正读到多个实例时补充交互；后台任务不猜测第一项。
+            chosen = ask("选择一个 S-UI 实例序号或服务名（0 取消）").strip()
+            if chosen == "0":
+                raise OperationInterrupted()
+            if chosen.isdigit() and 1 <= int(chosen) <= len(services):
+                return services[int(chosen) - 1]
+            matches = [service for service in services if service.unit == chosen]
+            if len(matches) == 1:
+                return matches[0]
+            raise ValueError("请明确选择本轮列出的一个 S-UI 实例序号或服务名。")
         if len(services) != 1:
             raise RuntimeError("未找到唯一的兼容 S-UI 服务；请用 --sui-service 指定已运行的服务名。")
         return services[0]
@@ -4310,12 +4347,13 @@ def parser():
     result.add_argument("--sui-probe-domains", help="额外允许的精确检测域名，多个用逗号分隔；不接受整个域名后缀")
     result.add_argument("--sui-route-checker", help="可选已安装的同版本 sing-box 绝对路径，用于新增规则片段语法检查")
     result.add_argument("--sui-music-outbound", help="YouTube 配置中 Music 使用的现有无 detour direct 出站 tag")
-    result.add_argument("--sui-youtube-outbound", help="YouTube 使用的现有澳门代理出站 tag；不能凭名称自动认定出口位置")
+    result.add_argument("--sui-youtube-outbound", help="YouTube 使用的现有 Direct 或代理出站 tag；代理出口位置需自行确认")
     result.add_argument("--sui-youtube-app", choices=["youtube", "music"],
                         help="仅配置所选应用的出站；缺少时直接 CLI 保留同时配置两者的行为")
     result.add_argument("--dns-servers", help="DNS 动作的完整新 IPv4/IPv6 上游列表，逗号分隔；缺少时交互输入")
     result.add_argument("--dns-interface", help="DNS 动作要修改的当前默认路由接口；多默认路由时须明确选择")
-    result.add_argument("--dns-sui-tags", help="DNS 动作要修改的当前显式 S-UI DNS server tag；缺少时回车全选实时列表")
+    result.add_argument("--dns-sui", action="store_true", help="明确同时修改 S-UI 核心 DNS；默认 DNS 菜单只修改系统 DNS")
+    result.add_argument("--dns-sui-tags", help="启用 --dns-sui 时修改的现有核心 DNS server tag；缺少时回车全选实时列表")
     result.add_argument("--ipv6-interface", help="IPv6 分配的实际网卡；缺少时读取出口与 Preferred 地址，多个候选才询问")
     result.add_argument("--ipv6-prefix", help="服务商允许使用的完整公网 /64；缺少时从原生接口检测，仍需最终确认权限")
     result.add_argument("--ipv6-address", help="IPv6 分配起始地址；缺少时交互输入，回车选择当前前缀内的空闲地址")
@@ -4651,6 +4689,15 @@ def _execute_action(args, *, interactive=False):
     if args.action not in ("dns-unlock", "dns-normal") and any(getattr(args, key, None) is not None
             for key in ("dns_servers", "dns_interface", "dns_sui_tags")):
         raise ValueError("--dns-* 参数只用于独立 DNS 开启/关闭动作。")
+    if args.dns_sui and args.action not in ("dns-unlock", "dns-normal", "backup-restore"):
+        raise ValueError("--dns-sui 只用于 DNS 开启/关闭或明确恢复旧复合 DNS 备份。")
+    if args.action in ("dns-unlock", "dns-normal") and not args.dns_sui:
+        # 不能因主机安装了 S-UI 或曾保存令牌就扩大系统 DNS 菜单的修改范围。
+        # 命令行混入核心参数时先报错，交互菜单则只传播本项系统参数。
+        if args.dns_sui_tags is not None or any(getattr(args, key) for key in
+                ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token",
+                 "sui_ca_file", "sui_api_insecure", "sui_route_checker")):
+            raise ValueError("系统 DNS 动作不使用 S-UI 参数；确需联动请显式添加 --dns-sui。")
     if args.action == "ipv6-allocate":
         if args.apply or args.kernel_package:
             raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
@@ -4727,7 +4774,9 @@ def _execute_action(args, *, interactive=False):
         say("本项操作已结束。")
         return 0
     deployment = Deployment()
-    settings = deployment.settings(args, interactive=True) if interactive and args.action == "acme" else deployment.settings(args)
+    # S-UI 菜单只从对应实例/API读取配置，不读取或校验无关站点缓存。
+    settings = Settings() if args.action.startswith("sui-") else (
+        deployment.settings(args, interactive=True) if interactive and args.action == "acme" else deployment.settings(args))
     if args.action in ("site", "acme", "nginx"):
         # 快照只用于显示与发现冲突；真正变更前仍执行各动作原有的占用复核。
         # ss 无监听不等于不存在 DNAT、Docker 或未来动态端口，不能据此停用其他服务。
@@ -4797,14 +4846,15 @@ def menu_arguments(base, action):
     common = ("domain", "email", "site_port", "reality_port", "tls_port", "legacy_port",
               "sni_backend", "remove_sni_backend")
     sui = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure")
-    keys = [] if action in ("network-tune", "sui-socks", "sui-route-remove",
+    keys = [] if action.startswith("sui-") or action in ("network-tune", "sui-socks", "sui-route-remove",
                             "sui-youtube", "sui-youtube-remove", "dns-unlock", "dns-normal",
                             "backup-restore", "github-ipv6-enable", "github-ipv6-disable", "ipv6-allocate") else list(common)
     if action == "ipv6-allocate":
         keys.extend(IPV6_ADDRESS_ARGUMENTS)
     if action == "network-tune":
         keys.extend(TUNE_VALUE_ARGUMENTS + TUNE_FLAG_ARGUMENTS)
-    if action.startswith("sui-") or action in ("dns-unlock", "dns-normal", "backup-restore"):
+    if action.startswith("sui-") or action == "backup-restore" or (
+            action in ("dns-unlock", "dns-normal") and base.dns_sui):
         keys.extend(sui)
     if action in ("kernel-check", "kernel-upgrade"):
         keys.append("kernel_package")
@@ -4823,9 +4873,11 @@ def menu_arguments(base, action):
     if action == "sui-socks":
         keys.extend(SOCKS_ARGUMENTS)
     if action in ("dns-unlock", "dns-normal"):
-        keys.extend(("dns_servers", "dns_interface", "dns_sui_tags", "sui_route_checker"))
+        keys.extend(("dns_servers", "dns_interface", "dns_sui"))
+        if base.dns_sui:
+            keys.extend(("dns_sui_tags", "sui_route_checker"))
     if action == "backup-restore":
-        keys.append("sui_route_checker")
+        keys.extend(("sui_route_checker", "dns_sui"))
     for key in keys:
         setattr(args, key, copy.deepcopy(getattr(base, key)))
     # 交互内核动作仍先预演并由原生确认流程决定是否修改；不向后续动作传播 apply。

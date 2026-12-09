@@ -779,16 +779,35 @@ class RouteGuard:
         allowed = {row["tag"] for row in selectable}
         if not tags or not set(tags) <= allowed:
             raise ValueError("所选 tag 不是已启用的代理入站；没有修改任何对象。")
-        direct = [row["tag"] for row in inventory["outbounds"] if row["type"] == "direct"]
+        # 无 detour 的 Direct 才从本台 VPS 直连；仅凭名称/类型选中一个
+        # 仍经其他出站的对象，会让检测例外与规则下载走意外的中转路径。
+        # 只展示本轮 API 实际返回且仍启用的对象，不创建虚构的 direct tag。
+        direct = [row["tag"] for row in inventory["outbounds"] if row["type"] == "direct"
+                  and not row.get("detour") and row.get("enable", True)]
         if not direct:
-            raise RuntimeError("请先在 S-UI 出站管理创建 direct 出站；不会只在 base JSON 添加被数据库覆盖的假出站。")
-        self.say("可用于连通性检测和规则下载的现有 direct 出站：" + ", ".join(map(clean_label, direct)))
+            raise RuntimeError("请先在 S-UI 出站管理创建已启用、无 detour 的 direct 出站；不会只在 base JSON 添加被数据库覆盖的假出站。")
+        self.say("连通性检测与规则下载使用本台 VPS 的 Direct 直连（无 detour）；可选出站：")
+        for index, tag in enumerate(direct, 1):
+            self.say(f"  {index}: {clean_label(tag)} / direct")
         preferred = old_parameters.get("probe_outbound")
         default_out = preferred if preferred in direct else (direct[0] if len(direct) == 1 else "")
-        outbound = (getattr(args, "sui_probe_outbound", None) or
-                    self.host.ask("选择现有 direct 出站 tag", default_out))
+        supplied = getattr(args, "sui_probe_outbound", None)
+        if supplied is not None:
+            # 显式 CLI 参数保持 tag 语义，避免数字 tag 被当作显示序号。
+            outbound = str(supplied).strip()
+        else:
+            # 显示默认序号而不是默认 tag：即使某个 tag 恰好是数字，
+            # 真实回车也只能采用本轮已核验的默认对象，不会选错另一行。
+            default_index = str(direct.index(default_out) + 1) if default_out else ""
+            selected = self.host.ask("选择 Direct 出站序号或 tag（回车采用有效默认）", default_index)
+            selected = str(selected).strip() or default_index
+            if re.fullmatch(r"\d+", selected):
+                index = int(selected)
+                outbound = direct[index - 1] if 1 <= index <= len(direct) else ""
+            else:
+                outbound = selected
         if outbound not in direct:
-            raise ValueError("检测例外/规则下载必须引用一个现有 direct 出站 tag。")
+            raise ValueError("检测例外/规则下载必须明确选择一个现有 direct 出站；请输入本轮序号或 tag。")
         extra = getattr(args, "sui_probe_domains", None)
         if extra is None:
             old_extra = [name for name in old_parameters.get("probe_domains", []) if name not in PROBE_DOMAINS]

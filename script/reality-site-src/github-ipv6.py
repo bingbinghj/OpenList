@@ -71,15 +71,94 @@ POOL_BACKUP_KIND = "github-candidate-pool"
 MAX_POOL_CANDIDATES = 32
 MAX_CACHE_TTL = 300
 POOL_SOURCES = ("https://danwin1210.de/github-ipv6-proxy.php",
-                "https://nat64.net/public-providers", "https://v6tools.kasperd.dk/nat64handoff/service")
+                "https://nat64.net/public-providers", "https://v6tools.kasperd.dk/nat64handoff/service",
+                "https://www.nat64.net", "http://www.trex.fi/2011/dns64.html",
+                "https://level66.services/services/nat64/", "https://www.ztvi.org/posts/nat64-service/",
+                "https://developers.google.com/speed/public-dns/docs/dns64",
+                "https://developers.cloudflare.com/1.1.1.1/ipv6-networks/")
+# 页面上公布的服务目录与当前经过限制的运行入口分开保存。此前只保存
+# nat64.net 自身的五个解析器，遗漏了它在 providers 页面列出的其他服务。
+# 完整目录不等于全部服务都可从本 VPS 使用，更不能将 DNS-only 解析器
+# 返回的 64:ff9b::/96 当成已经存在的公网 NAT64 网关。
+PROVIDER_SERVICES = (
+    {"provider": "nat64.net", "source": "https://nat64.net/public-providers",
+     "dns64_addresses": list(DNS64_SERVERS), "dns64_hostnames": [],
+     "nat64_prefixes": [str(value) for value in STATIC_NAT64_PREFIXES],
+     "nat64_scope": None, "dynamic_prefix": True, "public_nat64": True,
+     "requires_own_nat64": False, "fallback_enabled": True},
+    {"provider": "Trex", "source": "http://www.trex.fi/2011/dns64.html",
+     "dns64_addresses": ["2001:67c:2b0::4", "2001:67c:2b0::6"], "dns64_hostnames": ["dns64.trex.fi"],
+     "nat64_prefixes": [], "nat64_scope": "2001:67c:2b0::/48",
+     "dynamic_prefix": True, "public_nat64": True,
+     "requires_own_nat64": False, "fallback_enabled": False},
+    {"provider": "level66", "source": "https://level66.services/services/nat64/",
+     "dns64_addresses": ["2001:67c:2960::64", "2001:67c:2960::6464"], "dns64_hostnames": [],
+     "nat64_prefixes": ["2001:67c:2960:6464::/96"], "nat64_scope": None,
+     "dynamic_prefix": False, "public_nat64": True,
+     "requires_own_nat64": False, "fallback_enabled": False},
+    {"provider": "ZTVI.org", "source": "https://www.ztvi.org/posts/nat64-service/",
+     "dns64_addresses": [],
+     "dns64_hostnames": ["dns64.fm2.ztvi.org", "dns64.abq.ztvi.org", "dns64.cmi.ztvil.org"],
+     "nat64_prefixes": [], "nat64_scope": None,
+     "dynamic_prefix": True, "public_nat64": True,
+     "requires_own_nat64": False, "fallback_enabled": False},
+    {"provider": "Google", "source": "https://developers.google.com/speed/public-dns/docs/dns64",
+     "dns64_addresses": ["2001:4860:4860::64", "2001:4860:4860::6464"], "dns64_hostnames": [],
+     "nat64_prefixes": ["64:ff9b::/96"], "nat64_scope": None,
+     "dynamic_prefix": False, "public_nat64": False,
+     "requires_own_nat64": True, "fallback_enabled": False},
+    {"provider": "Cloudflare", "source": "https://developers.cloudflare.com/1.1.1.1/ipv6-networks/",
+     "dns64_addresses": ["2606:4700:4700::6400", "2606:4700:4700::64"], "dns64_hostnames": [],
+     "nat64_prefixes": ["64:ff9b::/96"], "nat64_scope": None,
+     "dynamic_prefix": False, "public_nat64": False,
+     "requires_own_nat64": True, "fallback_enabled": False},
+)
+# ZTVI 页面只发布主机名，没有稳定的 IPv6 地址或 NAT64 /96。上面的
+# cmi.ztvil.org 保留原页面拼写，仅作为目录资料；不替作者猜测更正，
+# 不把本机临时解析结果永久硬编码，也不向未核验主机发送备用查询。
+# Danwin 页面公布的所有地址及别名也完整保存，但 hosts 仍只处理
+# DOMAINS 中原先获授权的三个主机，防止目录补齐扩大系统修改范围。
+DANWIN_SERVICE_MAPPINGS = (
+    {"address": "2a01:4f8:c010:d56::2", "hosts": ["github.com"]},
+    {"address": "2a01:4f8:c010:d56::3", "hosts": ["api.github.com"]},
+    {"address": "2a01:4f8:c010:d56::4", "hosts": ["codeload.github.com"]},
+    {"address": "2a01:4f8:c010:d56::6", "hosts": ["ghcr.io"]},
+    {"address": "2a01:4f8:c010:d56::7",
+     "hosts": ["pkg.github.com", "npm.pkg.github.com", "maven.pkg.github.com", "nuget.pkg.github.com",
+               "rubygems.pkg.github.com"]},
+    {"address": "2a01:4f8:c010:d56::8", "hosts": ["uploads.github.com"]},
+    {"address": "2606:50c0:8000::133",
+     "hosts": ["objects.githubusercontent.com", "www.objects.githubusercontent.com",
+               "release-assets.githubusercontent.com", "gist.githubusercontent.com",
+               "repository-images.githubusercontent.com", "camo.githubusercontent.com",
+               "private-user-images.githubusercontent.com", "avatars0.githubusercontent.com",
+               "avatars1.githubusercontent.com", "avatars2.githubusercontent.com", "avatars3.githubusercontent.com",
+               "cloud.githubusercontent.com", "desktop.githubusercontent.com", "support.github.com"]},
+    {"address": "2606:50c0:8000::154",
+     "hosts": ["support-assets.githubassets.com", "opengraph.githubassets.com",
+               "github-registry-files.githubusercontent.com", "github-cloud.githubusercontent.com"]},
+)
+LEGACY_CATALOGUE_KEYS = frozenset(("sources", "dns64_servers", "static_nat64_prefixes",
+                                  "accepted_nat64_prefixes", "danwin_mappings", "domains"))
 
 
 def candidate_catalogue():
-    """固定有限目录；页面提供的任意命令/域名不会被下载后执行。"""
-    return {"sources": list(POOL_SOURCES), "dns64_servers": list(DNS64_SERVERS),
-            "static_nat64_prefixes": [str(value) for value in STATIC_NAT64_PREFIXES],
+    """保存全部官方资料；固定运行白名单与资料目录分别明确标注。
+
+    DNS64 地址全部列在 dns64_servers；只有当前受限且已接入验证流程的
+    解析器属于 fallback_dns64_servers。providers 保留 DNS-only、动态
+    服务和原官方主机名，不能因保存这些资料而自动扩大运行查询范围。
+    """
+    providers = copy.deepcopy(list(PROVIDER_SERVICES))
+    all_dns64 = list(dict.fromkeys(address for provider in providers for address in provider["dns64_addresses"]))
+    public_prefixes = list(dict.fromkeys(prefix for provider in providers if provider["public_nat64"]
+                                       for prefix in provider["nat64_prefixes"]))
+    return {"sources": list(POOL_SOURCES), "dns64_servers": all_dns64,
+            "static_nat64_prefixes": public_prefixes,
             "accepted_nat64_prefixes": [str(value) for value in NAT64_PREFIXES],
-            "danwin_mappings": enabled_entries(), "domains": list(DOMAINS)}
+            "danwin_mappings": enabled_entries(), "domains": list(DOMAINS),
+            "fallback_dns64_servers": list(DNS64_SERVERS), "provider_services": providers,
+            "danwin_service_mappings": copy.deepcopy(list(DANWIN_SERVICE_MAPPINGS))}
 
 
 def validate_pool_catalogue(value):
@@ -89,7 +168,8 @@ def validate_pool_catalogue(value):
     修改三个受管域名或 Danwin 映射。归一只发生在内存，确认前不落盘。
     """
     current = candidate_catalogue()
-    if (not isinstance(value, dict) or set(value) != set(current) or
+    if (not isinstance(value, dict) or not LEGACY_CATALOGUE_KEYS <= set(value) or
+            not set(value) <= set(current) or
             value["domains"] != current["domains"] or
             value["danwin_mappings"] != current["danwin_mappings"]):
         raise GitHubIPv6Error("GitHub 候选配置与固定服务目录不兼容。")
@@ -99,6 +179,12 @@ def validate_pool_catalogue(value):
                 len(rows) > len(current[key]) or len(set(rows)) != len(rows) or
                 any(row not in current[key] for row in rows) or
                 (key in ("sources", "dns64_servers") and not rows)):
+            raise GitHubIPv6Error("GitHub 候选配置与固定服务目录不兼容。")
+    # schema 1 的既有六字段目录/备份继续可读和原样恢复；新增的服务
+    # 能力表若存在则必须与固定目录完全一致，不能用编辑 metadata 的方式
+    # 将 DNS-only 服务伪装成可用 NAT64 或扩张运行白名单。
+    for key in ("fallback_dns64_servers", "provider_services", "danwin_service_mappings"):
+        if key in value and _canonical(value[key]) != _canonical(current[key]):
             raise GitHubIPv6Error("GitHub 候选配置与固定服务目录不兼容。")
     return copy.deepcopy(value)
 

@@ -1433,12 +1433,13 @@ class DNSManager:
                 if existing.get("status") == "pending":
                     raise RuntimeError("上次 DNS 操作仍未决；先核对来源与运行 DNS，未重新应用旧请求。")
             plan = self.prepare(desired, interface=getattr(args, "dns_interface", None))
-            # 没有安装 S-UI 时不索要令牌；已安装则先读取实际 DNS，不能把仅改
-            # 系统上游冒称覆盖了核心里的显式 DoH/DoT/UDP/TCP 上游。
-            binder = self.binder or self.host.SuiBinder(self.deployment)
-            service = binder.discover_service(getattr(args, "sui_service", None), optional=True)
+            # 系统 DNS 菜单只修改本轮识别的原生来源，不能因为安装了 S-UI
+            # 就自动进入面板 API。只有明确指定 --dns-sui 的调用才联动核心
+            # 显式上游；其 DoH/DoT/UDP/TCP 和 local 语义仍由既有助手校验。
             router, context = None, None
-            if service is not None:
+            if getattr(args, "dns_sui", False):
+                binder = self.binder or self.host.SuiBinder(self.deployment)
+                service = binder.discover_service(getattr(args, "sui_service", None))
                 router = sui_router(self.deployment, self.host, binder)
                 stack.enter_context(router.shared_lock())
                 actual_args = copy.copy(args)
@@ -1453,7 +1454,8 @@ class DNSManager:
             if context is not None:
                 router.check_dns(context)
             if self.unchanged(plan) and (context is None or context["snapshot"].config == context["plan"]["config"]):
-                self.say("系统与所选 S-UI DNS 均已符合本轮目标，未创建备份或重建服务。")
+                self.say(("系统与所选 S-UI DNS" if context is not None else "系统 DNS") +
+                         "已符合本轮目标，未创建备份或重建服务。")
                 return {"status": "active", "unchanged": True}
             if not self.host.confirm_yes_no("确认" + ("开启解锁 DNS" if unlock else "切换普通 DNS")):
                 self.say("已取消；未修改配置来源，未创建操作备份。")
@@ -1496,9 +1498,27 @@ def register_handlers(registry, deployment, host, args):
         raise RuntimeError("DNS 恢复缺少完整备份模块，未执行。")
     manager = DNSManager(deployment, host)
     applied_context = {}
+    restore_scope = {"sui": False, "confirmed": bool(getattr(args, "dns_sui", False))}
+
+    def confirm_sui_restore():
+        """旧复合快照不能静默降级，也不能在用户了解范围前索取面板令牌。
+
+        交互恢复明确展示两个组件，y 才允许读取 API；无人值守 --apply
+        必须显式带 --dns-sui。确认在本次 handler 中保留，复核和提交前的
+        CAS 重读不会重复弹问或把一次拒绝转换成授权。
+        """
+        if restore_scope["confirmed"]:
+            return
+        if getattr(args, "apply", False):
+            raise RuntimeError("该历史 DNS 备份同时包含系统与 S-UI DNS；自动完整恢复需显式 --dns-sui，未读取 API 或修改配置。")
+        if not host.confirm_yes_no("此历史备份同时包含系统 DNS 和 S-UI DNS，确认完整恢复两部分（将连接面板 API）"):
+            raise RuntimeError("已取消复合 DNS 恢复；未读取 S-UI API，未修改配置或创建备份。")
+        restore_scope["confirmed"] = True
 
     def components(payload):
         payload = manager.validate_payload(payload)
+        if "sui" in payload:
+            confirm_sui_restore()
         system = manager.prepare_restore(payload)
         if system.desired and system.details.get("runtime_exact", True):
             manager.probe(system.desired)
@@ -1537,7 +1557,11 @@ def register_handlers(registry, deployment, host, args):
         return BACKUP_MODULE.RestorePlan(before, candidate, tuple(summary), identity), (system, router, context)
 
     def prepare(payload):
-        return components(payload)[0]
+        plan = components(payload)[0]
+        # Coordinator 在准备后才获取功能锁；只有此次审核的复合恢复需要
+        # S-UI 共享锁。纯系统备份不实例化面板 router 或触发月度账本逻辑。
+        restore_scope["sui"] = "sui" in plan.before
+        return plan
 
     def apply(plan):
         fresh, (system, router, context) = components(plan.candidate)
@@ -1575,7 +1599,10 @@ def register_handlers(registry, deployment, host, args):
     def restore_lock():
         # 顺序与 DNS 普通菜单相同；没有持有 BackupStore 的文件锁跨 API。
         with manager.lock():
-            with sui_router(deployment, host).shared_lock():
+            if restore_scope["sui"]:
+                with sui_router(deployment, host).shared_lock():
+                    yield
+            else:
                 yield
 
     registry.register(FEATURE, BACKUP_MODULE.RestoreHandler(prepare, apply, verify, restore_lock))

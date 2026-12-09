@@ -854,6 +854,90 @@ class InstallationTests(unittest.TestCase):
             self.install()
         self.assertEqual(self.api.saves, [])
 
+    def test_keyboard_enter_selects_the_only_direct_outbound_and_displays_its_number(self):
+        self.args.sui_probe_outbound = None
+        with self.keyboard(["", "y"]) as keyboard:
+            result = self.install()
+        self.assertEqual(result["parameters"]["probe_outbound"], "existing-direct")
+        self.assertEqual(result["managed"]["rules"][0]["outbound"], "existing-direct")
+        self.assertIn("1: existing-direct / direct", self.output.getvalue())
+        self.assertIn("本台 VPS 的 Direct 直连", self.output.getvalue())
+        self.assertIn("[1]", keyboard.call_args_list[0].args[0])
+        self.assertEqual(len(self.api.saves), 1)
+
+    def test_keyboard_can_select_a_direct_outbound_by_number_or_tag(self):
+        self.args.sui_probe_outbound = None
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "second-direct"})
+        for entered in ("2", " second-direct "):
+            # 每个输入都从未修改的 API/base 开始，确保不是前一次默认值
+            # 掩盖解析错误；最终确认仍经过真实 ask 的 y/n 输入边界。
+            self.api.config, self.api.saves = original(), []
+            self.manager.receipt_path.unlink(missing_ok=True)
+            with self.subTest(entered=entered), self.keyboard([entered, "y"]):
+                result = self.install()
+            self.assertEqual(result["parameters"]["probe_outbound"], "second-direct")
+            self.assertEqual(result["managed"]["rules"][0]["outbound"], "second-direct")
+            self.assertEqual(len(self.api.saves), 1)
+        self.assertIn("2: second-direct / direct", self.output.getvalue())
+
+    def test_multiple_directs_without_a_valid_default_require_a_single_choice(self):
+        self.args.sui_probe_outbound = None
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "second-direct"})
+        for entered in ("", "0", "3", "-1", "unknown", "1,2"):
+            with self.subTest(entered=entered), self.keyboard([entered]) as keyboard:
+                with self.assertRaisesRegex(ValueError, "现有 direct.*本轮序号或 tag"):
+                    self.install()
+                self.assertEqual(keyboard.call_count, 1)
+            self.assertEqual(self.api.saves, [])
+            self.assertEqual(self.backups, [])
+            self.assertFalse(self.manager.receipt_path.exists())
+
+    def test_current_valid_direct_default_is_kept_even_with_multiple_choices(self):
+        self.args.sui_probe_outbound = "second-direct"
+        self.api.inventory["outbounds"].append({"id": 3, "type": "direct", "tag": "second-direct"})
+        self.install()
+        self.args.sui_probe_outbound = None
+        with self.keyboard([""]) as keyboard:
+            repeated = self.install()
+        self.assertEqual(repeated["parameters"]["probe_outbound"], "second-direct")
+        self.assertIn("[2]", keyboard.call_args_list[0].args[0])
+        self.assertEqual(len(self.api.saves), 1, "相同目标不得重复提交或重建核心")
+
+    def test_disabled_or_detoured_direct_is_not_offered_and_cannot_be_selected(self):
+        self.api.inventory["outbounds"].extend([
+            {"id": 3, "type": "direct", "tag": "detoured-direct", "detour": "normal-outbound"},
+            {"id": 4, "type": "direct", "tag": "disabled-direct", "enable": False},
+        ])
+        for tag in ("detoured-direct", "disabled-direct"):
+            self.args.sui_probe_outbound = tag
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "现有 direct"):
+                self.install()
+        self.assertEqual(self.api.saves, [])
+        self.assertNotIn("2: detoured-direct", self.output.getvalue())
+        self.assertNotIn("2: disabled-direct", self.output.getvalue())
+
+    def test_no_usable_direct_requires_creating_a_real_outbound_before_any_backup(self):
+        self.api.inventory["outbounds"][0]["detour"] = "normal-outbound"
+        with self.assertRaisesRegex(RuntimeError, "已启用、无 detour.*direct"):
+            self.install()
+        self.assertEqual(self.api.saves, [])
+        self.assertEqual(self.backups, [])
+        self.answer.assert_not_called()
+
+    def test_numeric_tag_uses_exact_cli_tag_and_index_for_keyboard_default(self):
+        self.api.inventory["outbounds"] = [
+            {"id": 1, "type": "direct", "tag": "2"},
+            {"id": 2, "type": "direct", "tag": "1"},
+        ]
+        self.args.sui_probe_outbound = "1"
+        self.install()
+        self.args.sui_probe_outbound = None
+        with self.keyboard([""]) as keyboard:
+            repeated = self.install()
+        self.assertEqual(repeated["parameters"]["probe_outbound"], "1")
+        self.assertIn("[2]", keyboard.call_args_list[0].args[0])
+        self.assertEqual(len(self.api.saves), 1)
+
     def test_identical_active_install_does_not_restart_again(self):
         first = self.install()
         self.clock.sleep(1)

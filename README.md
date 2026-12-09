@@ -42,7 +42,7 @@ reality-site
 | 24 | 恢复备份 |
 | 0 | 退出 |
 
-主菜单 `6` 内的 `1` 配置 YouTube，`2` 配置 YouTube Music，`0` 返回；它们分别选择出站，已有另一项配置保留。首次配置会明确选择所需出站，共享媒体按 Music 的选择优先。主菜单 `7` 取消本脚本创建的整组 YouTube 配置。
+主菜单 `6` 内的 `1` 配置 YouTube，`2` 配置 YouTube Music，`0` 返回。两项分别选择出站，已有另一项配置保留。使用 `senshinya/singbox_ruleset` 的两份规则集，Music 始终排在 YouTube 前面。主菜单 `7` 取消本脚本创建的整组配置。
 
 每次进入功能重读该功能相关、可核验的 OpenList、托管 Nginx 或 S-UI 配置，实际端口、域名及完整 SNI 映射作为本次默认值；显式参数和本轮输入随后应用。旧状态里已删除的映射不会被补回，未知配置结构、归属不明确或运行进程不符时停止该动作并保留原文件，独立 S-UI 动作不因无关站点的问题失败。
 
@@ -74,7 +74,7 @@ sh /root/reality-site.sh timezone-shanghai
 
 菜单 `4` 要求 S-UI 实际内置核心为 sing-box `1.14.0` 或更新的稳定版本；脚本使用同版本检查器校验新增规则片段与规则集，不自动升级 S-UI。
 
-菜单 `6 → 1/2` 先在 S-UI 出站管理准备无 `detour` 的 `direct` 和澳门代理出站，再从实时列表选择一个出站 tag。`Direct` 指这台 VPS 的出口；脚本不凭“澳门”字样判断出口所在地，也不自动创建代理出站。`music.youtube.com` 和共享 API、图片及 `googlevideo.com` 媒体优先 Music 的出站，其余 YouTube 页面域名走所选澳门出站。两个 App 共用媒体域名，所以选择 Music Direct 后部分 YouTube 视频也会 Direct；服务端域名规则不能做到准确按 App 区分。已有中国屏蔽、前置拒绝和 DNS 规则继续优先，抢先命中的前置普通路由会提示冲突并停止。
+菜单 `6 → 1/2` 显示出站序号和 tag。Music 选择无 `detour` 的 Direct，YouTube 可选本台 VPS 的 Direct 或现有代理；走澳门时选实际澳门出站。新版使用 `YouTubeMusic.srs` 和 `YouTube.srs`，不单独添加媒体规则；保存时可迁移有回执的旧版规则。`googlevideo.com` 等按上游 YouTube 规则匹配，两个 App 若访问相同目标则使用相同出站。已有中国屏蔽、前置拒绝和 DNS 规则继续优先。
 
 菜单 `5/7` 从当前 API 配置仅剥离有私有回执证明归属的规则块，保留手工配置及其相对顺序；仍被其他配置引用的规则集或 DNS、物理规则种子和审计备份保留。配置响应未知时只读检查原未决请求，不自动重发，也不会把历史完整配置覆盖回去。
 
@@ -101,7 +101,7 @@ Nginx 部署支持普通 HTTPS 443 迁移复用、空／未知 SNI 拒绝和新�
 
 ## DNS、GitHub IPv6 与备份恢复
 
-`11/12` 先读取正在生效的 DNS 配置来源，再交互填写解锁 DNS 或普通 DNS。按实际系统管理方式修改 Netplan、networkd、resolved 或普通 resolv.conf 的权威来源；生成文件不能替代来源。修改前后核对当前接口、生成物与解析器状态，保持地址、路由、MTU 和其他 DNS 设置。
+`11/12` 默认只修改系统 DNS，不读取 S-UI 令牌。先确定当前实际来源，再按系统管理方式修改 Netplan、networkd、resolved 或普通 resolv.conf。需要联动 S-UI 核心 DNS 时才显式添加 `--dns-sui`。恢复旧的复合 DNS 备份同样需要先确认两个组件。
 
 仅 IPv6 的 VPS 在 GitHub API 获取版本失败时，可选择 `13`。它先使用保留原域名和 TLS 校验的 IPv6 入口验证 API、Release 校验文件和原生安装脚本，再确认有限修改。只映射 `api.github.com`、`github.com`、`release-assets.githubusercontent.com`；Cloud-init 管理 hosts 时同步实际模板。`14` 取消本功能，恢复开启前这三个域名的映射。它不更改 WARP 或普通 DNS，也不增加通用 IPv4 出网。无需 S-UI 令牌。
 
@@ -111,7 +111,7 @@ Nginx 部署支持普通 HTTPS 443 迁移复用、空／未知 SNI 拒绝和新�
 
 `1.9.3` 对已有可用映射也补齐缺失或较旧的候选目录：单独输入 `y` 确认后，只备份并写入固定候选文件，不重写 hosts、Cloud-init 模板和取消回执，不遍历全部候选。旧缓存保留原到期时间，完整目录的重复开启不写文件或新增备份。GitHub IPv6 历史按映射或候选目录类型显示恢复范围；目录恢复只处理本机固定文件及原有 TTL，不发 DNS/HTTPS 请求，原先不存在时恢复为不存在。两类备份合计正常保留最近五份。
 
-目录采用官网公共 DNS64+NAT64 服务；页面另外列出的 Google/Cloudflare 等 DNS64-only 地址需要自有 NAT64 网关，其 `64:ff9b::/96` 不能直接充当公网转换出口。
+候选文件保存两个来源公布的完整目录（含 13 个 DNS64 IPv6 地址、6 家服务商信息、Danwin 的 8 个入口和别名）。Google/Cloudflare 等 DNS64-only 服务需要自有 NAT64；目录只是保存其资料。实际 hosts 只写验证通过的入口。遇到 API 额度错误时重跑菜单 `13`，由脚本按需尝试候选，普通 GitHub 请求不会因收到 HTTP 403 而自行切换。
 
 候选通过原域名 TLS 和完整发布链路验证后才采用；确认后的应用、验证和恢复固定使用已确认地址，失败时停止。缺少 `dig` 时另行确认是否安装 Debian 的 `dnsutils`，安装后重新读取实际来源再确认映射修改。所有候选失败时保留原配置。
 
@@ -155,7 +155,7 @@ if ($tuneClientSha256 -ne '0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8
 & 'D:\iperf3\network-tune-client-win-amd64.exe' --version
 ```
 
-该资产 SHA-256 为 `0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16`，先核对再运行。当前管理脚本版本为 `1.9.4`，客户端发行资产沿用 `reality-site-v1.7.0`，客户端自身版本为 `1.0.0`，测试协议为 `1`；独立发行标签 `reality-site-v1.7.0` 不替换 OpenList Lite 的 `latest`。
+该资产 SHA-256 为 `0072B3F80A9106EF2848689D576A3647AFCEBF07746D2170E58F8425DEFCCE16`，先核对再运行。当前管理脚本版本为 `1.9.5`，客户端发行资产沿用 `reality-site-v1.7.0`，客户端自身版本为 `1.0.0`，测试协议为 `1`；独立发行标签 `reality-site-v1.7.0` 不替换 OpenList Lite 的 `latest`。
 
 然后在 VPS 用 root 运行脚本、选择 **`15. 一键测试与调优`**，或直接执行：
 

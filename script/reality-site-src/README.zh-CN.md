@@ -2,7 +2,7 @@
 
 交付文件是单个 `reality-site.sh`，在 Debian 上用 `sh` 执行，入口自动切换到 Bash。脚本安装必要依赖，提供中文菜单，也支持参数运行。精简 OpenList 使用 `bingbinghj/OpenList` 的 Lite 发行包，仅保留页面和登录等功能。
 
-脚本版本为 `1.9.4`。它负责伪装站、证书和 Nginx，也可管理已经安装的 S-UI 的回国流量屏蔽、YouTube/Music 域名分流、公网面板开关及自然月流量重置和延期；另提供 DNS 切换、GitHub IPv6 访问、附加 IPv6 分配、主机名、上海时区、网络测绘调优及按功能恢复备份。它不安装 S-UI、不从主菜单创建代理入站；这些独立管理动作不加入 OpenList 程序。面板与订阅证书按第 10 节手动填写。
+脚本版本为 `1.9.5`。它负责伪装站、证书和 Nginx，也可管理已经安装的 S-UI 的回国流量屏蔽、YouTube/Music 分流、公网面板开关及自然月流量重置和延期；另提供 DNS 切换、GitHub IPv6 访问、附加 IPv6 分配、主机名、上海时区、网络测绘调优及按功能恢复备份。它不安装 S-UI、不从主菜单创建代理入站；这些独立管理动作不加入 OpenList 程序。面板与订阅证书按第 10 节手动填写。
 
 脚本提供 24 项连续编号的持续交互菜单，每项操作完成、取消或一般失败后返回菜单，主菜单输入 `0` 退出。主菜单只显示简短选项，选中功能后再提示相关信息；菜单 `22` 保留完整端口快照。需要确认的操作只接受 `y/n`，回车按 `n`；多选列表回车全选当前实时可选项，域名、密码、单选出站和确认不适用全选。YouTube 与自然月计划各有一个子菜单，输入 `0` 返回主菜单。各项由操作者独立选择，菜单 `15` 的两端调优操作见第 16 节。
 
@@ -841,9 +841,9 @@ S-UI `v1.6.10` 的配置 API 没有 `configStamp` 条件写入（CAS）。脚本
 
 选择菜单 `5` 或运行 `sh /root/reality-site.sh sui-route-remove`，会从当前 API 配置仅移除本脚本有回执证明归属的五条回国屏蔽规则。仍被其他规则、DNS 或 HTTP client 引用的规则集及 local DNS 保留；初始规则文件、私有备份和手工规则保留。核对候选后输入 `y` 才保存，回车取消。
 
-菜单 `6` 配置媒体域名分流，子菜单 `1` 配置 YouTube、`2` 配置 YouTube Music、`0` 返回。先在 S-UI 出站管理创建实际澳门代理出站以及不带 `detour` 的 `direct` 出站；首次配置列出当前已启用代理入站，回车全选，也可输入序号子集。已有完整规则块时，单项修改展示并保留其实际入站范围和另一项实时出站，只询问当前应用的出站。选择 YouTube 时明确选择实际澳门代理出站 tag，选择 Music 时明确选择 Direct tag；核对候选后输入 `y` 保存。首次配置仍须建立完整规则块，按提示补充缺少的出站；要重新选择入站范围，可用不带 `--sui-youtube-app` 的完整配置入口。Direct 指本台 VPS 的出口，脚本不能从标签名称证明节点位置。
+菜单 `6` 配置媒体分流，子菜单 `1` 配置 YouTube、`2` 配置 YouTube Music、`0` 返回。YouTube 的列表包含本台 VPS 的 Direct 和现有代理出站，Music 使用无 `detour` 的 Direct。输入序号或 tag 选择，回车接受当前有效默认；只有一个候选时它就是默认。若要走澳门，请先在 S-UI 配好实际澳门出站，再选择它。首次配置建立两条规则，按提示选择出站，并可回车全选当前启用的代理入站。以后改单个应用时保留原入站范围和另一应用的实时出站。要改入站范围，可直接运行不带 `--sui-youtube-app` 的 `sui-youtube`。最后输入 `y` 才保存。
 
-`music.youtube.com`、共享 YouTube API/图片及 `googlevideo.com` 媒体优先 Direct，其余 YouTube 页面域名走澳门。两个 App 共用媒体域名，因此部分 YouTube 视频也会 Direct，无法准确按 App 区分。规则插入保留已有拒绝、DNS 和中国屏蔽的优先级；遇到前置普通 route 会抢先匹配媒体的冲突，脚本会停止并保留现状。
+两条路由分别引用 `senshinya/singbox_ruleset` 的 `rule/YouTubeMusic/YouTubeMusic.srs` 和 `rule/YouTube/YouTube.srs`。Music 始终排在 YouTube 前面；另有一条 `sniff` 辅助规则。规则集由 sing-box 1.14+ 通过 Direct 从 GitHub 下载，并按天更新。Music 目前匹配 `music.youtube.com`，`googlevideo.com` 等按上游 YouTube 规则处理。规则按目标域名和 IP 匹配，两个 App 访问同一个目标时会走同一出站。已有拒绝、DNS 和中国屏蔽仍然优先；发现可能抢先匹配的前置路由会提示冲突。
 
 ```sh
 sh /root/reality-site.sh sui-youtube \
@@ -857,7 +857,7 @@ sh /root/reality-site.sh sui-youtube --sui-youtube-app music \
 sh /root/reality-site.sh sui-youtube-remove
 ```
 
-CLI `sui-youtube` 不带 `--sui-youtube-app` 时保持同时配置两项的行为。菜单 `7` 或 `sui-youtube-remove` 取消整组，只移除本脚本有归属证明的四条媒体规则，保留回国屏蔽及全部其他配置。YouTube 回执独立保存在 `/var/lib/reality-site/s-ui-youtube.json`，与中国路由共用本机锁、单次请求和核心重建验证；有任何一项未决保存时，不提交另一项新路由覆盖结果。
+再次进入菜单 `6` 并保存时，有归属回执的旧版内联规则会迁移到两套规则集，取消原来的独立媒体规则。菜单 `7` 或 `sui-youtube-remove` 取消整组，只移除有归属证明的规则，并保留仍被其他配置引用的规则集。回执独立保存在 `/var/lib/reality-site/s-ui-youtube.json`；与中国路由共用本机锁、单次请求和核心重建验证。有一项保存未决时，不提交另一项新路由。
 
 ## 13. 自动识别在用端口
 
@@ -1149,9 +1149,9 @@ Windows 客户端支持 `--iperf`、`--session-file`、`--report`、`--confirm-d
 
 1. 选择 `11` 或 `12`，输入自己已经确认可用的 DNS IP，多个用逗号分隔。仅有 IPv6 的 VPS 使用实际可达的 IPv6 上游；不会把不可达的 IPv4 转成回环地址或猜测 NAT64 前缀。
 2. 脚本读取当前 DNS 的真实来源及默认路由接口。支持可核验的 NetworkManager、Netplan 生成的 networkd、原生 networkd、独立 systemd-resolved，或确为静态来源的普通 `resolv.conf`。多接口或来源不明确时补充选择或停止，不能把生成链接直接覆盖为静态文件。
-3. 未安装 S-UI 时只处理系统 DNS。已安装时先发现实际实例、读取核心 DNS，明确选择要改的 DNS server tag；仅在这一分支需要同实例的 API 令牌。UDP/TCP 上游修改地址，DoH/DoT 按提示输入完整的新端点和 TLS 域名，不能把加密协议悄悄改成明文。
-4. 脚本直接询问每个目标上游，核验 UDP/TCP 的 A/AAAA 查询；同时校验 S-UI 候选。显示实际来源、旧列表、新列表及所选端点，输入 `y` 才应用，回车取消。
-5. 保存前重新核对源文件集合、身份、有效 DNS、接口地址及路由；保存后读回来源和运行状态。Netplan 会先在临时根生成完整候选，`.network/.netdev/.link` 中出现非 DNS 变化就停止。系统 DNS 与所选 S-UI DNS 共用一条功能历史，两个组件分别核验；任何未知结果保留未决记录。
+3. 默认只处理系统 DNS，已安装 S-UI 时也不检测面板、不索取令牌。明确添加 `--dns-sui` 才联动核心 DNS；这时选择现有 server tag，UDP/TCP 修改地址，DoH/DoT 输入新端点和 TLS 域名，保留原加密协议。
+4. 脚本直接查询每个目标上游，核验 UDP/TCP 的 A/AAAA 查询。启用 `--dns-sui` 时另行校验核心候选。核对旧值和新值后输入 `y` 应用，回车取消。
+5. 保存前核对实际来源、接口地址及路由，保存后读回配置和运行状态。Netplan 在临时根生成完整候选，出现非 DNS 变化时停止。默认仅备份系统 DNS；显式联动时两个组件共用一份操作历史并分别核验，未知结果保留未决记录。
 
 也可明确指定普通 DNS；示例仅适用于这些上游从本机可达的情况：
 
@@ -1161,9 +1161,9 @@ sh /root/reality-site.sh dns-normal --dns-servers 1.1.1.1,2606:4700:4700::1111
 sh /root/reality-site.sh dns-normal --dns-servers 2606:4700:4700::1111
 ```
 
-`--dns-interface` 明确选择实际接口，`--dns-sui-tags` 明确列出核心 DNS server tag，多个用逗号分隔。S-UI 的 DNS rules、final、strategy、detour、未选上游以及用户和代理路由保留；开启 DNS 解锁不等于修改所有客户端 DNS，也不能保证某个流媒体业务一定解锁。
+`--dns-interface` 选择实际接口。添加 `--dns-sui` 后才可同时用 `--dns-sui-tags` 指定核心 DNS server tag。联动模式保留核心 DNS rules、final、strategy、detour、未选上游及用户和代理路由。系统 DNS 的调整不等于修改客户端 DNS。
 
-DNS 回执为 `/var/lib/reality-site/dns-unlock.json`，所选核心 DNS 的独立回执为 `/var/lib/reality-site/s-ui-dns-unlock.json`。复合恢复要求仍是同一 S-UI 实例及同类型端点；实例或来源变化、未决保存、确认期间漂移时停止，不降级成“只恢复系统成功”。
+DNS 回执为 `/var/lib/reality-site/dns-unlock.json`，显式联动的核心回执为 `/var/lib/reality-site/s-ui-dns-unlock.json`。普通 DNS 备份恢复不连接面板。旧复合备份先说明范围并要求确认，输入 `y` 才检查面板；无人值守恢复需要显式 `--dns-sui`。复合恢复要求同一实例和同类型端点。
 
 ## 18. GitHub 的 IPv6 访问
 
@@ -1177,7 +1177,7 @@ DNS 回执为 `/var/lib/reality-site/dns-unlock.json`，所选核心 DNS 的独�
 
 `1.9.3` 在已有映射有效、候选文件缺失或目录较旧时也提供单独的 `y/n` 确认：只备份并补齐完整候选目录，不重写 hosts、Cloud-init 模板和取消回执，不遍历尚未需要的入口。旧缓存保留原到期时间；目录完整时不写文件或创建备份。菜单 `24` 下的 GitHub IPv6 历史同时包含映射备份和候选目录备份，恢复范围按类型显示；目录备份只恢复固定候选文件，保留原 TTL，不联网验证，原来没有文件时恢复为不存在。取消、预检失败和确认期间的来源冲突不写目录、不创建本次备份；提交后的故障按实际回撤或未决状态记录。
 
-nat64.net 还列有只提供 DNS64、需要自有 NAT64 网关的 Google/Cloudflare 等解析器；它们的 `64:ff9b::/96` 不是本功能可直接使用的公网出口。候选目录保存官网公共 DNS64+NAT64 服务，不将系统 DNS 全部替换。
+候选文件保存两个来源公布的完整目录：13 个 DNS64 IPv6 地址、6 家服务商的网关和解析信息（含 ZTVI 公布的主机名），以及 Danwin 的 8 个 IPv6 入口和别名。Google/Cloudflare 等 DNS64-only 项需要自有 NAT64 网关；仅入目录的服务不会自动参与查询。菜单 `13` 按需尝试已接入的候选，只将验证通过的结果写入 hosts。普通 GitHub 请求遇到 HTTP 403 时不会自己换地址，可重跑菜单 `13`。
 
 1. 脚本先核对实际 hosts 查询顺序及 Cloud-init 来源，再用 IPv6、直连和系统 CA 验证官方 S-UI 的最新发布 API、SHA256SUMS 下载重定向链及 raw 安装脚本。预检不下载或执行 S-UI 完整安装包，也不使用 `-k`。
 2. 核对三个域名的候选映射，输入 `y` 执行，回车取消；不需要 S-UI API 令牌。

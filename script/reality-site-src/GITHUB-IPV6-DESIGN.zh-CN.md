@@ -6,11 +6,21 @@ github-ipv6.py 仅为 api.github.com、github.com、release-assets.githubusercon
 
 ## 1.9.3 候选目录与缓存
 
-保存的是候选配置，不是给同一域名写多行 hosts。Danwin 的 API 透传只有一个固定入口；nat64.net 官方公共 NAT64 服务的五个 DNS64 解析器和四个静态 NAT64 前缀全部进入目录。解析器可能返回相同网关，不能把五个 DNS64 地址当成五份独立 GitHub API 配额。
+保存的是候选配置，不是给同一域名写多行 hosts。Danwin 的 API 透传只有一个固定入口；nat64.net 自身的五个 DNS64 解析器和四个静态 NAT64 前缀全部进入目录。解析器可能返回相同网关，不能把五个 DNS64 地址当成五份独立 GitHub API 配额。
 
-官网还列有 Google、Cloudflare 等只提供 DNS64 的服务，它们返回的 `64:ff9b::/96` 需要自有 NAT64 网关，不能直接作为本功能的公网转换出口。这里保存的是可供 IPv6-only VPS 使用的公共 DNS64+NAT64 服务，普通系统 DNS 不切换到这些解析器。
+完整官方目录还保存 providers 页面列出的 Trex、level66、ZTVI.org、Google 与 Cloudflare。Google、Cloudflare 只提供 DNS64，它们返回的 `64:ff9b::/96` 需要自有 NAT64 网关，目录明确标记 `requires_own_nat64: true`、`public_nat64: false` 和 `fallback_enabled: false`。普通系统 DNS 不切换到这些解析器。
 
-候选文件为 `/var/lib/reality-site/github-ipv6-candidates.json`，权限 `0600`。其中保存固定来源链接、三个受管域名、解析器与前缀目录、实时解析得到的 API 候选、上次成功地址及有限失败状态。DNS 采用带 TTL 的答案；沿有限 CNAME 链读取 AAAA，缓存有效期不超过 DNS TTL 或五分钟。只接受已列前缀内嵌的公网 IPv4，并由该实时 IPv4 生成官网列出的四个静态 NAT64 候选，不固定 GitHub 的 IPv4。
+目录的 `dns64_servers` 保存官网明确列出的全部 **13 个 IPv6 地址**：nat64.net 的 5 个、Trex 的 2 个、level66 的 2 个，以及 Google 和 Cloudflare 各 2 个。`provider_services` 保存服务来源、解析器地址或原官方主机名、公开 NAT64 前缀或范围，以及能力与运行状态。level66 公布的 `2001:67c:2960:6464::/96` 也进入完整静态前缀目录。
+
+Trex 只公布 NAT64 可能使用的 `2001:67c:2b0::/48` 范围，并明确说明出口可能变化；目录不将这个 /48 猜成可直接拼接 IPv4 的 /96。ZTVI 官方页面公布 `dns64.fm2.ztvi.org`、`dns64.abq.ztvi.org`、`dns64.cmi.ztvil.org` 三个主机名，没有公布固定 /96。目录保留页面原拼写，标记动态服务；不把本次解析得到的短 TTL 地址永久写进代码，不将可能写错或不可解析的第三个主机名猜改后启用。
+
+`danwin_service_mappings` 完整保存 Danwin 页面公布的 **8 个不同 IPv6 地址**及全部域名别名，包括 codeload、ghcr、各语言包仓库、uploads、GitHub 资产与图片等；`danwin_mappings` 与 `domains` 仍保持原先实际管理的三个域名。补齐目录不会把所有资产域名都新增到系统 hosts，也不会影响其他菜单的 DNS。
+
+完整保存服务资料与选择运行入口是两件操作。`fallback_dns64_servers` 明确保存当前已接入本助手验证流程的 nat64.net 五个解析器；`accepted_nat64_prefixes` 仍保存原经过限制的动态及静态范围。Trex、level66、ZTVI 作为完整官方资料保存，其中本版尚未接入备用查询的服务明确标记 `fallback_enabled: false`，不因目录变多就自动扩大网络请求范围。DNS-only 服务不能用于没有自有 NAT64 的 VPS。目录完整时无需为了补齐它而逐一查询、测试所有服务；只有实际准备采用的入口才需要 HTTPS 验证。
+
+旧 schema 1 的六字段目录和它的历史备份继续能只读校验、原样恢复。新增能力表若存在，必须与本版本固定目录一致；不能通过修改目录把 DNS-only 标成可用公网出口或添加未知运行服务。重新开启并确认补齐时保留旧缓存的 TTL、冷却状态、机器归属和历史，备份仍只在相关实际变更发生时创建并保留最新五份。
+
+候选文件为 `/var/lib/reality-site/github-ipv6-candidates.json`，权限 `0600`。其中保存固定来源链接、三个受管域名、完整解析器与前缀资料目录、运行解析器白名单、实时解析得到的 API 候选、上次成功地址及有限失败状态。DNS 采用带 TTL 的答案；沿有限 CNAME 链读取 AAAA，缓存有效期不超过 DNS TTL 或五分钟。运行查询只接受已列允许前缀内嵌的公网 IPv4，并由该实时 IPv4 生成原四个静态 NAT64 备用候选，不固定 GitHub 的 IPv4。
 
 当前入口失败时，先尝试仍有效且不在冷却期的缓存，成功便停止，避免每次遍历全部解析器。没有可用缓存才按需查询固定 DNS64。已知属于同一网关的动态和静态前缀按组去重；`403/429` 暂停该组至少 60 秒，若响应含明确的额度重置时间，最多保守等待一小时；无 HTTP 回执的连接错误使用 30 秒冷却。不同组仍可能共享出口，不能保证所有入口都能避开配额。备用 API 尝试仍有六次上限，不含主入口请求。
 
