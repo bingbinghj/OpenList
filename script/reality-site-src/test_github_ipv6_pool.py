@@ -5,9 +5,10 @@ import copy
 import json
 import time
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
-from test_github_ipv6 import DynamicFixture, ORIGINAL, g, host
+from test_github_ipv6 import DynamicFixture, ORIGINAL, b, g, host
 
 
 class PoolParsingTests(unittest.TestCase):
@@ -149,6 +150,296 @@ class PoolOperationTests(DynamicFixture):
         self.assertEqual(g.read_source(self.manager.pool_path, private=True)[1], identity)
         self.assertEqual(len(self.histories()), 1)
         self.assertEqual(self.dns_providers(), [])
+
+
+class PoolCatalogueOperationTests(DynamicFixture):
+    """目录本身的真实变更独立确认/备份，受管 hosts 与取消状态保持。"""
+
+    def protected_sources(self):
+        paths = [self.paths.at("/etc/hosts"), self.paths.at("/etc/nsswitch.conf"), self.manager.receipt]
+        template = self.paths.at("/etc/cloud/templates/hosts.debian.tmpl")
+        if template.exists():
+            paths.append(template)
+        return {str(path): g.read_source(path, private=path == self.manager.receipt) for path in paths}
+
+    def established_without_catalogue(self):
+        self.enable()
+        self.manager.pool_path.unlink()
+        self.model.calls.clear()
+        self.prompts.clear()
+        return self.protected_sources()
+
+    def old_catalogue(self):
+        pool = json.loads(self.manager.pool_path.read_text("utf-8"))
+        pool["catalogue"]["dns64_servers"] = list(g.DNS64_SERVERS[:3])
+        pool["catalogue"]["static_nat64_prefixes"] = []
+        pool["catalogue"]["accepted_nat64_prefixes"] = [str(value) for value in g.NAT64_PREFIXES[:3]]
+        pool["candidates"] = [{"address": self.model.dns_answers[0], "provider": g.DNS64_SERVERS[0],
+                               "expires_at": int(time.time()) - 1}]
+        host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
+        return pool
+
+    def catalogue_ref(self):
+        return next(row.ref for row in self.histories()
+                    if self.store.read(row.ref).payload.get("kind") == g.POOL_BACKUP_KIND)
+
+    def coordinator(self):
+        registry = b.FeatureRegistry(self.store.features.values())
+        g.register_handlers(registry, self.deployment, self.native)
+        return b.RestoreCoordinator(self.store, registry)
+
+    def test_explicit_enable_builds_missing_directory_without_rewriting_valid_hosts(self):
+        sources = self.established_without_catalogue()
+        result = self.enable()
+        pool = json.loads(self.manager.pool_path.read_text("utf-8"))
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(pool["catalogue"], g.candidate_catalogue())
+        self.assertEqual(pool["candidates"], [])
+        self.assertEqual(pool["last_success"], g.MAPPINGS[0][1])
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.dns_providers(), [])
+        self.assertEqual(len(self.histories()), 2)
+        self.assertIsNone(self.store.read(self.catalogue_ref()).payload["pool"])
+        self.assertTrue(any("候选目录" in prompt for prompt in self.prompts))
+
+    def test_cancel_missing_directory_leaves_every_source_and_history_unchanged(self):
+        sources = self.established_without_catalogue()
+        result = self.manager.setup(enable=True)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(len(self.histories()), 1)
+        self.assertEqual(self.dns_providers(), [])
+
+    def test_old_directory_is_upgraded_and_backed_up_without_refreshing_expired_ttl(self):
+        self.enable()
+        old = self.old_catalogue()
+        sources = self.protected_sources()
+        self.model.calls.clear()
+        self.enable()
+        current = json.loads(self.manager.pool_path.read_text("utf-8"))
+        self.assertEqual(current["catalogue"], g.candidate_catalogue())
+        self.assertEqual(current["candidates"], old["candidates"])
+        self.assertEqual(self.store.read(self.catalogue_ref()).payload["pool"], old)
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.dns_providers(), [])
+
+    def test_cancel_old_directory_preserves_original_bytes_without_new_backup(self):
+        self.enable()
+        self.old_catalogue()
+        before = g.read_source(self.manager.pool_path, private=True)
+        result = self.manager.setup(enable=True)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(g.read_source(self.manager.pool_path, private=True), before)
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_complete_directory_noop_does_not_rewrite_last_success_or_runtime_cache(self):
+        self.enable()
+        pool = json.loads(self.manager.pool_path.read_text("utf-8"))
+        pool["last_success"] = self.model.dns_answers[0]
+        host.write(self.manager.pool_path, json.dumps(pool, indent=2), mode=0o600)
+        before = g.read_source(self.manager.pool_path, private=True)
+        sources = self.protected_sources()
+        self.prompts.clear()
+        result = self.manager.setup(enable=True)
+        self.assertEqual(result["status"], "unchanged")
+        self.assertEqual(g.read_source(self.manager.pool_path, private=True), before)
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_second_enable_after_directory_creation_is_idempotent(self):
+        self.established_without_catalogue()
+        self.enable()
+        before = g.read_source(self.manager.pool_path, private=True)
+        self.prompts.clear()
+        self.assertEqual(self.manager.setup(enable=True)["status"], "unchanged")
+        self.assertEqual(g.read_source(self.manager.pool_path, private=True), before)
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.histories()), 2)
+
+    def test_complete_directory_noop_rejects_deletion_during_https_check(self):
+        self.enable()
+        sources = self.protected_sources()
+        self.prompts.clear()
+        original_health = self.manager.health
+        def health(*args, **kwargs):
+            result = original_health(*args, **kwargs)
+            if kwargs.get("direct") is False:
+                self.manager.pool_path.unlink()
+            return result
+        # 管理员在只读 HTTPS 期间删除目录；不得按旧快照补写或报告无变化。
+        with patch.object(self.manager, "health", side_effect=health):
+            with self.assertRaises(g.GitHubIPv6Error):
+                self.manager.setup(enable=True)
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_complete_directory_noop_rejects_valid_replacement_during_https_check(self):
+        self.enable()
+        sources = self.protected_sources()
+        self.prompts.clear()
+        original_health = self.manager.health
+        replacement = None
+        def health(*args, **kwargs):
+            nonlocal replacement
+            result = original_health(*args, **kwargs)
+            if kwargs.get("direct") is False:
+                pool = json.loads(self.manager.pool_path.read_text("utf-8"))
+                pool["last_success"] = self.model.dns_answers[0]
+                host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
+                replacement = g.read_source(self.manager.pool_path, private=True)
+            return result
+        # 替换内容本身仍有效，也必须停止并保留管理员的新文件和原有历史。
+        with patch.object(self.manager, "health", side_effect=health):
+            with self.assertRaises(g.GitHubIPv6Error):
+                self.manager.setup(enable=True)
+        self.assertIsNotNone(replacement)
+        self.assertEqual(g.read_source(self.manager.pool_path, private=True), replacement)
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_https_preflight_failure_does_not_create_directory_or_backup(self):
+        sources = self.established_without_catalogue()
+        self.model.http_by_url[g.RAW] = "503"
+        self.model.returncode_by_url[g.RAW] = 22
+        with self.assertRaises(g.GitHubIPv6Error):
+            self.manager.setup(enable=True)
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_confirmation_pool_edit_is_preserved_without_new_backup(self):
+        sources = self.established_without_catalogue()
+        expected = None
+        def confirm(prompt):
+            nonlocal expected
+            pool = copy.deepcopy(self.manager.candidate_pool())
+            pool["last_success"] = self.model.dns_answers[0]
+            host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
+            expected = g.read_source(self.manager.pool_path, private=True)
+            return True
+        self.native.confirm_yes_no = confirm
+        with self.assertRaises(g.GitHubIPv6Error):
+            self.manager.setup(enable=True)
+        self.assertEqual(g.read_source(self.manager.pool_path, private=True), expected)
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_confirmation_hosts_edit_stops_directory_write_before_backup(self):
+        self.established_without_catalogue()
+        path = self.paths.at("/etc/hosts")
+        def confirm(prompt):
+            host.write(path, path.read_text("utf-8") + "203.0.113.75 administrator.example\n")
+            return True
+        self.native.confirm_yes_no = confirm
+        with self.assertRaises(g.GitHubIPv6Error):
+            self.manager.setup(enable=True)
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertIn("administrator.example", path.read_text("utf-8"))
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_confirmed_health_failure_leaves_missing_directory_and_history_untouched(self):
+        sources = self.established_without_catalogue()
+        def confirm(prompt):
+            self.model.http_by_url[g.RAW] = "503"
+            self.model.returncode_by_url[g.RAW] = 22
+            return True
+        self.native.confirm_yes_no = confirm
+        with self.assertRaises(g.GitHubIPv6Error):
+            self.manager.setup(enable=True)
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_postwrite_verification_failure_rolls_back_only_candidate_file(self):
+        sources = self.established_without_catalogue()
+        with patch.object(self.manager, "verify_pool", side_effect=g.GitHubIPv6Error("fixture verify failure")):
+            with self.assertRaises(g.GitHubIPv6Error):
+                self.enable()
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.histories()[0].manifest["status"], "failed")
+
+    def test_directory_update_keeps_cloud_init_template_and_runtime_identities(self):
+        self.cloud()
+        sources = self.established_without_catalogue()
+        self.enable()
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.dns_providers(), [])
+
+    def test_candidate_backup_restore_deletes_only_previously_absent_file(self):
+        sources = self.established_without_catalogue()
+        self.enable()
+        ref = self.catalogue_ref()
+        self.model.calls.clear()
+        with patch.object(g.GitHubIPv6Manager, "lock", new=lambda _: nullcontext()):
+            coordinator = self.coordinator()
+            result = coordinator.restore(coordinator.prepare(ref), approved=True)
+        self.assertEqual(result["status"], "restored")
+        self.assertFalse(self.manager.pool_path.exists())
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(len(self.histories()), 3)
+        self.assertEqual(self.model.calls, [])
+
+    def test_candidate_backup_restore_preserves_old_directory_and_expired_ttl(self):
+        self.enable()
+        old = self.old_catalogue()
+        self.enable()
+        sources = self.protected_sources()
+        ref = self.catalogue_ref()
+        self.model.calls.clear()
+        with patch.object(g.GitHubIPv6Manager, "lock", new=lambda _: nullcontext()):
+            coordinator = self.coordinator()
+            coordinator.restore(coordinator.prepare(ref), approved=True)
+        self.assertEqual(json.loads(self.manager.pool_path.read_text("utf-8")), old)
+        self.assertEqual(self.protected_sources(), sources)
+        self.assertEqual(self.model.calls, [])
+
+    def test_candidate_restore_cas_rejects_external_edit_without_second_backup(self):
+        self.established_without_catalogue()
+        self.enable()
+        ref = self.catalogue_ref()
+        with patch.object(g.GitHubIPv6Manager, "lock", new=lambda _: nullcontext()):
+            coordinator = self.coordinator()
+            prepared = coordinator.prepare(ref)
+            pool = json.loads(self.manager.pool_path.read_text("utf-8"))
+            pool["last_success"] = self.model.dns_answers[0]
+            host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
+            before = g.read_source(self.manager.pool_path, private=True)
+            with self.assertRaises(b.BackupError):
+                coordinator.restore(prepared, approved=True)
+        self.assertEqual(g.read_source(self.manager.pool_path, private=True), before)
+        self.assertEqual(len(self.histories()), 2)
+
+    def test_candidate_restore_rejects_unknown_path_kind_service_and_machine(self):
+        self.enable()
+        payload = self.manager.capture_pool()[0]
+        mutations = []
+        for key, value in (("path", "/etc/passwd"), ("kind", "arbitrary-file"), ("machine", "f" * 64)):
+            candidate = copy.deepcopy(payload)
+            candidate[key] = value
+            mutations.append(candidate)
+        candidate = copy.deepcopy(payload)
+        candidate["pool"]["catalogue"]["dns64_servers"].append("2001:db8::1")
+        mutations.append(candidate)
+        for candidate in mutations:
+            with self.subTest(candidate=candidate), self.assertRaises(g.GitHubIPv6Error):
+                self.manager.prepare_pool_restore(candidate)
+        self.assertEqual(len(self.histories()), 1)
+
+    def test_repeated_real_directory_updates_retain_only_latest_five_related_backups(self):
+        self.enable()
+        for _ in range(6):
+            self.old_catalogue()
+            self.enable()
+        self.assertEqual(len(self.histories()), 5)
+        self.assertTrue(all(self.store.read(row.ref).payload["kind"] == g.POOL_BACKUP_KIND
+                            for row in self.histories()))
 
 
 if __name__ == "__main__":

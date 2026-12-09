@@ -8,9 +8,10 @@ API 共享出口限额或连接失败时，仅为 api.github.com 显式查询固
 DNS64 服务并验证有限 NAT64 候选。任何地址都必须完成 API、官方 raw
 脚本和 SHA256SUMS 的正常 TLS 验证，写入后再经系统 NSS 验证同一链路。
 
-备份只包含这三个域名的有限映射和本功能的取消状态。恢复重新读取
-当前 hosts/Cloud-init 模板，保留其他域名、主机名、注释及管理员编辑；
-绝不把旧的 /etc/hosts 整文件覆盖回去。
+映射备份只包含这三个域名的有限映射和本功能的取消状态；独立的
+候选目录备份只包含本机固定候选文件。恢复重新读取实际来源，保留
+其他域名、主机名、注释及管理员编辑，保留缓存原有到期时间；绝不把
+旧的 /etc/hosts 整文件覆盖回去，也不重新解析或验证候选目录中的地址。
 """
 from __future__ import annotations
 
@@ -66,6 +67,7 @@ NAT64_PREFIXES = tuple(ipaddress.IPv6Network(value) for value in (
 # 避免故障服务返回大量地址时把一个菜单动作拖成长时间无反馈的重试。
 MAX_FALLBACK_ATTEMPTS = 6
 POOL_SCHEMA = 1
+POOL_BACKUP_KIND = "github-candidate-pool"
 MAX_POOL_CANDIDATES = 32
 MAX_CACHE_TTL = 300
 POOL_SOURCES = ("https://danwin1210.de/github-ipv6-proxy.php",
@@ -78,6 +80,58 @@ def candidate_catalogue():
             "static_nat64_prefixes": [str(value) for value in STATIC_NAT64_PREFIXES],
             "accepted_nat64_prefixes": [str(value) for value in NAT64_PREFIXES],
             "danwin_mappings": enabled_entries(), "domains": list(DOMAINS)}
+
+
+def validate_pool_catalogue(value):
+    """只迁移官方有限目录的旧子集，未知 DNS、前缀或域名仍拒绝。
+
+    旧目录允许缺少后来增加的已知项；它不能指定额外查询服务，也不能
+    修改三个受管域名或 Danwin 映射。归一只发生在内存，确认前不落盘。
+    """
+    current = candidate_catalogue()
+    if (not isinstance(value, dict) or set(value) != set(current) or
+            value["domains"] != current["domains"] or
+            value["danwin_mappings"] != current["danwin_mappings"]):
+        raise GitHubIPv6Error("GitHub 候选配置与固定服务目录不兼容。")
+    for key in ("sources", "dns64_servers", "static_nat64_prefixes", "accepted_nat64_prefixes"):
+        rows = value[key]
+        if (not isinstance(rows, list) or not all(isinstance(row, str) for row in rows) or
+                len(rows) > len(current[key]) or len(set(rows)) != len(rows) or
+                any(row not in current[key] for row in rows) or
+                (key in ("sources", "dns64_servers") and not rows)):
+            raise GitHubIPv6Error("GitHub 候选配置与固定服务目录不兼容。")
+    return copy.deepcopy(value)
+
+
+def validate_pool_value(saved, machine):
+    """校验私有目录/缓存和有限恢复 payload，共用相同的域名及地址边界。"""
+    keys = {"owner", "schema", "machine", "catalogue", "candidates", "failures", "last_success"}
+    if (not isinstance(saved, dict) or set(saved) != keys or saved["owner"] != OWNER or
+            type(saved["schema"]) is not int or saved["schema"] != POOL_SCHEMA or
+            saved["machine"] != machine or not isinstance(saved["candidates"], list) or
+            len(saved["candidates"]) > MAX_POOL_CANDIDATES or
+            not isinstance(saved["failures"], dict) or len(saved["failures"]) > MAX_POOL_CANDIDATES + 1):
+        raise GitHubIPv6Error("GitHub 候选配置与本机或固定服务目录不兼容。")
+    validate_pool_catalogue(saved["catalogue"])
+    now = int(time.time())
+    for row in saved["candidates"]:
+        if (not isinstance(row, dict) or set(row) != {"address", "provider", "expires_at"} or
+                not approved_api_address(row.get("address", "")) or row["address"] == MAPPINGS[0][1] or
+                row["provider"] not in DNS64_SERVERS or type(row["expires_at"]) is not int or
+                not 0 <= row["expires_at"] <= now + MAX_CACHE_TTL):
+            raise GitHubIPv6Error("GitHub 候选缓存包含未知地址、解析器或有效期。")
+    if len({row["address"] for row in saved["candidates"]}) != len(saved["candidates"]):
+        raise GitHubIPv6Error("GitHub 候选缓存的地址重复。")
+    for address, row in saved["failures"].items():
+        if (not approved_api_address(address) or not isinstance(row, dict) or
+                set(row) != {"retry_at", "http_status", "curl_status", "ssl_verify_result"} or
+                type(row["retry_at"]) is not int or not 0 <= row["retry_at"] <= now + 3600 or
+                any(value is not None and (type(value) is not int or value < 0 or value > 99999)
+                    for key, value in row.items() if key != "retry_at")):
+            raise GitHubIPv6Error("GitHub 候选失败记录包含未知字段。")
+    if saved["last_success"] is not None and not approved_api_address(saved["last_success"]):
+        raise GitHubIPv6Error("GitHub 候选的上次成功地址无效。")
+    return copy.deepcopy(saved)
 
 
 def dns64_answer(output):
@@ -462,6 +516,14 @@ class Plan:
                       "identity": self.identity, "receipt_before": self.receipt_before})
 
 
+@dataclass(frozen=True)
+class PoolPlan:
+    before: dict
+    candidate: dict
+    identity: dict
+    original_text: str | None
+
+
 class GitHubIPv6Manager:
     def __init__(self, deployment, host, *, backup_store=None):
         self.deployment, self.host = deployment, host
@@ -473,6 +535,7 @@ class GitHubIPv6Manager:
         self.dependencies_changed = False
         self.pool_work = None
         self.pool_identity = None
+        self.pool_snapshot = None
 
     def say(self, value):
         self.host.say(value)
@@ -480,47 +543,85 @@ class GitHubIPv6Manager:
     def candidate_pool(self):
         """缓存仅影响确认前择址，不参与 apply/verify/restore 的固定目标。
 
-        候选文件是可重建的解析/连通元数据，不是恢复 payload。严格绑定
-        本机、固定服务目录和有限字段；损坏或被替换时停止，不扩大域名。
+        官方旧目录子集只在内存补齐。明确开启后才能写完整目录；损坏、
+        未知服务或其他 VPS 的配置仍停止，不能借迁移扩大查询范围。
         """
         if self.pool_work is not None:
             return self.pool_work
-        machine = hashlib.sha256(read_source(self.paths.at("/etc/machine-id"))[0].strip().encode("ascii")).hexdigest()
-        text, self.pool_identity = read_source(self.pool_path, optional=True, private=True)
+        before, identity, text = self.capture_pool()
+        machine = before["machine"]
+        self.pool_snapshot = (before, identity, text)
+        self.pool_identity = identity["pool"]
         pool = {"owner": OWNER, "schema": POOL_SCHEMA, "machine": machine,
                 "catalogue": candidate_catalogue(), "candidates": [], "failures": {},
                 "last_success": None}
-        if text:
-            try:
-                saved = json.loads(text)
-            except ValueError as error:
-                raise GitHubIPv6Error("GitHub 候选配置不是有效 JSON，未使用未知缓存。") from error
-            if (not isinstance(saved, dict) or set(saved) != set(pool) or
-                    saved["owner"] != OWNER or type(saved["schema"]) is not int or saved["schema"] != POOL_SCHEMA or
-                    saved["machine"] != machine or saved["catalogue"] != pool["catalogue"] or
-                    not isinstance(saved["candidates"], list) or len(saved["candidates"]) > MAX_POOL_CANDIDATES or
-                    not isinstance(saved["failures"], dict) or len(saved["failures"]) > MAX_POOL_CANDIDATES + 1):
-                raise GitHubIPv6Error("GitHub 候选配置与本机或固定服务目录不兼容。")
-            for row in saved["candidates"]:
-                if (not isinstance(row, dict) or set(row) != {"address", "provider", "expires_at"} or
-                        not approved_api_address(row.get("address", "")) or
-                        row["address"] == MAPPINGS[0][1] or row["provider"] not in DNS64_SERVERS or
-                        type(row["expires_at"]) is not int or not 0 <= row["expires_at"] <= int(time.time()) + MAX_CACHE_TTL):
-                    raise GitHubIPv6Error("GitHub 候选缓存包含未知地址、解析器或有效期。")
-            if len({row["address"] for row in saved["candidates"]}) != len(saved["candidates"]):
-                raise GitHubIPv6Error("GitHub 候选缓存的地址重复。")
-            for address, row in saved["failures"].items():
-                if (not approved_api_address(address) or not isinstance(row, dict) or
-                        set(row) != {"retry_at", "http_status", "curl_status", "ssl_verify_result"} or
-                        type(row["retry_at"]) is not int or not 0 <= row["retry_at"] <= int(time.time()) + 3600 or
-                        any(value is not None and (type(value) is not int or value < 0 or value > 99999)
-                            for key, value in row.items() if key != "retry_at")):
-                    raise GitHubIPv6Error("GitHub 候选失败记录包含未知字段。")
-            if saved["last_success"] is not None and not approved_api_address(saved["last_success"]):
-                raise GitHubIPv6Error("GitHub 候选的上次成功地址无效。")
-            pool = saved
+        if before["pool"] is not None:
+            pool = copy.deepcopy(before["pool"])
+            pool["catalogue"] = candidate_catalogue()
         self.pool_work = pool
         return pool
+
+    def capture_pool(self):
+        """固定候选路径与 machine-id 的只读快照，不创建文件或目录。"""
+        machine_text, machine_identity = read_source(self.paths.at("/etc/machine-id"))
+        machine_value = machine_text.strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", machine_value) or machine_value == "0" * 32:
+            raise GitHubIPv6Error("本机 machine-id 缺失或无效，无法绑定候选配置。")
+        machine = hashlib.sha256(machine_value.encode("ascii")).hexdigest()
+        text, pool_identity = read_source(self.pool_path, optional=True, private=True)
+        pool = None
+        if text is not None:
+            try:
+                pool = validate_pool_value(json.loads(text), machine)
+            except ValueError as error:
+                raise GitHubIPv6Error("GitHub 候选配置不是有效 JSON，未使用未知缓存。") from error
+        payload = {"owner": OWNER, "schema": POOL_SCHEMA, "kind": POOL_BACKUP_KIND,
+                   "machine": machine, "pool": pool}
+        return payload, {"machine": machine_identity, "pool": pool_identity}, text
+
+    def needs_pool_catalogue(self):
+        self.candidate_pool()
+        saved = self.pool_snapshot[0]["pool"]
+        return saved is None or saved["catalogue"] != candidate_catalogue()
+
+    def prepare_pool_update(self, active):
+        """hosts 有效时，目录缺失/旧也属于实际配置变更，单独确认及备份。"""
+        active = validate_active(active)
+        pool = copy.deepcopy(self.candidate_pool())
+        pool["last_success"] = active[0]["address"]
+        before, identity, text = self.pool_snapshot
+        candidate = copy.deepcopy(before)
+        candidate["pool"] = validate_pool_value(pool, before["machine"])
+        return PoolPlan(copy.deepcopy(before), candidate, copy.deepcopy(identity), text)
+
+    def validate_pool_payload(self, payload):
+        if (not isinstance(payload, dict) or set(payload) != {"owner", "schema", "kind", "machine", "pool"} or
+                payload["owner"] != OWNER or type(payload["schema"]) is not int or
+                payload["schema"] != POOL_SCHEMA or payload["kind"] != POOL_BACKUP_KIND or
+                not isinstance(payload["machine"], str) or not re.fullmatch(r"[0-9a-f]{64}", payload["machine"])):
+            raise GitHubIPv6Error("GitHub 候选目录备份不在固定配置范围内。")
+        result = copy.deepcopy(payload)
+        if result["pool"] is not None:
+            result["pool"] = validate_pool_value(result["pool"], result["machine"])
+        return result
+
+    def prepare_pool_restore(self, payload):
+        before, identity, text = self.capture_pool()
+        candidate = self.validate_pool_payload(payload)
+        if candidate["machine"] != before["machine"]:
+            raise GitHubIPv6Error("GitHub 候选目录备份属于不同的 VPS。")
+        return PoolPlan(before, candidate, identity, text)
+
+    def assert_pool_current(self, plan=None):
+        """目录事务核对计划；无变化分支也核对本轮初始目录及机器身份。"""
+        if plan is None:
+            self.candidate_pool()
+            expected, expected_identity, _ = self.pool_snapshot
+        else:
+            expected, expected_identity = plan.before, plan.identity
+        before, identity, _ = self.capture_pool()
+        if before != expected or identity != expected_identity:
+            raise GitHubIPv6Error("确认期间候选配置或 machine-id 已改变，未覆盖。")
 
     def remember_failure(self, address, error):
         pool, now = self.candidate_pool(), int(time.time())
@@ -572,9 +673,34 @@ class GitHubIPv6Manager:
         """
         if self.pool_work is None:
             return
-        self.pool_path.parent.mkdir(parents=True, exist_ok=True)
-        if read_source(self.pool_path, optional=True, private=True)[1] != self.pool_identity:
+        _, self.pool_identity = self.write_pool_value(self.pool_work, expected=self.pool_identity)
+
+    def write_pool_value(self, value, *, expected, raw_text=None):
+        """候选文件固定为 root/0600，原子提交前后 CAS；恢复不接受任意路径。
+
+        None 只表示恢复到原先没有候选文件的状态。失败回撤可使用本轮
+        已校验的原始 JSON 字节，保留管理员原来的排版，不执行其内容。
+        """
+        current_text, current_identity = read_source(self.pool_path, optional=True, private=True)
+        if current_identity != expected:
             raise GitHubIPv6Error("候选缓存被其他操作修改，未覆盖。")
+        if value is None:
+            if raw_text is not None:
+                raise GitHubIPv6Error("不存在的候选配置不能携带文件内容。")
+            if current_text is not None:
+                self.pool_path.unlink()
+            result = read_source(self.pool_path, optional=True, private=True)
+            if result[0] is not None:
+                raise GitHubIPv6Error("候选配置删除后出现外部版本，未继续删除。")
+            return result
+        machine = hashlib.sha256(read_source(self.paths.at("/etc/machine-id"))[0].strip().encode("ascii")).hexdigest()
+        value = validate_pool_value(value, machine)
+        text = _canonical(value).decode("utf-8") if raw_text is None else raw_text
+        if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_FILE or json.loads(text) != value:
+            raise GitHubIPv6Error("候选配置提交内容与有限目标不一致。")
+        if current_text == text:
+            return current_text, current_identity
+        self.pool_path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix=".reality-github-pool-", dir=self.pool_path.parent)
         temporary = Path(temporary)
         try:
@@ -583,17 +709,82 @@ class GitHubIPv6Manager:
             else:
                 temporary.chmod(0o600)
             with os.fdopen(descriptor, "wb") as stream:
-                stream.write(_canonical(self.pool_work))
+                stream.write(text.encode("utf-8"))
                 stream.flush()
                 os.fsync(stream.fileno())
-            if read_source(self.pool_path, optional=True, private=True)[1] != self.pool_identity:
+            if read_source(self.pool_path, optional=True, private=True)[1] != expected:
                 raise GitHubIPv6Error("候选缓存在提交期间改变，未覆盖。")
             os.replace(temporary, self.pool_path)
         finally:
             temporary.unlink(missing_ok=True)
-        text, self.pool_identity = read_source(self.pool_path, private=True)
-        if text != _canonical(self.pool_work).decode("utf-8"):
+        actual_text, actual_identity = read_source(self.pool_path, private=True)
+        if actual_text != text:
             raise GitHubIPv6Error("候选缓存写入后未读回一致。")
+        return actual_text, actual_identity
+
+    def verify_pool(self, plan, *, expected=None):
+        current, identity, _ = self.capture_pool()
+        if (current != plan.candidate or identity["machine"] != plan.identity["machine"] or
+                (expected is not None and identity["pool"] != expected)):
+            raise GitHubIPv6Error("GitHub 候选目录未从实际配置读回一致。")
+        return True
+
+    def apply_pool(self, plan, *, approved=False, operation="enable-catalogue", hosts_plan=None):
+        """目录独立事务：确认、复核、相关备份、写入与读回，不重写 hosts。
+
+        取消和预检失败没有永久写入。提交后的故障只回撤仍属于本轮的
+        候选文件；管理员并发编辑会保留，并用受保护历史记录未决状态。
+        """
+        if approved is not True:
+            return {"status": "cancelled", "unchanged": True}
+        self.assert_pool_current(plan)
+        if plan.before == plan.candidate:
+            return {"status": "unchanged", "unchanged": True}
+        if hosts_plan is not None:
+            self.assert_current(hosts_plan)
+            self.health(direct=False, active=hosts_plan.candidate["state"]["active"])
+            self.assert_current(hosts_plan)
+        self.assert_pool_current(plan)
+        history = self.store.create(FEATURE, plan.before,
+            summary=("GitHub IPv6 候选目录；hosts、模板及取消回执保持。",),
+            operation=operation) if self.store is not None else None
+        context = self.store.native_operation(history) if history else nullcontext()
+        written = None
+        with context as scope:
+            try:
+                self.assert_pool_current(plan)
+                if hosts_plan is not None:
+                    self.assert_current(hosts_plan)
+                written = self.write_pool_value(plan.candidate["pool"], expected=plan.identity["pool"])
+                self.verify_pool(plan, expected=written[1])
+                if hosts_plan is not None:
+                    self.assert_current(hosts_plan)
+            except BaseException as error:
+                try:
+                    current = read_source(self.pool_path, optional=True, private=True)
+                    if written is None:
+                        if current[1] != plan.identity["pool"]:
+                            raise GitHubIPv6Error("候选提交状态不明或出现管理员的新文件。")
+                    else:
+                        if current != written:
+                            raise GitHubIPv6Error("候选文件已被管理员修改，未覆盖。")
+                        self.write_pool_value(plan.before["pool"], expected=written[1], raw_text=plan.original_text)
+                        if self.capture_pool()[0] != plan.before:
+                            raise GitHubIPv6Error("候选配置局部回撤未确认。")
+                except BaseException as rollback_error:
+                    if history:
+                        self.store.finish(scope.record, status="recovery_pending",
+                            result={"verified": False, "error_type": type(error).__name__})
+                    raise GitHubIPv6Error("GitHub 候选目录回撤未确认；保留备份及外部编辑。") from rollback_error
+                if history:
+                    self.store.finish(scope.record, status="failed", result={"rolled_back": written is not None})
+                raise
+            if history:
+                self.store.finish(scope.record, status="complete", result={"candidate_config_verified": True})
+        self.pool_identity = written[1]
+        self.pool_work, self.pool_snapshot = None, None
+        return {"status": "active" if operation == "enable-catalogue" else "restored", "verified": True,
+                "changes": {"candidate_config_verified": True, "hosts_changed": False}}
 
     @contextmanager
     def lock(self):
@@ -1172,10 +1363,13 @@ class GitHubIPv6Manager:
         with self.lock():
             self.dependencies_changed = False
             # 每次菜单重新读实际候选文件，不沿用上次对象的旧缓存/身份。
-            self.pool_work, self.pool_identity = None, None
+            self.pool_work, self.pool_identity, self.pool_snapshot = None, None, None
             plan = self.prepare(enable=enable)
             self.say("实际 GitHub hosts 来源：" + ", ".join(plan.before["roles"]))
             if enable:
+                # 即使首选入口已可用，也先只读核对目录是否缺失/旧；不得
+                # 等到 hosts 修改后才发现未知目录或另一台 VPS 的缓存。
+                self.candidate_pool()
                 result = self.health(direct=True, active=plan.candidate["state"]["active"], allow_fallback=True)
                 if self.dependencies_changed:
                     # 原生依赖安装经单独确认后，原预检来源快照不再复用；
@@ -1185,26 +1379,43 @@ class GitHubIPv6Manager:
             if plan.before == plan.candidate:
                 if enable:
                     self.health(direct=False, active=plan.candidate["state"]["active"])
+                    self.assert_current(plan)
+                    # HTTPS 验证会耗时；即使初始目录完整，也不能根据旧内存
+                    # 快照把期间删除/替换过的实际候选文件报告为 unchanged。
+                    self.assert_pool_current()
+                    if self.needs_pool_catalogue():
+                        pool_plan = self.prepare_pool_update(plan.candidate["state"]["active"])
+                        self.say("现有 GitHub 映射有效；候选目录缺失或较旧，本次仅保存完整官方候选目录。")
+                        if self.host.confirm_yes_no("确认保存 GitHub IPv6 候选目录") is not True:
+                            self.say("已取消；未修改候选配置，未创建操作备份。")
+                            return {"status": "cancelled", "unchanged": True}
+                        return self.apply_pool(pool_plan, approved=True, hosts_plan=plan)
+                    self.assert_pool_current()
                 self.say("当前映射与本次目标一致；未修改配置，未创建备份。")
                 return {"status": "unchanged", "unchanged": True}
             self.say("仅处理 api.github.com、github.com、release-assets.githubusercontent.com；保留 HTTPS 校验。")
             if enable and plan.candidate["state"]["active"][0]["address"] != MAPPINGS[0][1]:
                 self.say("已验证 API 备用地址：" + plan.candidate["state"]["active"][0]["address"] +
                          "；其他 GitHub 入口和全局 DNS 保留。")
-            if not self.host.confirm_yes_no("确认" + ("解决 GitHub IPv6 连通" if enable else "取消本功能的 GitHub IPv6 映射")):
+            if self.host.confirm_yes_no("确认" + ("解决 GitHub IPv6 连通" if enable else "取消本功能的 GitHub IPv6 映射")) is not True:
                 self.say("已取消；未修改 hosts、模板或普通 DNS，未创建操作备份。")
                 return {"status": "cancelled", "unchanged": True}
             return self.apply(plan, approved=True, operation="enable" if enable else "disable")
 
 
 def register_handlers(registry, deployment, host, args=None):
-    """受控恢复只采用有限映射；来源迁移和确认期间变更均停止。"""
+    """同一功能区分有限 hosts 与候选目录快照，恢复不扩大固定范围。"""
     if BACKUP_MODULE is None:
         raise GitHubIPv6Error("GitHub 恢复缺少备份协议模块。")
     manager = GitHubIPv6Manager(deployment, host)
     applied = {}
 
     def prepare(payload):
+        if isinstance(payload, dict) and payload.get("kind") == POOL_BACKUP_KIND:
+            current = manager.prepare_pool_restore(payload)
+            return BACKUP_MODULE.RestorePlan(current.before, current.candidate,
+                ("仅恢复本机 GitHub IPv6 候选文件，保留原缓存到期时间。",
+                 "hosts、模板、取消回执及普通 DNS 保持。"), current.identity)
         current = manager.prepare(restore=payload)
         if canonical_enabled(current.candidate) and current.before != current.candidate:
             manager.health(direct=True, active=current.candidate["state"]["active"])
@@ -1213,19 +1424,28 @@ def register_handlers(registry, deployment, host, args=None):
              "其他 hosts 别名、主机名、DNS、WARP 和用户数据保留。"), current.identity)
 
     def apply(plan):
-        current = manager.prepare(restore=plan.candidate)
+        is_pool = isinstance(plan.candidate, dict) and plan.candidate.get("kind") == POOL_BACKUP_KIND
+        current = (manager.prepare_pool_restore(plan.candidate) if is_pool else
+                   manager.prepare(restore=plan.candidate))
         fresh = BACKUP_MODULE.RestorePlan(current.before, current.candidate, plan.summary, current.identity)
         if fresh.fingerprint() != plan.fingerprint():
             raise GitHubIPv6Error("GitHub 恢复前的来源或回执已改变。")
-        result = manager.apply(current, approved=True, operation="restore")
-        applied.update(plan_hash=plan.fingerprint(), current=current)
+        # RestoreCoordinator 已保存恢复前快照；此 manager.store=None，
+        # 不重复创建备份。目录恢复只校验本机受限文件，不发 DNS/HTTPS。
+        result = (manager.apply_pool(current, approved=True, operation="restore") if is_pool else
+                  manager.apply(current, approved=True, operation="restore"))
+        applied.update(plan_hash=plan.fingerprint(), current=current, is_pool=is_pool,
+                       pool_identity=manager.pool_identity)
         return result
 
     def verify(plan, result):
         if (not isinstance(result, dict) or result.get("verified") is not True or
                 applied.get("plan_hash") != plan.fingerprint()):
             return False
-        manager.verify(applied["current"], health=False)
+        if applied.get("is_pool"):
+            manager.verify_pool(applied["current"], expected=applied["pool_identity"])
+        else:
+            manager.verify(applied["current"], health=False)
         return True
 
     registry.register(FEATURE, BACKUP_MODULE.RestoreHandler(prepare, apply, verify, manager.lock))
