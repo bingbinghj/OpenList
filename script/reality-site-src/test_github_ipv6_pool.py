@@ -77,7 +77,8 @@ class PoolOperationTests(DynamicFixture):
         pool = json.loads(self.manager.pool_path.read_text("utf-8"))
         for row in pool["candidates"]:
             row["expires_at"] = int(time.time()) - 1
-        host.write(self.manager.pool_path, json.dumps(pool))
+        # 模拟管理员修改私有缓存时也保留 0600，避免测试先触发权限拒绝。
+        host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
         self.model.calls.clear()
         self.quota(address=first)
         self.enable()
@@ -92,7 +93,7 @@ class PoolOperationTests(DynamicFixture):
         old_address = self.model.dns_answers[1]
         pool["failures"][old_address] = {"retry_at": int(time.time()) + 120,
             "http_status": 403, "curl_status": 22, "ssl_verify_result": 0}
-        host.write(self.manager.pool_path, json.dumps(pool))
+        host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
         self.model.calls.clear()
         self.quota(address=first)
         self.enable()
@@ -113,7 +114,7 @@ class PoolOperationTests(DynamicFixture):
         self.quota()
         pool = copy.deepcopy(self.manager.candidate_pool())
         pool["catalogue"]["dns64_servers"].append("2001:db8::1")
-        host.write(self.manager.pool_path, json.dumps(pool))
+        host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
         self.manager.pool_work = None
         with self.assertRaisesRegex(g.GitHubIPv6Error, "固定服务目录"):
             self.manager.health(direct=True, allow_fallback=True)
@@ -128,7 +129,7 @@ class PoolOperationTests(DynamicFixture):
             self.prompts.append(prompt)
             pool = copy.deepcopy(self.manager.candidate_pool())
             pool["last_success"] = g.MAPPINGS[0][1]
-            host.write(self.manager.pool_path, json.dumps(pool))
+            host.write(self.manager.pool_path, json.dumps(pool), mode=0o600)
             expected = self.manager.pool_path.read_bytes()
             return True
         self.native.confirm_yes_no = confirm
