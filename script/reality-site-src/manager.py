@@ -42,7 +42,7 @@ try:
 except ImportError:  # Windows 只运行本地纯函数/mock 测试，正式管理仍要求 Linux。
     fcntl = None
 
-VERSION = "1.9.3"
+VERSION = "1.9.4"
 # 维护源码保持可直接解析；生成器把独立助手完整注入各自的字符串常量。
 # 正式单文件 .sh 不需要从网络下载第二个 Python 文件。
 MONTHLY_RESET_SOURCE = ""
@@ -56,7 +56,11 @@ SUI_RESTORE_SOURCE = ""
 HOST_RESTORE_SOURCE = ""
 NETWORK_RESTORE_SOURCE = ""
 GITHUB_IPV6_SOURCE = ""
+IPV6_ADDRESS_SOURCE = ""
 ACTIVE_OPERATION_HISTORY = contextvars.ContextVar("reality_site_operation_history", default=None)
+# IPv6 分配只在自己的入口传播网卡、前缀、起始地址和数量；所有值仍由
+# 助手根据本轮原生网络来源校验，手工参数不能绕过服务商权限或地址冲突。
+IPV6_ADDRESS_ARGUMENTS = ("ipv6_interface", "ipv6_prefix", "ipv6_address", "ipv6_count")
 # SOCKS 凭据不放在命令行；这里只传播与本项有关的监听、名称和私有文件路径。
 SOCKS_ARGUMENTS = ("socks_listen", "socks_port", "socks_tag", "socks_username", "socks_server", "socks_password_file")
 # 数值参数以 None 表示未显式提供，由网络助手在独立流程内选择默认值。
@@ -4274,7 +4278,7 @@ def parser():
         "sui-route", "sui-route-remove", "sui-youtube", "sui-youtube-remove",
         "sui-panel-off", "sui-panel-on", "sui-monthly-menu", "sui-monthly-setup",
         "sui-monthly-status", "sui-monthly-stop", "sui-monthly-acknowledge", "sui-socks", "network-tune",
-        "dns-unlock", "dns-normal", "github-ipv6-enable", "github-ipv6-disable", "backup-restore"])
+        "dns-unlock", "dns-normal", "github-ipv6-enable", "github-ipv6-disable", "ipv6-allocate", "backup-restore"])
     result.add_argument("--domain", help="网站域名与 REALITY SNI")
     result.add_argument("--email", help="ACME 账户邮箱")
     result.add_argument("--hostname", type=system_hostname, help="新静态/瞬态主机名；仅用于 hostname 动作，未提供时交互输入")
@@ -4312,6 +4316,10 @@ def parser():
     result.add_argument("--dns-servers", help="DNS 动作的完整新 IPv4/IPv6 上游列表，逗号分隔；缺少时交互输入")
     result.add_argument("--dns-interface", help="DNS 动作要修改的当前默认路由接口；多默认路由时须明确选择")
     result.add_argument("--dns-sui-tags", help="DNS 动作要修改的当前显式 S-UI DNS server tag；缺少时回车全选实时列表")
+    result.add_argument("--ipv6-interface", help="IPv6 分配的实际网卡；缺少时读取出口与 Preferred 地址，多个候选才询问")
+    result.add_argument("--ipv6-prefix", help="服务商允许使用的完整公网 /64；缺少时从原生接口检测，仍需最终确认权限")
+    result.add_argument("--ipv6-address", help="IPv6 分配起始地址；缺少时交互输入，回车选择当前前缀内的空闲地址")
+    result.add_argument("--ipv6-count", type=int, help="本次连续分配数量 1–32；缺少时交互，默认 1，累计最多管理 256 个")
     result.add_argument("--socks-listen", help="SOCKS5 本机监听 IP；未提供时交互，默认 127.0.0.1")
     result.add_argument("--socks-port", type=port, help="SOCKS5 独立 TCP 端口；未提供时交互，默认 1080")
     result.add_argument("--socks-tag", help="新 SOCKS5 入站唯一标签；未提供时交互")
@@ -4425,6 +4433,11 @@ def network_restore_module():
 
 def github_ipv6_module():
     return bundled_helper("GITHUB_IPV6_SOURCE", "github-ipv6.py", {"BACKUP_MODULE": backup_module()})
+
+
+def ipv6_address_module():
+    """从单文件加载完整 IPv6 助手，使用同版本受控备份及恢复实现。"""
+    return bundled_helper("IPV6_ADDRESS_SOURCE", "ipv6-address.py", {"BACKUP_MODULE": backup_module()})
 
 
 def operation_backup_store(paths):
@@ -4546,7 +4559,8 @@ def restore_backups(deployment, args):
     module = backup_module()
     store = operation_backup_store(deployment.paths)
     registry = module.FeatureRegistry()
-    for helper in (dns_module(), github_ipv6_module(), sui_restore_module(), host_restore_module(), network_restore_module()):
+    for helper in (dns_module(), github_ipv6_module(), ipv6_address_module(), sui_restore_module(),
+                   host_restore_module(), network_restore_module()):
         helper.register_handlers(registry, deployment, sys.modules[__name__], args)
     return module.RestoreMenu(store, registry, ask=ask, say=say, confirmer=confirm_yes_no).run()
 
@@ -4598,6 +4612,8 @@ def _execute_action(args, *, interactive=False):
     """只执行一项动作；其事务、回滚与 finally 完成后才把控制权交回菜单。"""
     if args.action != "network-tune" and tuning_arguments_supplied(args):
         raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
+    if args.action != "ipv6-allocate" and any(getattr(args, key, None) is not None for key in IPV6_ADDRESS_ARGUMENTS):
+        raise ValueError("--ipv6-* 参数只用于独立 ipv6-allocate 动作。")
     if getattr(args, "hostname", None) is not None and args.action != "hostname":
         raise ValueError("--hostname 只用于 hostname 动作。")
     if args.action != "sui-socks" and any(getattr(args, key, None) is not None for key in SOCKS_ARGUMENTS):
@@ -4635,6 +4651,15 @@ def _execute_action(args, *, interactive=False):
     if args.action not in ("dns-unlock", "dns-normal") and any(getattr(args, key, None) is not None
             for key in ("dns_servers", "dns_interface", "dns_sui_tags")):
         raise ValueError("--dns-* 参数只用于独立 DNS 开启/关闭动作。")
+    if args.action == "ipv6-allocate":
+        if args.apply or args.kernel_package:
+            raise ValueError("--apply / --kernel-package 只用于独立内核维护动作。")
+        # 只读取当前网卡、路由及原生 ifupdown 来源；不加载网站、S-UI 或账本。
+        # helper 在确认、锁和实时 CAS 后自行备份，不再套一层 OperationHistory。
+        deployment = Deployment()
+        ipv6_address_module().IPv6AddressManager(deployment, sys.modules[__name__],
+            backup_store=operation_backup_store(deployment.paths)).setup(args)
+        return 0
     if args.action in ("github-ipv6-enable", "github-ipv6-disable"):
         # 只进入本项的受限 hosts/TLS 检测，不加载网站、S-UI 凭据或账本。
         # helper 自身在确认与实时 CAS 后建立有限备份，不能套用 host history。
@@ -4774,7 +4799,9 @@ def menu_arguments(base, action):
     sui = ("sui_service", "sui_url", "sui_connect", "sui_token_file", "sui_new_token", "sui_ca_file", "sui_api_insecure")
     keys = [] if action in ("network-tune", "sui-socks", "sui-route-remove",
                             "sui-youtube", "sui-youtube-remove", "dns-unlock", "dns-normal",
-                            "backup-restore", "github-ipv6-enable", "github-ipv6-disable") else list(common)
+                            "backup-restore", "github-ipv6-enable", "github-ipv6-disable", "ipv6-allocate") else list(common)
+    if action == "ipv6-allocate":
+        keys.extend(IPV6_ADDRESS_ARGUMENTS)
     if action == "network-tune":
         keys.extend(TUNE_VALUE_ARGUMENTS + TUNE_FLAG_ARGUMENTS)
     if action.startswith("sui-") or action in ("dns-unlock", "dns-normal", "backup-restore"):
@@ -4866,6 +4893,9 @@ def main():
     # 必须在请求输入或实例化业务管理器之前拒绝不属于当前动作的调优选项。
     if base.action not in ("menu", "network-tune") and tuning_arguments_supplied(base):
         raise ValueError("--tune-* 参数只用于独立 network-tune 动作。")
+    if base.action not in ("menu", "ipv6-allocate") and any(
+            getattr(base, key, None) is not None for key in IPV6_ADDRESS_ARGUMENTS):
+        raise ValueError("--ipv6-* 参数只用于独立 ipv6-allocate 动作。")
     if base.action != "sui-socks" and any(getattr(base, key, None) is not None for key in SOCKS_ARGUMENTS):
         raise ValueError("--socks-* 参数只用于独立 sui-socks 动作。")
     require_system()
@@ -4878,7 +4908,8 @@ def main():
                "6": "sui-youtube", "7": "sui-youtube-remove", "8": "sui-panel-off", "9": "sui-panel-on",
                "11": "dns-unlock", "12": "dns-normal", "13": "github-ipv6-enable", "14": "github-ipv6-disable",
                "15": "network-tune", "16": "kernel-check", "17": "kernel-upgrade", "18": "kernel-cleanup",
-               "19": "hostname", "20": "timezone-shanghai", "21": "ports", "22": "status", "23": "backup-restore"}
+               "19": "hostname", "20": "timezone-shanghai", "21": "ipv6-allocate",
+               "22": "ports", "23": "status", "24": "backup-restore"}
     while True:
         say("\nReality Site 管理\n"
             "1. 安装伪装站\n2. 申请/安装证书\n3. 配置 Nginx\n"
@@ -4888,7 +4919,7 @@ def main():
             "13. 开启 GitHub IPv6 访问\n14. 取消 GitHub IPv6 访问\n"
             "15. 测试与调优\n16. 检查内核更新\n17. 升级内核\n18. 清理旧内核\n"
             "19. 修改主机名\n20. 设置上海时区\n"
-            "21. 检查在用端口\n22. 查看状态\n23. 恢复功能备份\n0. 退出\n")
+            "21. 分配 IPv6\n22. 检查在用端口\n23. 查看状态\n24. 恢复功能备份\n0. 退出\n")
         try:
             selected = ask("请选择")
         except KeyboardInterrupt:

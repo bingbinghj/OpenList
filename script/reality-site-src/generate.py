@@ -17,7 +17,8 @@ HELPERS = (("MONTHLY_RESET_SOURCE", "sui-monthly-reset.py"),
            ("SUI_RESTORE_SOURCE", "sui-restore.py"),
            ("HOST_RESTORE_SOURCE", "host-restore.py"),
            ("NETWORK_RESTORE_SOURCE", "network-restore.py"),
-           ("GITHUB_IPV6_SOURCE", "github-ipv6.py"))
+           ("GITHUB_IPV6_SOURCE", "github-ipv6.py"),
+           ("IPV6_ADDRESS_SOURCE", "ipv6-address.py"))
 
 
 def helper_placeholder(tree, constant):

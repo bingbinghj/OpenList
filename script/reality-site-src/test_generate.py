@@ -6,6 +6,8 @@ import ast
 import importlib.util
 from pathlib import Path
 import tempfile
+import sys
+import types
 import unittest
 from unittest.mock import patch
 
@@ -28,6 +30,7 @@ class GeneratorTests(unittest.TestCase):
                         'DNS_UNLOCK_SOURCE = ""\nBACKUP_RESTORE_SOURCE = ""\nSUI_RESTORE_SOURCE = ""\n'
                         'HOST_RESTORE_SOURCE = ""\nNETWORK_RESTORE_SOURCE = ""\n'
                         'GITHUB_IPV6_SOURCE = ""\n'
+                        'IPV6_ADDRESS_SOURCE = ""\n'
                         'raise RuntimeError("manager must never execute while rendering")\n')
         self.monthly = '# 月度助手中文注释\nVALUE = "\\n\\t\\\\"\nraise RuntimeError("do not execute")\n'
         self.route = '# 路由助手中文注释\nVALUE = "例外优先，保留用户规则"\nraise RuntimeError("do not execute")\n'
@@ -43,6 +46,7 @@ class GeneratorTests(unittest.TestCase):
         self.host_restore = '# 原生恢复助手中文注释\nVALUE = "不执行历史脚本"\nraise RuntimeError("do not execute")\n'
         self.network_restore = '# 网络恢复助手中文注释\nVALUE = "不缩减在用 Swap"\nraise RuntimeError("do not execute")\n'
         self.github_ipv6 = '# GitHub IPv6 助手中文注释\nVALUE = "单独 TLS 和有限 hosts 验证"\nraise RuntimeError("do not execute")\n'
+        self.ipv6_address = '# IPv6 分配助手中文注释\nVALUE = "只增受控地址并保留原生来源"\nraise RuntimeError("do not execute")\n'
         self.template = ('#!/usr/bin/env bash\n# @VERSION@\n'
                          "cat <<'REALITY_SITE_PYTHON_EOF'\n@PYTHON_SOURCE@\nREALITY_SITE_PYTHON_EOF\n")
         self.write_fixtures()
@@ -58,7 +62,8 @@ class GeneratorTests(unittest.TestCase):
                 ("SUI_RESTORE_SOURCE", "sui-restore.py", self.sui_restore),
                 ("HOST_RESTORE_SOURCE", "host-restore.py", self.host_restore),
                 ("NETWORK_RESTORE_SOURCE", "network-restore.py", self.network_restore),
-                ("GITHUB_IPV6_SOURCE", "github-ipv6.py", self.github_ipv6))
+                ("GITHUB_IPV6_SOURCE", "github-ipv6.py", self.github_ipv6),
+                ("IPV6_ADDRESS_SOURCE", "ipv6-address.py", self.ipv6_address))
 
     def write_fixtures(self):
         for name, source in (("manager.py", self.manager),
@@ -79,14 +84,14 @@ class GeneratorTests(unittest.TestCase):
         for constant, _, source in self.helpers():
             self.assertEqual(embedded[constant], source)
 
-    def test_render_embeds_eleven_complete_helpers_without_running_or_writing(self):
-        # 管理器与十一份 Python 夹具都有顶层 raise。render 只能解析，不能 import/exec 它们；
+    def test_render_embeds_twelve_complete_helpers_without_running_or_writing(self):
+        # 管理器与十二份 Python 夹具都有顶层 raise。render 只能解析，不能 import/exec 它们；
         # write_bytes 也被禁止，保证验证草稿时不会覆盖已有公开单文件。
         with patch.object(Path, "write_bytes", side_effect=AssertionError("render must not publish files")):
             rendered = g.render()
         embedded = self.embedded(rendered)
         self.assertEqual(embedded["VERSION"], "test-1.9.0")
-        self.assertEqual(len(self.helpers()), 11)
+        self.assertEqual(len(self.helpers()), 12)
         self.assert_helpers(embedded)
 
     def test_helper_placeholders_must_be_unique_top_level_empty_assignments(self):
@@ -143,6 +148,7 @@ class GeneratorTests(unittest.TestCase):
         self.host_restore += 'TEXT = \'BACKUP_RESTORE_SOURCE = ""; HOST_RESTORE_SOURCE = ""\'\n'
         self.network_restore += 'TEXT = \'NETWORK_TUNE_SOURCE = ""; NETWORK_RESTORE_SOURCE = ""\'\n'
         self.github_ipv6 += 'TEXT = \'BACKUP_RESTORE_SOURCE = ""; GITHUB_IPV6_SOURCE = ""\'\n'
+        self.ipv6_address += 'TEXT = \'BACKUP_RESTORE_SOURCE = ""; IPV6_ADDRESS_SOURCE = ""\'\n'
         self.write_fixtures()
         embedded = self.embedded(g.render())
         self.assert_helpers(embedded)
@@ -195,6 +201,27 @@ class GeneratorTests(unittest.TestCase):
         embedded = self.embedded(g.render())
         self.assertEqual(embedded["VERSION"], "test-@PYTHON_SOURCE@")
         self.assertEqual(embedded["NETWORK_TUNE_SOURCE"], self.network)
+
+
+class EmbeddedIPv6IntegrationTests(unittest.TestCase):
+    def test_real_single_file_loads_ipv6_and_backup_helpers_without_sidecar_reads_or_operations(self):
+        # render 正常读取维护源码；生成后加载阶段禁止任何 sidecar 读取/联网/
+        # 系统操作，证明实际单文件可独立加载完整的同版本地址与备份助手。
+        text = g.render().decode("utf-8")
+        source = text.split("<<'REALITY_SITE_PYTHON_EOF'\n", 1)[1].rsplit("\nREALITY_SITE_PYTHON_EOF", 1)[0]
+        with tempfile.TemporaryDirectory() as root:
+            name = "reality_ipv6_embedded_fixture"
+            module = types.ModuleType(name)
+            module.__file__ = str(Path(root) / "standalone.py")
+            with patch.dict(sys.modules, {name: module}), \
+                    patch.object(Path, "read_text", side_effect=AssertionError("embedded helpers cannot read sidecars")), \
+                    patch("subprocess.run", side_effect=AssertionError("loading cannot execute system commands")), \
+                    patch("urllib.request.urlopen", side_effect=AssertionError("loading cannot access the network")):
+                exec(compile(source, module.__file__, "exec"), module.__dict__)
+                helper = module.ipv6_address_module()
+                self.assertEqual(helper.IPv6AddressManager.__name__, "IPv6AddressManager")
+                self.assertIs(helper.BACKUP_MODULE, module.backup_module())
+                self.assertEqual(module.parser().parse_args(["ipv6-allocate"]).action, "ipv6-allocate")
 
 
 if __name__ == "__main__":

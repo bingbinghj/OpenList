@@ -439,7 +439,7 @@ class SystemMenuTests(unittest.TestCase):
                                      status=Mock())
         with patch.object(m, "Deployment", return_value=deployment), \
                 patch.object(sys, "argv", ["manager.py", "--hostname", "DeBee"]), \
-                patch.object(m, "ask", side_effect=["19", "20", "22", "0"]) as ask:
+                patch.object(m, "ask", side_effect=["19", "20", "23", "0"]) as ask:
             self.assertEqual(m.main(), 0)
         self.system.hostname.assert_called_once_with("debee")
         self.system.timezone_shanghai.assert_called_once_with()

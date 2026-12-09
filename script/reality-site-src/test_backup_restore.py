@@ -39,7 +39,7 @@ class StoreFixture:
 
 
 class StoreTests(StoreFixture, unittest.TestCase):
-    def test_catalogue_matches_flat_23_item_menu_and_github_ipv6_is_mutable(self):
+    def test_catalogue_matches_flat_24_item_menu_and_both_ipv6_features_are_mutable(self):
         expected = {
             "site": ("1",), "acme": ("2",), "nginx": ("3",),
             "sui-cn-route": ("4", "5"), "sui-youtube": ("6", "7"),
@@ -48,16 +48,17 @@ class StoreTests(StoreFixture, unittest.TestCase):
             "network-tune": ("15",), "kernel-check": ("16",),
             "kernel-upgrade": ("17",), "kernel-cleanup": ("18",),
             "hostname": ("19",), "timezone-shanghai": ("20",),
-            "ports": ("21",), "status": ("22",),
+            "ipv6-address": ("21",), "ports": ("22",), "status": ("23",),
         }
-        # 恢复入口是主菜单23，不把自己再次作为可恢复功能列入；旧原生
+        # 恢复入口是主菜单24，不把自己再次作为可恢复功能列入；旧原生
         # 材料保留独立只读入口。开启/关闭仍共享一个功能和五份额度。
         catalogue = {feature.key: feature for feature in b.FEATURES}
         self.assertEqual({key: feature.menus for key, feature in catalogue.items() if key != "legacy"}, expected)
         self.assertEqual({menu for menus in expected.values() for menu in menus},
-                         {str(number) for number in range(1, 23)})
+                         {str(number) for number in range(1, 24)})
         self.assertEqual(len(catalogue), len(b.FEATURES))
         self.assertTrue(catalogue["github-ipv6"].mutable)
+        self.assertTrue(catalogue["ipv6-address"].mutable)
         self.assertEqual({feature.key for feature in b.FEATURES if not feature.mutable},
                          {"kernel-check", "ports", "status", "legacy"})
 

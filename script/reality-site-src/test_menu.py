@@ -180,7 +180,7 @@ class MenuFlowTests(unittest.TestCase):
     def test_changing_saved_domain_is_rejected_and_returns_to_menu(self):
         m.save_json(self.paths.state, {"owner": "reality-site-setup",
             "settings": {"domain": "files.example.com"}})
-        result, read = self.invoke_input(["2", "other.example.com", "22", "0"])
+        result, read = self.invoke_input(["2", "other.example.com", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(read.call_count, 4)
         self.assertEqual(self.events, ["status"])
@@ -189,7 +189,7 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(self.loaded_settings[0].domain, "files.example.com")
 
     def test_status_can_run_twice_before_explicit_zero(self):
-        result, ask = self.invoke(["22", "22", "0"])
+        result, ask = self.invoke(["23", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["status", "status"])
         self.assertEqual(ask.call_count, 3)
@@ -212,7 +212,7 @@ class MenuFlowTests(unittest.TestCase):
         self.assertNotIn("Windows 客户端", shown)
         self.assertNotIn("UDP 测试", shown)
         self.assertEqual(re.findall(r"^(\d+)\. ", shown, re.MULTILINE),
-                         [str(number) for number in range(1, 24)] + ["0"])
+                         [str(number) for number in range(1, 25)] + ["0"])
         self.tune_loader.assert_not_called()
         self.socks_loader.assert_not_called()
 
@@ -264,7 +264,7 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
 
     def test_youtube_zero_returns_to_main_without_executing_an_action(self):
-        result, ask = self.invoke(["6", "99", "", "0", "22", "0"])
+        result, ask = self.invoke(["6", "99", "", "0", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(ask.call_count, 6)
         self.assertEqual(self.events, ["status"])
@@ -311,7 +311,7 @@ class MenuFlowTests(unittest.TestCase):
                 patch.object(m, "operation_backup_store", return_value=object()), \
                 patch.object(m, "restore_backups", side_effect=lambda deployment, args:
                     observed.append((args.action, None))):
-            result, ask = self.invoke(["11", "12", "23", "0"])
+            result, ask = self.invoke(["11", "12", "24", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(observed, [("dns-unlock", True), ("dns-normal", False), ("backup-restore", None)])
@@ -341,6 +341,100 @@ class MenuFlowTests(unittest.TestCase):
         self.assertEqual(self.loaded_settings, [])
         self.assertEqual(self.audit_scopes, [])
         self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_ipv6_menu_repeats_without_loading_website_sui_or_outer_backup(self):
+        # 仅替换地址操作边界；真实菜单/参数重建必须与网站、API、调优解耦。
+        m.write(self.paths.state, "{unrelated broken website state")
+        observed = []
+        store = object()
+
+        def factory(deployment, host, *, backup_store):
+            self.assertIs(host, m)
+            self.assertIs(backup_store, store)
+            return SimpleNamespace(setup=lambda args: observed.append(args))
+
+        options = ["--ipv6-interface", "eth0", "--ipv6-prefix", "2001:db8:1234:5678::/64",
+                   "--ipv6-address", "2001:db8:1234:5678::100", "--ipv6-count", "2",
+                   "--domain", "files.example.com", "--sui-new-token", "--dns-servers", "8.8.8.8",
+                   "--sui-youtube-app", "music", "--tune-no-swap"]
+        with patch.object(m, "ipv6_address_module", return_value=SimpleNamespace(IPv6AddressManager=factory)), \
+                patch.object(m, "operation_backup_store", return_value=store), \
+                patch.object(m, "OperationHistory", side_effect=AssertionError("IPv6 helper owns its backup")):
+            result, ask = self.invoke(["21", "21", "0"], options)
+        self.assertEqual(result, 0)
+        self.assertEqual(ask.call_count, 3)
+        self.assertEqual(len(observed), 2)
+        self.assertIsNot(observed[0], observed[1])
+        for args in observed:
+            self.assertEqual(args.action, "ipv6-allocate")
+            self.assertEqual(args.ipv6_interface, "eth0")
+            self.assertEqual(args.ipv6_prefix, "2001:db8:1234:5678::/64")
+            self.assertEqual(args.ipv6_address, "2001:db8:1234:5678::100")
+            self.assertEqual(args.ipv6_count, 2)
+            self.assertIsNone(args.domain)
+            self.assertFalse(args.sui_new_token)
+            self.assertIsNone(args.sui_youtube_app)
+            self.assertIsNone(args.dns_servers)
+            self.assertFalse(args.tune_no_swap)
+        self.assertEqual(self.loaded_settings, [])
+        self.assertEqual(self.audit_scopes, [])
+        self.assertEqual(self.paths.state.read_text("utf-8"), "{unrelated broken website state")
+
+    def test_ipv6_parameters_are_isolated_from_every_other_menu_action(self):
+        base = m.parser().parse_args(["--ipv6-interface", "eth0", "--ipv6-prefix", "2001:db8::/64",
+                                     "--ipv6-address", "2001:db8::100", "--ipv6-count", "0"])
+        # 显式数量 0 仍须传给本项，由 helper 正式拒绝；不能按真值当作缺少。
+        self.assertEqual(m.menu_arguments(base, "ipv6-allocate").ipv6_count, 0)
+        actions = ("site", "acme", "nginx", "ports", "status", "hostname", "timezone-shanghai",
+                   "kernel-check", "kernel-upgrade", "kernel-cleanup", "network-tune", "dns-unlock",
+                   "dns-normal", "github-ipv6-enable", "github-ipv6-disable", "backup-restore",
+                   "sui-route", "sui-route-remove", "sui-panel-on", "sui-monthly-setup", "sui-youtube")
+        for action in actions:
+            with self.subTest(action=action):
+                args = m.menu_arguments(base, action)
+                self.assertTrue(all(getattr(args, key) is None for key in m.IPV6_ADDRESS_ARGUMENTS))
+
+    def test_ipv6_cli_rejects_unrelated_options_before_loading_helper(self):
+        options = (["--dns-servers", "8.8.8.8"], ["--sui-new-token"], ["--tune-no-swap"],
+                   ["--apply"], ["--kernel-package", "linux-image-amd64"])
+        for option in options:
+            with self.subTest(option=option), \
+                    patch.object(sys, "argv", ["manager.py", "ipv6-allocate", *option]), \
+                    patch.object(m, "ipv6_address_module") as helper, \
+                    patch.object(m, "operation_backup_store") as store:
+                with self.assertRaises(ValueError):
+                    m.main()
+                helper.assert_not_called()
+                store.assert_not_called()
+        self.assertEqual(self.deployments, [])
+
+    def test_ipv6_flags_on_other_cli_actions_are_rejected_before_system_preflight(self):
+        for action in ("site", "status", "backup-restore", "github-ipv6-enable", "sui-monthly-menu"):
+            for option in (["--ipv6-count", "0"], ["--ipv6-interface", ""], ["--ipv6-prefix", "2001:db8::/64"]):
+                with self.subTest(action=action, option=option), \
+                        patch.object(sys, "argv", ["manager.py", action, *option]), \
+                        patch.object(m, "require_system") as preflight, \
+                        patch.object(m, "ipv6_address_module") as helper:
+                    with self.assertRaisesRegex(ValueError, "--ipv6"):
+                        m.main()
+                    preflight.assert_not_called()
+                    helper.assert_not_called()
+
+    def test_ipv6_cli_runs_once_and_rejects_cross_feature_direct_dispatch(self):
+        observed = []
+        helper = SimpleNamespace(IPv6AddressManager=lambda deployment, host, **kwargs:
+            SimpleNamespace(setup=lambda args: observed.append(args)))
+        with patch.object(m, "ipv6_address_module", return_value=helper), \
+                patch.object(m, "operation_backup_store", return_value=object()), \
+                patch.object(m, "ask", side_effect=AssertionError("direct dispatch cannot open the menu")), \
+                patch.object(sys, "argv", ["manager.py", "ipv6-allocate", "--ipv6-count", "2"]):
+            self.assertEqual(m.main(), 0)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0].ipv6_count, 2)
+        with patch.object(m, "ipv6_address_module") as loader:
+            with self.assertRaisesRegex(ValueError, "--ipv6"):
+                m.execute_action(m.parser().parse_args(["status", "--ipv6-count", "0"]))
+            loader.assert_not_called()
 
     def test_github_ipv6_direct_action_rejects_unrelated_options_before_loading_helper(self):
         for action in ("github-ipv6-enable", "github-ipv6-disable"):
@@ -403,7 +497,7 @@ class MenuFlowTests(unittest.TestCase):
         options = ["--tune-vps-mbps", "2000", "--tune-down-mbps", "1000", "--tune-up-mbps", "200",
                    "--tune-devices", "10", "--tune-seconds", "10", "--tune-join-timeout", "300",
                    "--tune-no-swap", "--tune-dry-run"]
-        result, ask = self.invoke(["15", "15", "22", "0"], options)
+        result, ask = self.invoke(["15", "15", "23", "0"], options)
         self.assertEqual(result, 0)
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(self.events, ["network-tune", "network-tune", "status"])
@@ -444,7 +538,7 @@ class MenuFlowTests(unittest.TestCase):
 
     def test_network_failure_finishes_then_returns_to_main_menu(self):
         self.tune_effect = Mock(side_effect=RuntimeError("network fixture failed"))
-        result, _ = self.invoke(["15", "22", "0"])
+        result, _ = self.invoke(["15", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["network-tune", "status"])
         self.assertIn("network fixture failed", self.stderr.getvalue())
@@ -513,7 +607,7 @@ class MenuFlowTests(unittest.TestCase):
         self.tune_loader.assert_not_called()
 
     def test_menu_actions_pass_only_their_port_prompt_scope(self):
-        result, read = self.invoke_input(["1", "2", "3", "", "21", "0"],
+        result, read = self.invoke_input(["1", "2", "3", "", "22", "0"],
                                          ["--domain", "files.example.com"])
         self.assertEqual(result, 0)
         self.assertEqual(self.audit_scopes, ["site", "acme", "nginx", None])
@@ -523,14 +617,14 @@ class MenuFlowTests(unittest.TestCase):
         self.assertNotIn("本项操作失败", self.stderr.getvalue())
 
     def test_cancelled_kernel_action_does_not_leak_apply_to_next_action(self):
-        result, _ = self.invoke(["17", "22", "16", "0"])
+        result, _ = self.invoke(["17", "23", "16", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, [("kernel-upgrade", True, None, False),
                                       "status", ("kernel-upgrade", False, None, True)])
         self.assertNotIn("本项操作失败", self.stderr.getvalue())
 
     def test_monthly_zero_returns_to_main_and_allows_another_action(self):
-        result, ask = self.invoke(["10", "2", "0", "22", "0"])
+        result, ask = self.invoke(["10", "2", "0", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["monthly-status", "status"])
         self.assertEqual(ask.call_count, 5)
@@ -564,7 +658,7 @@ class MenuFlowTests(unittest.TestCase):
             self.events.append("second-status")
 
         self.status_effect = failing_once
-        result, _ = self.invoke(["22", "22", "0"])
+        result, _ = self.invoke(["23", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["first-start", "first-finally", "second-status"])
         self.assertIn("fixture operation failed", self.stderr.getvalue())
@@ -583,7 +677,7 @@ class MenuFlowTests(unittest.TestCase):
             self.events.append("next-status")
 
         self.status_effect = interrupted_once
-        result, _ = self.invoke(["22", "22", "0"])
+        result, _ = self.invoke(["23", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["interrupted-start", "interrupted-finally", "next-status"])
 
@@ -621,7 +715,7 @@ class MenuFlowTests(unittest.TestCase):
         signal.signal(signal.SIGINT, prior_handler)
         try:
             self.status_effect = transactional_status
-            result, _ = self.invoke(["22", "22", "0"])
+            result, _ = self.invoke(["23", "23", "0"])
             self.assertEqual(result, 0)
             self.assertEqual(self.events, ["transaction-start", "exception-recovery",
                 "recovery-survived-repeat", "transaction-finally", "next-status"])
@@ -685,7 +779,7 @@ class MenuFlowTests(unittest.TestCase):
                     "settings": {"site_port": 6280}})
 
         self.status_effect = update_state_after_first_status
-        result, _ = self.invoke(["22", "22", "0"])
+        result, _ = self.invoke(["23", "23", "0"])
         self.assertEqual(result, 0)
         self.assertEqual([settings.site_port for settings in self.loaded_settings], [5244, 6280])
         self.assertIsNot(self.loaded_settings[0], self.loaded_settings[1])
@@ -699,7 +793,7 @@ class MenuFlowTests(unittest.TestCase):
 
         self.settings_effect = mutate_action_input
         mapping = "existing.example.com=127.0.0.1:9444"
-        result, _ = self.invoke(["22", "22", "0"], ["--sni-backend", mapping])
+        result, _ = self.invoke(["23", "23", "0"], ["--sni-backend", mapping])
         self.assertEqual(result, 0)
         self.assertEqual(observed, [[mapping], [mapping]])
 
@@ -710,7 +804,7 @@ class MenuFlowTests(unittest.TestCase):
         self.settings_effect = lambda args, settings: observed.append((args.action, args.sui_new_token))
         with patch.object(m, "install_sui_route_guard",
                           side_effect=lambda deployment, settings, args: self.events.append("sui-route")):
-            result, _ = self.invoke(["4", "1", "22", "16", "0"], ["--sui-new-token"])
+            result, _ = self.invoke(["4", "1", "23", "16", "0"], ["--sui-new-token"])
         self.assertEqual(result, 0)
         self.assertEqual(observed, [("sui-route", True), ("site", False), ("status", False)])
         self.assertEqual(self.events, ["sui-route", ("port-audit", ""), "site", "status",
@@ -790,7 +884,7 @@ class MenuFlowTests(unittest.TestCase):
     def test_terminal_failure_during_action_escapes_to_process_exit(self):
         self.status_effect = Mock(side_effect=m.TerminalInputError("terminal closed during action"))
         with patch.object(sys, "argv", ["manager.py"]), \
-                patch.object(m, "ask", side_effect=["22", "0"]) as ask:
+                patch.object(m, "ask", side_effect=["23", "0"]) as ask:
             with self.assertRaises(m.TerminalInputError):
                 m.main()
         self.assertEqual(ask.call_count, 1)

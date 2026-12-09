@@ -30,7 +30,7 @@
 
 ## 功能分组
 
-`site/acme/nginx/kernel-upgrade/kernel-cleanup/hostname/timezone-shanghai/network-tune` 为主机功能。`sui-cn-route/sui-youtube/sui-panel/sui-monthly` 为 S-UI 功能。DNS 开启和关闭共同使用 `dns`，对应主菜单 `11/12`；GitHub IPv6 解决和取消共同使用 `github-ipv6`，对应主菜单 `13/14`，由独立助手及其恢复处理器管理。恢复菜单由管理器接入 `23`。恢复内部的功能序号独立显示，历史目录不随主菜单编号重排而改名。
+`site/acme/nginx/kernel-upgrade/kernel-cleanup/hostname/timezone-shanghai/network-tune` 为主机功能。`sui-cn-route/sui-youtube/sui-panel/sui-monthly` 为 S-UI 功能。DNS 开启和关闭共同使用 `dns`，对应主菜单 `11/12`；GitHub IPv6 解决和取消共同使用 `github-ipv6`，对应主菜单 `13/14`，由独立助手及其恢复处理器管理；附加 IPv6 地址使用独立 `ipv6-address`，对应主菜单 `21`。恢复菜单由管理器接入 `24`。恢复内部的功能序号独立显示，历史目录不随主菜单编号重排而改名。
 
 | 主菜单 | 备份功能 |
 | --- | --- |
@@ -45,8 +45,9 @@
 | 16 | 检查内核，只读 |
 | 17、18 | 内核升级、旧内核清理 |
 | 19、20 | 主机名、上海时区 |
-| 21、22 | 在用端口、状态，只读 |
-| 23 | 恢复备份 |
+| 21 | 附加 IPv6 分配 `ipv6-address` |
+| 22、23 | 在用端口、状态，只读 |
+| 24 | 恢复备份 |
 | 0 | 退出管理器 |
 
 所有功能在恢复菜单中列出。未注册原生恢复处理器、仅供审计或未决的记录明确显示不可自动恢复；不会执行备份中的 `rollback.sh` 来冒充已支持。只读状态、检查内核、检查端口也列出，但没有修改前备份。
